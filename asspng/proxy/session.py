@@ -9,6 +9,12 @@ table (``_command_handlers``). A verb without a handler is answered with 502 and
 forwarded, so a client cannot control the MTA.
 STARTTLS, AUTH, MAIL and RCPT are handled in ``session_envelope``, DATA in ``session_data``.
 
+Early lookups (spec 5.1): the session owns one ``Lookups`` and hands it to the checks in every
+``CheckContext``. The engine's prefetch runs after admission (CONNECT, while the backend
+connects), once the MTA accepted MAIL (MAIL) and once the message is buffered (HEADER). A
+transaction's lookups (keys ``t<number>:``) are cancelled when it ends, all of them when the
+session ends.
+
 Logging: every client line passes ``redact_auth`` before it reaches the debug tap, and an
 over-long line or a line without a known verb (it may be an AUTH payload) is only reported
 by its length. Besides the dialogue the tap gets the session's events (spec 8.11): the state
@@ -41,6 +47,7 @@ from asspng.checks.base import (
     spared_from_ip_score,
 )
 from asspng.checks.engine import R_REJECT, Outcome
+from asspng.checks.lookups import Lookups
 from asspng.config.model import ListenerKind
 from asspng.config.policy import Policy
 from asspng.log.debug import DNS, SES, STATE, SessionTap
@@ -135,6 +142,7 @@ class Session:
         )
         self._tap = SessionTap(self.id, deps.debug_rules, deps.debug_log,
                                self._int("debug.ring_lines"))
+        self._lookups = Lookups(tap=self._tap.line)  # the checks' early lookups (spec 5.1)
         self._default_policy = deps.policies.default_policy()
         self._sender_policy: Policy | None = None
         self._handlers = self._command_handlers()
@@ -196,6 +204,8 @@ class Session:
         if not (await self._admit() and await self._start_implicit_tls()):
             self._tap_connect()  # no PTR lookup for a refused client
             return
+        # The checks' lookups run while the backend connects.
+        self._deps.engine.prefetch(Phase.CONNECT, self._check_context())
         if await self._connect_backend():
             await self._reply(self._banner())
             await self._command_loop()
@@ -509,6 +519,9 @@ class Session:
         await self._reply(R_HELP)
 
     def _reset_transaction(self) -> None:
+        """End the current transaction, if any, and cancel its lookups."""
+        if self._txn is not None:
+            self._lookups.cancel(f"t{self._txn.number}:")
         self._txn = None
 
     # --- I/O helpers ----------------------------------------------------------------------
@@ -591,6 +604,8 @@ class Session:
             clock=deps.clock,
             connections=deps.connections,
             tap=self._tap.line,
+            services=deps.services,
+            lookups=self._lookups,
         )
 
     def _int(self, key: str) -> int:
@@ -635,6 +650,7 @@ class Session:
         Never raises an ``Exception``. If a cancellation interrupts the closing, the client
         connection is aborted before the cancellation propagates.
         """
+        self._lookups.cancel_all()
         if self._unwatch_state is not None:
             self._unwatch_state()
             self._unwatch_state = None

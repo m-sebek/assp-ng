@@ -10,6 +10,7 @@ from typing import Protocol
 from asspng.checks.engine import CheckEngine
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.penalty_box import PenaltyBox
+from asspng.checks.services import CheckServices
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import PolicyResolver
 from asspng.domains.index import DomainIndex
@@ -56,3 +57,4 @@ class SessionDeps:
     health: HealthCounters
     memory_over_limit: Callable[[], bool]
     clock: Callable[[], float]
+    services: CheckServices

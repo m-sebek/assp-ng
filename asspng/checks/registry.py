@@ -14,10 +14,11 @@ from asspng.checks.limits import (
     UserRateCheck,
 )
 from asspng.checks.penalty_box import PenaltyBox, PenaltyBoxCheck
+from asspng.checks.services import CheckServices
 
 
-def default_checks(box: PenaltyBox) -> list[Check]:
-    """The checks of subproject 1 in engine order.
+def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
+    """The checks in engine order; ``services`` are what the checks of subproject 2a share.
 
     The penalty box comes first: a blocked network gets 421 Try again later (spec 5.5), and
     its refused connections neither use the rate counter nor add score.

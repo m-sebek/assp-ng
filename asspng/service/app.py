@@ -25,14 +25,19 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from asspng.auth.psl import PublicSuffixList
 from asspng.checks.limits import AuthLimitsCheck
+from asspng.checks.pool import CheckPool
+from asspng.checks.services import CheckServices
 from asspng.config.errors import ConfigError
 from asspng.config.loader import load_config
 from asspng.config.model import ConfigSnapshot, ListenerConfig
+from asspng.domains.index import DomainIndex
 from asspng.log.debug import DebugLog, DebugRules
 from asspng.log.maillog import log_maillog
 from asspng.log.setup import configure_logging, shutdown_logging
 from asspng.net.dns import DnsPtrResolver, PtrResolver
+from asspng.net.lookup import AsyncDns, Dns
 from asspng.proxy.backend import Backend
 from asspng.proxy.buffer import BufferBudget
 from asspng.proxy.connections import ConnectionTracker
@@ -45,6 +50,7 @@ from asspng.service.app_build import (
     build_alerter,
     build_debug,
     build_runtime,
+    build_services,
     build_state,
     host_port,
     journal_wanted,
@@ -109,6 +115,9 @@ class Application:
     _memory_watch: MemoryWatch
     _housekeeper: Housekeeper
     _resolver: PtrResolver
+    _dns: Dns
+    _pool: CheckPool
+    _psl: PublicSuffixList
     _domains: LocalDomains
     _tls: CertificateStore
     _debug_rules: DebugRules
@@ -213,7 +222,8 @@ class Application:
                 if not new.certificates and self._tls.front_context() is not None:
                     raise ConfigError(f"{new.etc_dir / 'assp-ng.toml'}: removing every "
                                       "[[tls.certificate]] needs a restart")
-                runtime = build_runtime(new, self._state, self._clock, self._on_check_error)
+                runtime = build_runtime(new, self._state, self._clock, self._on_check_error,
+                                        self._check_services(new))
                 self._tls.reload(new.certificates)
             except ConfigError as exc:
                 self._reload_failed(exc.errors)
@@ -274,7 +284,9 @@ class Application:
         self._start_logging(config)
         prepare_directories(config)
         self._build_state(config)
-        self._runtime = build_runtime(config, self._state, self._clock, self._on_check_error)
+        self._build_check_support(config)
+        self._runtime = build_runtime(config, self._state, self._clock, self._on_check_error,
+                                      self._check_services(config))
         await self._start_domains(config)
         await self._start_serving(config)
         self._start_loops(config)
@@ -314,6 +326,27 @@ class Application:
                                          self._state, self._alerts)
         self._resolver = self._resolver_override or DnsPtrResolver(
             config_seconds(config, "timeouts.ptr"))
+
+    def _build_check_support(self, config: ConfigSnapshot) -> None:
+        """What every configuration's check services share: the DNS resolver of the checks,
+        the check thread pool (closed on shutdown) and the public suffix list."""
+        self._dns = AsyncDns(config_seconds(config, "timeouts.dns"))
+        health = self._health
+        self._pool = CheckPool(config_int(config, "pool.threads"),
+                               config_int(config, "pool.queue"),
+                               on_overflow=lambda: health.record("pool_overflow"))
+        self._stack.callback(self._pool.close)
+        self._psl = PublicSuffixList.load()
+
+    def _check_services(self, config: ConfigSnapshot) -> CheckServices:
+        """The check services of ``config`` (built for each runtime)."""
+        return build_services(config, dns=self._dns, pool=self._pool, psl=self._psl,
+                              domains=self._domain_index, alert=self._alerts.send,
+                              health=self._health.record)
+
+    def _domain_index(self) -> DomainIndex:
+        """The current local domains; the checks run only once they were loaded."""
+        return self._domains.holder()
 
     async def _start_domains(self, config: ConfigSnapshot) -> None:
         self._domains = LocalDomains(config, self._alerts)
@@ -387,7 +420,7 @@ class Application:
             resolver=self._resolver, connections=self._connections, budget=self._budget,
             maillog=log_maillog, debug_rules=self._debug_rules, debug_log=self._debug_log,
             health=self._health_counters, memory_over_limit=self._memory.over_limit,
-            clock=self._clock)
+            clock=self._clock, services=runtime.services)
 
     def _session_failed(self, listener: ListenerConfig, what: str, exc: Exception) -> None:
         _log.error("%s on listener %s: %s", what, listener.name, type(exc).__name__)

@@ -319,14 +319,19 @@ async def on_mail(session: Session, command: Command) -> None:
     sender = _path_text(mail.path)
     session._tap.on_envelope(sender, [], info.auth_user)
     txn = _new_transaction(session._txn_count + 1, mail.path, info)
+    candidate = f"t{txn.number}:"  # the next MAIL reuses a refused candidate's number
     decision = await deps.engine.run_phase(Phase.MAIL, session._check_context(txn))
     if decision.outcome is not Outcome.CONTINUE:
+        session._lookups.cancel(candidate)
         await session._refuse(decision.reply or R_REJECT)
         return
     mta = await session._forward(_envelope_line("MAIL FROM:", sender, params))
     if _accepted(mta):
         session._txn_count += 1
         session._txn = txn
+        deps.engine.prefetch(Phase.MAIL, session._check_context())
+    else:
+        session._lookups.cancel(candidate)
     await session._reply(mta)
 
 

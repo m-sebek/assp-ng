@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
@@ -15,11 +16,14 @@ from typing import Any
 
 import pytest
 
+from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Check, CheckContext
 from asspng.checks.engine import CheckEngine
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.penalty_box import PenaltyBox
+from asspng.checks.pool import CheckPool
 from asspng.checks.registry import default_checks
+from asspng.checks.services import CheckServices, listener_addresses
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ListenerConfig, ListenerKind
 from asspng.config.policy import PolicyResolver
@@ -39,6 +43,7 @@ from asspng.state.controller import StateController
 from asspng.state.memory_store import MemoryStore
 from asspng.tls.store import CertificateStore
 from tests.support.certs import make_cert
+from tests.support.fake_dns import FakeDns
 from tests.support.smtp_client import SmtpDialog, client_tls_context, smtp_dialog
 
 HOSTNAME = "proxy.test"
@@ -223,6 +228,7 @@ class Proxy:
     box: PenaltyBox
     maillog: list[MaillogRecord]
     check_errors: list[tuple[str, BaseException]]
+    alerts: list[tuple[str, str]] = field(default_factory=list)  # (event, message)
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
     sessions: list[Session] = field(default_factory=list)
     client_ssl: ssl.SSLContext | None = None  # set for an implicit-TLS listener
@@ -239,6 +245,12 @@ class Proxy:
 StartProxy = Callable[..., Awaitable[Proxy]]
 
 
+@functools.cache
+def public_suffixes() -> PublicSuffixList:
+    """The system's public suffix list, parsed once for all tests."""
+    return PublicSuffixList.load()
+
+
 @pytest.fixture
 async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]:
     """``await proxy_with(fake_backend, **overrides)`` starts a proxy on 127.0.0.1:0.
@@ -251,10 +263,14 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
     ``default_checks``), ``implicit_tls`` (a ``submissions`` listener, whatever ``listener``
     says: the session starts TLS with the ``tls`` store's context) and
     any ``SessionDeps`` field (``resolver``, ``tls``, ``domains``, ``backend_factory``...).
+    Without ``services`` the checks get a ``FakeDns`` without records (every name is
+    NXDOMAIN), a small check pool, the system's public suffix list and the ``domains``;
+    alerts go to ``Proxy.alerts`` and health events to ``Proxy.health``.
     """
     servers: list[asyncio.Server] = []
     proxies: list[Proxy] = []
     logs: list[DebugLog] = []
+    pools: list[CheckPool] = []
 
     async def start(
         fake_backend: Backend,
@@ -282,19 +298,31 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
             store, threshold=50, score_cap=100, score_ttl_s=86400,
             ladder_s=[86400, 604800], history_s=7776000, clock=time.time)
         check_errors: list[tuple[str, BaseException]] = []
+        health = FakeHealth()
+        alerts: list[tuple[str, str]] = []
+        domains = overrides.get("domains") or (lambda: DomainIndex([]))
+        services = overrides.pop("services", None)
+        if services is None:
+            pool = CheckPool(2, 4, on_overflow=lambda: health.record("pool_overflow"))
+            pools.append(pool)
+            services = CheckServices(
+                dns=FakeDns(), pool=pool, psl=public_suffixes(), domains=domains,
+                hostname=str(snap.system["hostname"]),
+                listener_addresses=listener_addresses(snap.listeners),
+                alert=lambda event, message: alerts.append((event, message)),
+                health=health.record)
 
         async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
             await box.add_score(net, score, reason)
 
         engine = CheckEngine(
-            [*default_checks(box), *checks],  # the production list and order (R63)
+            [*default_checks(box, services), *checks],  # the production list and order (R63)
             ip_score_sink, lambda name, exc: check_errors.append((name, exc)))
         debug_dir = tmp_path / f"debug{len(logs)}"
         debug_dir.mkdir()
         debug_log = DebugLog(debug_dir / "debug.log", 10_000_000, lambda: None)
         logs.append(debug_log)
         records: list[MaillogRecord] = []
-        health = FakeHealth()
         resolver = overrides.pop("resolver", None) or FakeResolver()
         values: dict[str, Any] = {
             "config": snap,
@@ -305,7 +333,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
             "state": store,
             "penalty_box": box,
             "auth_limits": AuthLimitsCheck(),
-            "domains": lambda: DomainIndex([]),
+            "domains": domains,
             "tls": CertificateStore([]),
             "resolver": resolver,
             "connections": ConnectionTracker(),
@@ -318,6 +346,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
             "health": health,
             "memory_over_limit": lambda: False,
             "clock": time.time,
+            "services": services,
         }
         values.update(overrides)
         deps = SessionDeps(**values)
@@ -338,7 +367,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         servers.append(server)
         host, port = server.sockets[0].getsockname()[:2]
         proxy = Proxy(host, port, deps, fake_backend, health, resolver, box, records,
-                      check_errors, client_ssl=client_tls_context() if implicit_tls else None)
+                      check_errors, alerts,
+                      client_ssl=client_tls_context() if implicit_tls else None)
         proxies.append(proxy)
         return proxy
 
@@ -356,6 +386,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
             await server.wait_closed()
         for debug_log in logs:
             debug_log.close()
+        for pool in pools:
+            pool.close()
 
 
 @pytest.fixture

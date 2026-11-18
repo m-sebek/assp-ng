@@ -161,6 +161,7 @@ async def _process(session: Session, txn: TransactionInfo, buffer: MessageBuffer
         await _refuse(session, txn, "rejected", R_HEADER_TOO_LARGE, sink.size)
         return
     txn.message = buffer
+    session._deps.engine.prefetch(Phase.HEADER, session._check_context())
     decision = await _run_checks(session)
     if decision.outcome is Outcome.REJECT:
         await _refuse(session, txn, "rejected", decision.reply or R_REJECT, sink.size)

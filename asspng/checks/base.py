@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from asspng.auth.results import AuthResults
 from asspng.config.model import ConfigSnapshot, ListenerConfig
@@ -19,6 +19,10 @@ from asspng.proxy.connections import ConnectionTracker
 from asspng.smtp.address import Address
 from asspng.smtp.replies import Reply
 from asspng.state.base import StateStore
+
+if TYPE_CHECKING:
+    from asspng.checks.lookups import Lookups
+    from asspng.checks.services import CheckServices
 
 
 class Phase(Enum):
@@ -122,7 +126,8 @@ class TransactionInfo:
 @dataclass
 class CheckContext:
     """The checks' view of a session. ``tap(direction, text)`` is the session's debug tap
-    (spec 8.11): the engine writes one ``CHK`` line per check decision to it."""
+    (spec 8.11): the engine writes one ``CHK`` line per check decision to it. ``services``
+    are the shared check services and ``lookups`` the session's early lookups (spec 5.1)."""
 
     session: SessionInfo
     txn: TransactionInfo | None
@@ -134,6 +139,8 @@ class CheckContext:
     connections: ConnectionTracker
     registry: Registry = field(default=REGISTRY)
     tap: Callable[[str, str], None] | None = None
+    services: CheckServices | None = None
+    lookups: Lookups | None = None
 
     def setting(self, key: str) -> object:
         """Resolve a setting by its level (SYSTEM, RECIPIENT or SENDER)."""

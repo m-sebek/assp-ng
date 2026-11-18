@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""What the checks share across sessions, built for each configuration (reload).
+
+The DNS resolver and the check thread pool live as long as the application; the rest follows
+the configuration. Sessions get the services through ``SessionDeps`` and the checks through
+``CheckContext.services``.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+from asspng.auth.psl import PublicSuffixList
+from asspng.checks.pool import CheckPool
+from asspng.config.model import ListenerConfig
+from asspng.domains.index import DomainIndex
+from asspng.net.ipnet import IPAddress, parse_ip
+from asspng.net.lookup import Dns
+
+
+@dataclass
+class CheckServices:
+    """``domains()`` is the current local domain index, ``hostname`` the proxy's own name,
+    ``listener_addresses`` the specific addresses its listeners are bound to, ``alert(event,
+    message)`` sends an alert and ``health(event)`` counts a health event."""
+
+    dns: Dns
+    pool: CheckPool
+    psl: PublicSuffixList
+    domains: Callable[[], DomainIndex]
+    hostname: str
+    listener_addresses: frozenset[IPAddress]
+    alert: Callable[[str, str], None]
+    health: Callable[[str], None]
+
+
+def listener_addresses(listeners: Iterable[ListenerConfig]) -> frozenset[IPAddress]:
+    """The bind addresses of the listeners' enabled families; the unspecified ones (0.0.0.0,
+    ::) name no address of their own and are left out."""
+    found: set[IPAddress] = set()
+    for listener in listeners:
+        for enabled, text in ((listener.ipv4, listener.bind4), (listener.ipv6, listener.bind6)):
+            if not enabled:
+                continue
+            address = parse_ip(text)
+            if not address.is_unspecified:
+                found.add(address)
+    return frozenset(found)

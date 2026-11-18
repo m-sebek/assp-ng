@@ -12,13 +12,16 @@ import os
 import sqlite3
 import sys
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import CheckContext, Phase, SessionInfo
+from asspng.checks.pool import CheckPool
+from asspng.checks.services import CheckServices
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ConfigSnapshot
 from asspng.config.policy import PolicyResolver
@@ -29,7 +32,14 @@ from asspng.log.debug import DebugRules
 from asspng.service.alerts import Alerter
 from asspng.db.migrate import HEAD_REVISION, upgrade
 from asspng.db.repository import DomainRepository
-from asspng.service.app_build import LocalDomains, build_runtime, host_port, journal_wanted
+from asspng.domains.index import DomainIndex
+from asspng.service.app_build import (
+    LocalDomains,
+    build_runtime,
+    build_services,
+    host_port,
+    journal_wanted,
+)
 from asspng.service.app_tasks import (
     AlertingHealth,
     Alerts,
@@ -46,6 +56,7 @@ from asspng.service.health import HealthState
 from asspng.service.memory import MemoryGuard
 from asspng.state.controller import StateController, StateMode
 from asspng.state.memory_store import MemoryStore
+from tests.support.fake_dns import FakeDns
 
 
 class RecordingAlerter(Alerter):
@@ -347,13 +358,47 @@ def test_journal_only_when_stderr_is_the_journal_stream(monkeypatch: pytest.Monk
     assert journal_wanted() is True  # python3-systemd is a dependency
 
 
-async def test_built_engine_scores_the_penalty_box(etc_dir: Path) -> None:
+@pytest.fixture
+def check_pool() -> Iterator[CheckPool]:
+    pool = CheckPool(1, 0)
+    yield pool
+    pool.close()
+
+
+def check_services(config: ConfigSnapshot, pool: CheckPool) -> CheckServices:
+    return build_services(config, dns=FakeDns(), pool=pool, psl=PublicSuffixList.parse("com\n"),
+                          domains=lambda: DomainIndex([]), alert=lambda event, message: None,
+                          health=lambda event: None)
+
+
+def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: CheckPool) -> None:
+    config = load_config(etc_dir)
+    first = config.listeners[0]
+    listeners = (
+        dataclasses.replace(first, bind4="192.0.2.25", bind6="2001:db8::25"),
+        # IPv6 off: its address does not count; 0.0.0.0 names no address of its own.
+        dataclasses.replace(first, name="other", ipv6=False, bind6="2001:db8::99"),
+    )
+    config = dataclasses.replace(config, listeners=listeners,
+                                 system={**config.system, "hostname": "mx.example"})
+    services = check_services(config, check_pool)
+    assert services.hostname == "mx.example"
+    assert services.listener_addresses == {ipaddress.ip_address("192.0.2.25"),
+                                           ipaddress.ip_address("2001:db8::25")}
+    assert services.pool is check_pool
+
+
+async def test_built_engine_scores_the_penalty_box(etc_dir: Path,
+                                                   check_pool: CheckPool) -> None:
     config = load_config(etc_dir)
     config = dataclasses.replace(config, system={**config.system, "limits.net.concurrent": 1})
     state = StateController(MemoryStore(100, time.time), MemoryStore(100, time.time),
                             clock=time.time, on_change=lambda old, new, reason: None)
     errors: list[str] = []
-    runtime = build_runtime(config, state, time.time, lambda name, exc: errors.append(name))
+    services = check_services(config, check_pool)
+    runtime = build_runtime(config, state, time.time, lambda name, exc: errors.append(name),
+                            services)
+    assert runtime.services is services
     client = ipaddress.ip_address("1.2.3.4")
     connections = ConnectionTracker()
     for _ in range(2):

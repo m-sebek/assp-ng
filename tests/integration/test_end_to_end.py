@@ -5,6 +5,7 @@ a SQLite domain database and generated certificates (spec 10.2, integration laye
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -442,6 +443,28 @@ async def test_reload_keeps_restart_keys_new_sessions_spool_as_before(
         assert f"{key} changed in {env.etc / 'assp-ng.toml'} (system): restart required" in log
 
 
+async def test_check_services_follow_reloads_and_the_pool_closes(env: Env) -> None:
+    """Each configuration gets its own check services around the application's DNS
+    resolver, check pool and public suffix list; the pool closes with the application."""
+    app = await env.start()
+    assert app._runtime is not None
+    first = app._runtime.services
+    assert first.hostname == HOSTNAME
+    assert first.listener_addresses == {ipaddress.ip_address("127.0.0.1")}
+    env.system["hostname"] = "renamed.example"
+    env.write()
+    assert await app.reload() is True
+    second = app._runtime.services
+    assert second is not first and second.hostname == "renamed.example"
+    assert second.dns is first.dns and second.pool is first.pool and second.psl is first.psl
+    assert await second.pool.run(len, "ok", timeout_s=5) == 2
+    async with env.dialog() as c:
+        assert (await deliver(c)).code == 250
+    await env.stop()
+    with pytest.raises(RuntimeError):  # the pool's threads were shut down
+        await second.pool.run(len, "ok", timeout_s=5)
+
+
 async def test_sighup_reloads_and_sigterm_stops(env: Env) -> None:
     app = await env.start()
     address = env.address()
@@ -742,11 +765,16 @@ def test_main_returns_0_after_sigterm(tmp_path: Path, redis_server: RedisServer)
     run = Path(tempfile.mkdtemp(dir="/tmp", prefix="asspm"))
     try:
         config = write_minimal(tmp_path, redis_server.url, run)
-        original = signal.getsignal(signal.SIGTERM)
+        log = tmp_path / "logs" / "assp-ng.log"
+
+        def serving() -> bool:
+            """Started; a SIGTERM during the start cancels it instead
+            (``test_sigterm_during_start_stops_cleanly``)."""
+            return log.is_file() and " started" in log.read_text()
 
         def stop_when_ready() -> None:
             deadline = time.monotonic() + 20
-            while signal.getsignal(signal.SIGTERM) is original:  # not installed yet
+            while not serving():
                 if time.monotonic() > deadline:
                     return
                 time.sleep(0.01)

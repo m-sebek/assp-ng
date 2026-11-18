@@ -14,10 +14,13 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import CheckContext
 from asspng.checks.engine import CheckEngine
 from asspng.checks.penalty_box import PenaltyBox
+from asspng.checks.pool import CheckPool
 from asspng.checks.registry import default_checks
+from asspng.checks.services import CheckServices, listener_addresses
 from asspng.config.errors import ConfigError
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import PolicyResolver
@@ -26,6 +29,7 @@ from asspng.db.repository import DatabaseDomainSource
 from asspng.domains.index import DomainEntry, DomainIndex, load_snapshot
 from asspng.domains.refresher import DomainHolder, DomainRefresher
 from asspng.log.debug import DebugLog, DebugRules
+from asspng.net.lookup import Dns
 from asspng.proxy.backend import Backend, SmtpBackend
 from asspng.proxy.buffer import purge_spool
 from asspng.proxy.session_util import config_int, config_seconds, config_text
@@ -48,11 +52,14 @@ class Runtime:
     policies: PolicyResolver
     penalty_box: PenaltyBox
     engine: CheckEngine
+    services: CheckServices
 
 
 def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callable[[], float],
-                  on_check_error: Callable[[str, BaseException], None]) -> Runtime:
-    """Policies, penalty box and check engine of ``config``."""
+                  on_check_error: Callable[[str, BaseException], None],
+                  services: CheckServices) -> Runtime:
+    """Policies, penalty box and check engine of ``config``; ``services`` are the check
+    services built for it (``build_services``)."""
     number = partial(config_int, config)
     box = PenaltyBox(
         state, threshold=number("penalty_box.threshold"),
@@ -65,7 +72,20 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
         await box.add_score(net, points, reason)
 
     return Runtime(config, PolicyResolver(config), box,
-                   CheckEngine(default_checks(box), add_ip_score, on_check_error))
+                   CheckEngine(default_checks(box, services), add_ip_score, on_check_error),
+                   services)
+
+
+def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
+                   psl: PublicSuffixList, domains: Callable[[], DomainIndex],
+                   alert: Callable[[str, str], None],
+                   health: Callable[[str], None]) -> CheckServices:
+    """The check services of ``config`` around the application's DNS resolver, check pool
+    and public suffix list (they live as long as the application)."""
+    return CheckServices(dns=dns, pool=pool, psl=psl, domains=domains,
+                         hostname=config_text(config, "hostname"),
+                         listener_addresses=listener_addresses(config.listeners),
+                         alert=alert, health=health)
 
 
 def build_state(config: ConfigSnapshot, clock: Callable[[], float],
