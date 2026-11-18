@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for the asynchronous DNS wrapper, using a stub dnspython resolver."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import dns.exception
+import dns.name
+import dns.rdataclass
+import dns.rdatatype
+import dns.resolver
+import pytest
+from dns.rdtypes.ANY.CNAME import CNAME
+from dns.rdtypes.ANY.MX import MX
+from dns.rdtypes.ANY.PTR import PTR
+from dns.rdtypes.ANY.TXT import TXT
+from dns.rdtypes.IN.A import A
+from dns.rdtypes.IN.AAAA import AAAA
+
+from asspng.net.lookup import Answer, AsyncDns
+
+IN = dns.rdataclass.IN
+
+
+class StubResolver:
+    """Maps (qname, rdtype) to a list of rdata or an exception; records the call kwargs."""
+
+    def __init__(self, table: dict[tuple[str, str], Any]) -> None:
+        self.table = table
+        self.calls: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def resolve(self, qname: Any, rdtype: str, **kw: Any) -> Any:
+        self.calls.append((str(qname), rdtype, kw))
+        result = self.table.get((str(qname).lower(), rdtype), dns.resolver.NXDOMAIN())
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def make(table: dict[tuple[str, str], Any]) -> tuple[AsyncDns, StubResolver]:
+    stub = StubResolver(table)
+    return AsyncDns(2.0, resolver=stub), stub  # type: ignore[arg-type]
+
+
+def mx(pref: int, host: str) -> MX:
+    return MX(IN, dns.rdatatype.MX, pref, dns.name.from_text(host))
+
+
+async def test_a_records() -> None:
+    d, _ = make({("example.org.", "A"): [A(IN, dns.rdatatype.A, "192.0.2.1")],
+                 ("example.org.", "AAAA"): [AAAA(IN, dns.rdatatype.AAAA, "2001:db8::1")]})
+    assert await d.query("example.org", "A") == Answer("ok", ("192.0.2.1",))
+    assert await d.query("example.org", "AAAA") == Answer("ok", ("2001:db8::1",))
+
+
+async def test_ptr_values_lowercased() -> None:
+    d, _ = make({("1.2.0.192.in-addr.arpa.", "PTR"):
+                 [PTR(IN, dns.rdatatype.PTR, dns.name.from_text("Host.Example.ORG."))]})
+    assert await d.query("1.2.0.192.in-addr.arpa", "PTR") == Answer("ok", ("host.example.org",))
+
+
+async def test_mx_sorted_by_preference_and_lowercased() -> None:
+    d, _ = make({("example.org.", "MX"): [mx(20, "B.Example.org."), mx(10, "A.Example.org.")]})
+    assert await d.query("example.org", "MX") == Answer(
+        "ok", ("10 a.example.org", "20 b.example.org"))
+
+
+async def test_null_mx() -> None:
+    d, _ = make({("example.org.", "MX"): [mx(0, ".")]})
+    assert await d.query("example.org", "MX") == Answer("ok", ("0 .",))
+
+
+async def test_txt_strings_are_joined() -> None:
+    d, _ = make({("example.org.", "TXT"): [
+        TXT(IN, dns.rdatatype.TXT, [b"v=spf1 ", b"-all"]),
+        TXT(IN, dns.rdatatype.TXT, [b"caf\xc3\xa9", b"\xff"]),
+    ]})
+    ans = await d.query("example.org", "TXT")
+    assert ans == Answer("ok", ("v=spf1 -all", "café�"))
+
+
+async def test_other_rdata_types_are_ignored() -> None:
+    cname = CNAME(IN, dns.rdatatype.CNAME, dns.name.from_text("x.example.org."))
+    d, _ = make({("example.org.", "A"): [cname, A(IN, dns.rdatatype.A, "192.0.2.1")]})
+    assert await d.query("example.org", "A") == Answer("ok", ("192.0.2.1",))
+
+
+async def test_nxdomain_and_noanswer_statuses() -> None:
+    d, _ = make({("gone.example.org.", "A"): dns.resolver.NXDOMAIN(),
+                 ("empty.example.org.", "A"): dns.resolver.NoAnswer()})
+    assert await d.query("gone.example.org", "A") == Answer("nxdomain")
+    assert await d.query("empty.example.org", "A") == Answer("nodata")
+
+
+@pytest.mark.parametrize("exc", [
+    dns.exception.Timeout(), dns.resolver.NoNameservers(), dns.resolver.LifetimeTimeout(),
+    dns.exception.DNSException(),
+])
+async def test_timeout_and_servfail_are_errors(exc: Exception) -> None:
+    d, _ = make({("example.org.", "A"): exc})
+    assert await d.query("example.org", "A") == Answer("error")
+
+
+async def test_name_is_queried_absolute() -> None:
+    d, stub = make({})
+    await d.query("example.org", "A")
+    await d.query("example.org.", "txt")
+    assert [(c[0], c[1]) for c in stub.calls] == [("example.org.", "A"), ("example.org.", "TXT")]
+    assert stub.calls[0][2] == {"lifetime": 2.0, "search": False}
+
+
+async def test_unsupported_rdtype_raises() -> None:
+    d, _ = make({})
+    with pytest.raises(ValueError):
+        await d.query("example.org", "SRV")
