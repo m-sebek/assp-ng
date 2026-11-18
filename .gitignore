@@ -5,3 +5,6 @@ __pycache__/
 .hypothesis/
 .coverage
 htmlcov/
+
+# Worktrees created by the Claude desktop app
+.claude/worktrees/
