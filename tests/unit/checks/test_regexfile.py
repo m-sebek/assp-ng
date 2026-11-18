@@ -2,7 +2,9 @@
 import time
 from pathlib import Path
 
-from asspng.checks.regexfile import REGEX_FILES, RegexFile, RegexLibrary
+import pytest
+
+from asspng.checks.regexfile import REGEX_FILES, RegexFile, RegexLibrary, Rule
 
 
 def parse(text: str) -> RegexFile:
@@ -63,3 +65,31 @@ def test_library_loads_known_files_only(tmp_path: Path) -> None:
     assert errors == [errors[0]] and errors[0].startswith("black.txt:2: ")
     assert len(lib.get("black").rules) == 1
     assert "black" in REGEX_FILES and len(REGEX_FILES) == 12
+
+
+class SlowPattern:
+    """A pattern needing 0.08 s per search that raises TimeoutError past its timeout."""
+
+    def search(self, text: str, timeout: float) -> None:
+        time.sleep(min(0.08, timeout))
+        if timeout < 0.08:
+            raise TimeoutError
+
+
+def test_deadline_is_shared_by_the_whole_file() -> None:
+    # each rule alone fits into 0.1 s; only a shared deadline cuts the second one short
+    rf = RegexFile("black", tuple(Rule(SlowPattern(), 1.0, n) for n in (1, 2, 3)))
+    start = time.monotonic()
+    hits = rf.search("x", timeout_s=0.1, max_hits=5)
+    elapsed = time.monotonic() - start
+    assert hits.timed_out
+    assert elapsed < 0.13  # a full budget per rule would end the second at about 0.16 s
+
+
+def test_expired_deadline_skips_the_remaining_rules(monkeypatch: pytest.MonkeyPatch) -> None:
+    rf = parse("one\ntwo")
+    clock = iter([0.0, 0.01, 5.0])  # deadline set, first rule runs, then the budget is gone
+    monkeypatch.setattr("asspng.checks.regexfile.time.monotonic", lambda: next(clock))
+    hits = rf.search("one two", timeout_s=1.0, max_hits=5)
+    assert hits.timed_out
+    assert [rule.line for rule in hits.rules] == [1]
