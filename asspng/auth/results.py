@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import authres  # type: ignore[import-untyped]
+import authres.dmarc  # type: ignore[import-untyped]
+
 
 @dataclass(frozen=True)
 class SpfResult:
@@ -31,3 +34,33 @@ class AuthResults:
     spf: SpfResult | None = None
     dkim: list[DkimSignature] | None = None
     dmarc: DmarcResult | None = None
+
+
+def authentication_results(
+    authserv_id: str, results: AuthResults, mail_from: str
+) -> str | None:
+    """Build the Authentication-Results field value (RFC 8601), or None."""
+    methods: list[object] = []
+    if results.spf is not None:
+        spf = results.spf
+        if spf.identity == "mailfrom" and mail_from:
+            methods.append(authres.SPFAuthenticationResult(
+                result=spf.result.lower(), smtp_mailfrom=mail_from))
+        else:
+            methods.append(authres.SPFAuthenticationResult(
+                result=spf.result.lower(), smtp_helo=spf.domain))
+    for sig in results.dkim or []:
+        methods.append(authres.DKIMAuthenticationResult(
+            result=sig.result.lower(),
+            header_d=sig.domain, header_s=sig.selector))
+    if results.dmarc is not None:
+        dmarc = results.dmarc
+        methods.append(authres.dmarc.DMARCAuthenticationResult(
+            result=dmarc.result.lower(),
+            result_comment=f"p={dmarc.policy}" if dmarc.policy else None,
+            header_from=dmarc.domain))
+    if not methods:
+        return None
+    header = authres.AuthenticationResultsHeader(
+        authserv_id=authserv_id, results=methods)
+    return str(header.header_value())
