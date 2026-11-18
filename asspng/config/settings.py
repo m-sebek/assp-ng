@@ -25,24 +25,43 @@ def _count(key: str, default: int, desc: str, level: Level = S, minimum: int = 0
     _add(key, "int", default, desc, level, minimum=minimum)
 
 
-def _check(name: str, ip_score: int, desc: str, level: Level = S) -> None:
+def _check(name: str, ip_score: int, desc: str, level: Level = S, *, mode: str = "block",
+           msg_score: int = 0, timeout_ms: int = 1000,
+           modes: tuple[str, ...] = MODES) -> None:
     p = f"checks.{name}"
-    _add(f"{p}.mode", "str", "block",
+    _add(f"{p}.mode", "str", mode,
          f"Mode of the {desc} check: off disables it, block rejects when it fails, "
          "monitor only logs, score adds msg_score to the message score, test logs what "
          "block would do. ip_score applies in every mode except off.",
-         level, choices=MODES)
+         level, choices=modes)
     _add(f"{p}.ip_score", "int", ip_score,
          f"Penalty-box score added to the client IP when the {desc} check fails, in every "
          "mode except off; 0 adds nothing.",
          level, minimum=0)
-    _add(f"{p}.msg_score", "int", 0,
+    _add(f"{p}.msg_score", "int", msg_score,
          f"Score added to the message when the {desc} check fails; used only in score "
          "mode, where 0 adds nothing.",
          level, minimum=0)
-    _add(f"{p}.timeout_ms", "int", 1000,
+    _add(f"{p}.timeout_ms", "int", timeout_ms,
          f"Maximum time in milliseconds the {desc} check may take before it is skipped.",
          level, minimum=1)
+
+
+def _outcome(check: str, outcome: str, msg: int, ip: int, desc: str) -> None:
+    """Register the message and IP score of one named outcome of a check."""
+    p = f"checks.{check}"
+    _add(f"{p}.score_{outcome}", "int", msg,
+         f"Score added to the message when {desc}; 0 adds nothing.", R, minimum=0)
+    _add(f"{p}.ip_score_{outcome}", "int", ip,
+         f"Penalty-box score added to the client IP when {desc}; 0 adds nothing.",
+         R, minimum=0)
+
+
+def _bonus(check: str, outcome: str, value: int, desc: str) -> None:
+    """Register the negative score (a bonus) given for one outcome of a check."""
+    _add(f"checks.{check}.bonus_{outcome}", "int", value,
+         f"Score added to the message (a negative value lowers it) when {desc}; "
+         "0 adds nothing.", R, minimum=-100, maximum=0)
 
 
 # --- identity -------------------------------------------------------------
@@ -152,6 +171,131 @@ _check("session_limits", 0, "session limits")
 _check("auth_limits", 20, "authentication limits")
 _check("user_rate", 0, "per-user rate limit", U)
 
+# Checks of subproject 2a. Each registers its mode, scores and timeout; named outcomes and
+# bonuses follow the check they belong to.
+_check("early_talker", 20, "early talker", msg_score=20)
+_add("checks.early_talker.wait_ms", "int", 0,
+     "Milliseconds the greeting is held back to see whether the client speaks first "
+     "(ASSP v1 early talker detection); 0 sends the greeting at once and waits for nothing.",
+     S, minimum=0)
+_check("droplist", 40, "drop list (client IP on the local drop list)", msg_score=40)
+_check("helo_forged", 150, "forged HELO (the client claims one of our own names)",
+       R, msg_score=150)
+_check("spamtrap", 50, "spam trap (recipient is a configured trap address)", R, msg_score=50)
+_check("greylist", 0, "greylisting", R)
+_check("helo_format", 10, "HELO format (the HELO is not a valid host name or address literal)",
+       R, mode="score", msg_score=10)
+_check("ptr", 0, "reverse DNS (PTR)", R, mode="score")
+_outcome("ptr", "missing", 10, 10, "the client address has no reverse DNS name")
+_outcome("ptr", "generic", 15, 15, "the reverse DNS name looks generated (a dynamic address)")
+_check("sender_domain", 0, "sender domain", R, mode="score", timeout_ms=3000)
+_outcome("sender_domain", "no_mx", 10, 10, "the sender domain has no MX record")
+_outcome("sender_domain", "no_mx_no_a", 15, 15,
+         "the sender domain has neither an MX nor an address record")
+_outcome("sender_domain", "invalid_tld", 15, 15,
+         "the sender domain ends in an unknown top-level domain")
+_check("spf", 0, "SPF", R, mode="score", timeout_ms=5000)
+_outcome("spf", "neutral", 5, 5, "SPF evaluates to neutral")
+_outcome("spf", "softfail", 20, 20, "SPF evaluates to softfail")
+_outcome("spf", "fail", 30, 30, "SPF evaluates to fail")
+_outcome("spf", "error", 10, 10, "SPF evaluates to temperror or permerror")
+_outcome("spf", "none", 0, 0, "the sender domain publishes no SPF record")
+_bonus("spf", "pass", -5, "SPF passes")
+_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=5000)
+_outcome("dkim", "fail", 5, 0, "a DKIM signature is present but does not verify")
+_bonus("dkim", "pass", -5, "a DKIM signature verifies")
+_add("checks.dkim.max_signatures", "int", 5,
+     "Maximum number of DKIM signatures verified in one message; further signatures are "
+     "ignored.", S, minimum=1)
+_check("dmarc", 0, "DMARC", R, mode="score", timeout_ms=3000,
+       modes=("off", "monitor", "score", "test"))
+_outcome("dmarc", "reject", 30, 0, "DMARC fails and the domain policy is reject")
+_outcome("dmarc", "quarantine", 15, 0, "DMARC fails and the domain policy is quarantine")
+_outcome("dmarc", "none", 0, 0, "DMARC fails and the domain policy is none")
+_add("dmarc.action", "str", "score",
+     "What a DMARC failure leads to: score adds the outcome scores above, policy also "
+     "rejects the message when the domain policy is reject.",
+     R, choices=("score", "policy"))
+_check("local_spoof", 20, "local sender spoofing (a local sender address from an "
+       "unauthenticated outside client)", R, mode="score", msg_score=20)
+_check("dnsbl", 0, "DNS blocklist", R, timeout_ms=5000)
+_outcome("dnsbl", "listed", 100, 100, "the client IP is listed by enough DNS blocklists")
+_outcome("dnsbl", "partial", 50, 50, "the client IP is listed by some DNS blocklists")
+_check("rwl", 0, "DNS allowlist", R, mode="score", timeout_ms=3000)
+_bonus("rwl", "low", -5, "the client IP is on a DNS allowlist with low trust")
+_bonus("rwl", "medium", -10, "the client IP is on a DNS allowlist with medium trust")
+_bonus("rwl", "high", -15, "the client IP is on a DNS allowlist with high trust")
+_check("tls_bonus", 0, "TLS bonus", R, mode="score")
+_bonus("tls_bonus", "tls", -10, "the client delivers over TLS")
+_check("same_subject", 150, "same subject (many messages with one subject)", R,
+       mode="score", msg_score=150)
+_check("mail_loop", 0, "mail loop (too many of our own Received headers)", R)
+_check("regex_black", 40, "regular-expression blacklist", R, msg_score=40)
+_check("regex_bomb", 20, "regular-expression bomb words in the body", R,
+       mode="score", msg_score=20)
+_check("regex_header", 20, "regular-expression header rules", R, mode="score", msg_score=20)
+
+# --- DNS blocklists and allowlists -------------------------------------------------
+_add("dnsbl.zones", "list[str]",
+     ["zen.spamhaus.org=>1=>v6", "bl.spamcop.net=>1", "dnsbl-1.uceprotect.net=>2=>v6",
+      "bl.spameatingmonkey.net=>1.2", "b.barracudacentral.org=>1",
+      "v4.fullbogons.cymru.com=>1"],
+     "DNS blocklist zones, each written zone=>weight, or zone=>weight=>v6 when the zone also "
+     "lists IPv6 addresses. The weights of the zones that list the client IP are added up.")
+_add("dnsbl.max_weight", "int", 50,
+     "Largest total zone weight that counts; a higher total is capped to this value.",
+     S, minimum=1)
+_add("dnsbl.max_hits", "int", 2,
+     "Number of listing zones at which the client IP counts as listed; fewer listings count "
+     "as partial.", S, minimum=1)
+_add("rwl.zones", "list[str]", ["list.dnswl.org"],
+     "DNS allowlist zones that are queried for the client IP.")
+
+# --- greylisting, repeated subjects, mail loops, spam traps, regular expressions ---
+_add("greylist.embargo", "duration", "5m",
+     "How long a new sender, client and recipient triplet is temporarily refused.")
+_add("greylist.window", "duration", "28h",
+     "How long after the embargo a retry of a greylisted triplet is accepted.")
+_add("greylist.expiry", "duration", "36d",
+     "How long an accepted greylist triplet stays known without further mail.")
+_add("greylist.ipv4_prefix", "int", 24,
+     "Prefix length in bits of an IPv4 client address used in a greylist triplet.",
+     S, minimum=0, maximum=32)
+_add("greylist.ipv6_prefix", "int", 64,
+     "Prefix length in bits of an IPv6 client address used in a greylist triplet.",
+     S, minimum=0, maximum=128)
+_add("same_subject.limit", "int", 5,
+     "Number of messages with the same subject within the interval that triggers the check.",
+     S, minimum=1)
+_add("same_subject.interval", "duration", "1h",
+     "Time window in which messages with the same subject are counted.")
+_add("same_subject.expiry", "duration", "360d",
+     "How long a remembered subject is kept before it is forgotten.")
+_add("mail_loop.max_own", "int", 10,
+     "Number of Received headers added by this host at which a message counts as a loop.",
+     S, minimum=1)
+_add("spamtrap.addresses", "list[str]", [],
+     "Recipient addresses that are spam traps; a message to one of them fails the check.")
+_add("regex.max_score", "int", 70,
+     "Largest total score that regular-expression rules can add to one message.")
+_add("regex.max_hits", "int", 3,
+     "Number of rule matches after which the regular-expression rules stop for a message.",
+     S, minimum=1)
+_add("regex.max_body_bytes", "int", 65536,
+     "Number of bytes of the message body that the regular-expression rules look at.",
+     S, minimum=1024)
+_add("regex.search_timeout_ms", "int", 250,
+     "Milliseconds one regular-expression search may take before it is abandoned.",
+     S, minimum=1)
+
+# --- worker pool ------------------------------------------------------------------
+_add("pool.threads", "int", 8,
+     "Number of worker threads that run blocking checks such as DKIM verification.",
+     S, minimum=1)
+_add("pool.queue", "int", 64,
+     "Number of jobs that may wait for a worker thread; further jobs are skipped. "
+     "0 allows no waiting jobs.", S, minimum=0)
+
 # --- scoring and test mode ----------------------------------------------------
 _add("testmode", "bool", False,
      "When true, messages are only tagged and logged and never rejected.", R)
@@ -184,6 +328,7 @@ _count("timeouts.shutdown", 30,
        "Seconds that open sessions get to finish when the service stops.", minimum=1)
 _count("timeouts.ptr", 3,
        "Seconds allowed for the reverse DNS lookup of the client address.", minimum=1)
+_count("timeouts.dns", 3, "Seconds allowed for one DNS query made by a check.", minimum=1)
 
 # --- buffers and size ---------------------------------------------------------
 _count("buffer.memory_per_message", 1048576,
