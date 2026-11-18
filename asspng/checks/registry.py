@@ -7,6 +7,7 @@ the tests exercise the same checks in the same order as production.
 from __future__ import annotations
 
 from asspng.checks.base import Check
+from asspng.checks.connection import EarlyTalkerCheck, TlsBonusCheck
 from asspng.checks.limits import (
     AuthLimitsCheck,
     ConnLimitsCheck,
@@ -24,4 +25,4 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
     its refused connections neither use the rate counter nor add score.
     """
     return [PenaltyBoxCheck(box), ConnLimitsCheck(), SessionLimitsCheck(), AuthLimitsCheck(),
-            UserRateCheck()]
+            UserRateCheck(), EarlyTalkerCheck(), TlsBonusCheck()]

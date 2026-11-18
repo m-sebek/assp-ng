@@ -206,9 +206,24 @@ class Session:
             return
         # The checks' lookups run while the backend connects.
         self._deps.engine.prefetch(Phase.CONNECT, self._check_context())
-        if await self._connect_backend():
+        if await self._connect_backend() and await self._greeting_checks():
             await self._reply(self._banner())
             await self._command_loop()
+
+    async def _greeting_checks(self) -> bool:
+        """The GREETING phase (early talker): did the client send before the banner? A
+        refusal replaces the banner; the buffered bytes are never read or logged."""
+        wait_ms = self._int("checks.early_talker.wait_ms")
+        if wait_ms > 0:
+            await asyncio.sleep(wait_ms / 1000)
+        # Peek only: the length of asyncio.StreamReader's private buffer, no data is read.
+        self._info.early_data = len(self._reader._buffer) > 0  # type: ignore[attr-defined]
+        decision = await self._deps.engine.run_phase(Phase.GREETING, self._check_context())
+        if decision.outcome is Outcome.CONTINUE:
+            return True
+        _log.info("s=%s rejected at greeting", self.id)
+        await self._finish("rejected", decision.reply or R_REJECT)
+        return False
 
     async def _admit(self) -> bool:
         """Refusals before the backend is contacted; acquires the connection slot."""
