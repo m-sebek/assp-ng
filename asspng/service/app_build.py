@@ -60,8 +60,9 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
         ladder_s=_durations(config, "penalty_box.ladder"),
         history_s=number("penalty_box.history"), clock=clock)
 
-    async def add_ip_score(ctx: CheckContext, points: int, reason: str) -> None:
-        await box.add_score(ctx.session.net_key, points, reason)
+    async def add_ip_score(ctx: CheckContext, points: int, reason: str,
+                           net: str) -> None:
+        await box.add_score(net, points, reason)
 
     return Runtime(config, PolicyResolver(config), box,
                    CheckEngine(default_checks(box), add_ip_score, on_check_error))

@@ -264,7 +264,8 @@ def _own_fields(session: Session, txn: TransactionInfo, ctx: CheckContext) -> by
         fields.append(_field("X-ASSP-NG-Score", f"{txn.score} ({details})"))
     if txn.warn:
         warn = ctx.setting("scoring.warn")
-        fields.append(_field("X-ASSP-NG-Warning", f"score {txn.score} above warning level {warn}"))
+        text = "; ".join(txn.marks) or f"score {txn.score} above warning level {warn}"
+        fields.append(_field("X-ASSP-NG-Warning", text))
     if txn.would_reject:
         fields.append(_field("X-ASSP-NG-Test", "would reject: " + "; ".join(txn.would_reject)))
     return b"".join(fields)

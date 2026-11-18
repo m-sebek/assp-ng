@@ -7,10 +7,12 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Protocol
 
+from asspng.auth.results import AuthResults
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import Policy
 from asspng.config.registry import Level, Registry
 from asspng.config.settings import REGISTRY
+from asspng.net.dns import PtrResult
 from asspng.net.ipnet import IPAddress, is_private
 from asspng.proxy.buffer import MessageBuffer
 from asspng.proxy.connections import ConnectionTracker
@@ -27,6 +29,7 @@ class Phase(Enum):
     RCPT = 5
     HEADER = 6
     BODY = 7
+    GREETING = 8
 
 
 class Mode(Enum):
@@ -45,6 +48,12 @@ class CheckResult:
     reason: str = ""
     reply: Reply | None = None
     temporary: bool = False
+    bonus: int = 0  # <= 0: added to the message score in BLOCK and SCORE mode, hit or not
+    score_only: bool = False  # a hit in BLOCK mode scores instead of rejecting
+    skip_ip_score: bool = False  # the hit adds no IP score
+    enforce: bool = False  # a hit that blocks in SCORE mode too (MONITOR and TEST only log)
+    mark: str = ""  # forces the warning band, with this text in X-ASSP-NG-Warning
+    ip_net: str = ""  # network key for the IP score; empty means the session's
 
 
 NEUTRAL = CheckResult(False)
@@ -77,6 +86,10 @@ class SessionInfo:
     score: int = 0
     reasons: list[tuple[str, int]] = field(default_factory=list)
     would_reject: list[str] = field(default_factory=list)
+    early_data: bool = False
+    relay: bool = False
+    ptr: PtrResult | None = None
+    flags: set[str] = field(default_factory=set)  # per-session markers
 
 
 def spared_from_ip_score(session: SessionInfo) -> bool:
@@ -99,6 +112,11 @@ class TransactionInfo:
     warn: bool
     message: MessageBuffer | None
     score_limit_noted: bool = False
+    auth: AuthResults = field(default_factory=AuthResults)
+    log: dict[str, str] = field(default_factory=dict)  # extra maillog fields
+    marks: list[str] = field(default_factory=list)
+    origin_ip: IPAddress | None = None
+    origin_net: str = ""
 
 
 @dataclass
@@ -134,6 +152,9 @@ class CheckContext:
 class Check(Protocol):
     name: str
     phases: frozenset[Phase]
-    exempt: frozenset[str]  # subset of {"trusted", "authenticated"}
+    exempt: frozenset[str]  # subset of {"trusted", "authenticated", "relay"}
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult: ...
+
+    # Optional: ``prefetch(self, ctx: CheckContext, trigger: Phase) -> None`` starts early
+    # lookups; the engine calls it through ``CheckEngine.prefetch`` when it exists.

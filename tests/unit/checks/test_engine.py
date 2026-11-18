@@ -28,12 +28,19 @@ from asspng.state.memory_store import MemoryStore
 class Stub:
     def __init__(self, name: str, result: CheckResult = NEUTRAL, *,
                  exempt: frozenset[str] = frozenset(), raises: Exception | None = None,
-                 delay: float = 0.0, phases: frozenset[Phase] | None = None) -> None:
+                 delay: float = 0.0, phases: frozenset[Phase] | None = None,
+                 prefetch: bool = False) -> None:
         self.name = name
         self.phases = phases or frozenset(Phase)
         self.exempt = exempt
         self.result, self.raises, self.delay = result, raises, delay
         self.calls = 0
+        self.prefetched: list[Phase] = []
+        if prefetch:
+            self.prefetch = self._prefetch
+
+    def _prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
+        self.prefetched.append(trigger)
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         self.calls += 1
@@ -65,10 +72,12 @@ class Env:
             self.session, self.txn, snap, resolver.default_policy(), resolver.for_sender(""),
             MemoryStore(100, lambda: 0.0), lambda: 0.0, ConnectionTracker())
         self.sink_calls: list[tuple[int, str]] = []
+        self.sink_nets: list[str] = []
         self.errors: list[tuple[str, BaseException]] = []
 
-    async def _sink(self, ctx: CheckContext, score: int, reason: str) -> None:
+    async def _sink(self, ctx: CheckContext, score: int, reason: str, net: str) -> None:
         self.sink_calls.append((score, reason))
+        self.sink_nets.append(net)
 
     def engine(self, *checks: Stub) -> CheckEngine:
         return CheckEngine(checks, self._sink, lambda n, e: self.errors.append((n, e)))
@@ -236,7 +245,7 @@ async def test_cancellation_propagates(etc_dir: Path) -> None:
 async def test_sink_error_is_neutral(etc_dir: Path) -> None:
     env = Env(etc_dir, mode("penalty_box", "monitor"))
 
-    async def bad_sink(ctx: CheckContext, score: int, reason: str) -> None:
+    async def bad_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
         raise RuntimeError("sink")
 
     engine = CheckEngine([Stub("penalty_box", HIT)], bad_sink,
@@ -248,7 +257,7 @@ async def test_sink_error_is_neutral(etc_dir: Path) -> None:
 async def test_sink_error_does_not_change_block_decision(etc_dir: Path) -> None:
     env = Env(etc_dir, mode("penalty_box", "block"))
 
-    async def bad_sink(ctx: CheckContext, score: int, reason: str) -> None:
+    async def bad_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
         raise RuntimeError("sink")
 
     engine = CheckEngine([Stub("penalty_box", HIT)], bad_sink,
@@ -452,3 +461,124 @@ async def test_no_tap_no_lines(etc_dir: Path) -> None:
     env = Env(etc_dir, mode("penalty_box", "block"))
     assert env.ctx.tap is None
     assert (await env.run(Stub("penalty_box", HIT))).outcome is Outcome.REJECT
+
+
+R_ENF = Reply.of(550, "5.7.1 enforced")
+
+
+@pytest.mark.parametrize("check_mode,applied", [
+    ("block", True), ("score", True), ("monitor", False), ("test", False)])
+async def test_bonus_applies_in_block_and_score_modes_without_a_hit(
+        etc_dir: Path, check_mode: str, applied: bool) -> None:
+    env = Env(etc_dir, mode("penalty_box", check_mode))
+    assert env.txn is not None
+    env.txn.score = 20
+    d = await env.run(Stub("penalty_box", CheckResult(False, bonus=-5, reason="good")))
+    assert d.outcome is Outcome.CONTINUE
+    assert env.txn.score == (15 if applied else 20)
+    assert env.txn.reasons == ([("penalty_box: good", -5)] if applied else [])
+    assert env.sink_calls == []
+
+
+async def test_bonus_counts_under_testmode(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "score"), domain_policy="testmode = true\n")
+    await env.run(Stub("penalty_box", CheckResult(False, bonus=-5, reason="good")))
+    assert env.txn is not None and env.txn.score == -5
+
+
+async def test_score_only_hit_scores_instead_of_blocking_in_block_mode(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "block"))
+    d = await env.run(Stub("penalty_box", CheckResult(
+        True, msg_score=30, score_only=True, reason="r")))
+    assert d.outcome is Outcome.CONTINUE
+    assert env.txn is not None and env.txn.score == 30
+
+
+async def test_mark_forces_the_warning_band(etc_dir: Path) -> None:
+    mark = "DMARC quarantine policy of example.com"
+    env = Env(etc_dir, mode("penalty_box", "score", msg_score=0))
+    await env.run(Stub("penalty_box", CheckResult(True, msg_score=0, mark=mark, reason="r")))
+    assert env.txn is not None
+    assert env.txn.warn is True and env.txn.marks == [mark] and env.txn.score == 0
+
+
+async def test_mark_before_mail_is_ignored(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "score"), with_txn=False)
+    d = await env.run(Stub("penalty_box", CheckResult(True, mark="m", reason="r")),
+                      phase=Phase.CONNECT)
+    assert d.outcome is Outcome.CONTINUE
+
+
+async def test_enforce_hit_blocks_in_score_mode_and_not_in_monitor_or_test(
+        etc_dir: Path) -> None:
+    hit = CheckResult(True, enforce=True, reply=R_ENF, reason="r")
+    env = Env(etc_dir, mode("penalty_box", "score"))
+    d = await env.run(Stub("penalty_box", hit))
+    assert (d.outcome, d.reply) == (Outcome.REJECT, R_ENF)
+    tmp = CheckResult(True, enforce=True, temporary=True, reason="r")
+    d = await env.run(Stub("penalty_box", tmp))
+    assert (d.outcome, d.reply) == (Outcome.TEMPFAIL, R_TEMPFAIL)
+    for m in ("monitor", "test"):
+        env = Env(etc_dir, mode("penalty_box", m))
+        d = await env.run(Stub("penalty_box", hit))
+        assert d.outcome is Outcome.CONTINUE and d.reply is None
+
+
+async def test_enforce_hit_in_test_mode_notes_would_reject(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "test"))
+    d = await env.run(Stub("penalty_box", CheckResult(True, enforce=True, reason="r")))
+    assert d.would_reject == ("penalty_box: r",)
+
+
+async def test_enforce_hit_under_testmode_is_a_would_reject_note(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "score"), domain_policy="testmode = true\n")
+    d = await env.run(Stub("penalty_box", CheckResult(True, enforce=True, reason="r")))
+    assert d.outcome is Outcome.CONTINUE and d.would_reject == ("penalty_box: r",)
+
+
+async def test_skip_ip_score(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "monitor", ip_score=150))
+    await env.run(Stub("penalty_box", CheckResult(True, skip_ip_score=True, reason="r")))
+    assert env.sink_calls == []
+
+
+async def test_ip_net_sends_the_ip_score_to_that_network(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "monitor"))
+    await env.run(Stub("penalty_box", CheckResult(
+        True, ip_score=5, ip_net="198.51.100.0/24", reason="r")))
+    await env.run(Stub("penalty_box", CheckResult(True, ip_score=5, reason="r")))
+    assert env.sink_nets == ["198.51.100.0/24", "8.8.8.8/32"]
+
+
+async def test_relay_exemption(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "block"))
+    stub = Stub("penalty_box", HIT, exempt=frozenset({"relay"}))
+    env.session.relay = True
+    assert (await env.run(stub)).outcome is Outcome.CONTINUE and stub.calls == 0
+    env.session.relay = False
+    assert (await env.run(stub)).outcome is Outcome.REJECT
+
+
+async def test_prefetch_skips_off_and_exempt_checks(etc_dir: Path) -> None:
+    env = Env(etc_dir, {**mode("penalty_box", "score"), **mode("session_limits", "off"),
+                        **mode("auth_limits", "score"), **mode("user_rate", "score")})
+    on = Stub("penalty_box", prefetch=True)
+    off = Stub("session_limits", prefetch=True)
+    exempt = Stub("auth_limits", exempt=frozenset({"relay"}), prefetch=True)
+    plain = Stub("user_rate")
+    env.session.relay = True
+    env.engine(on, off, exempt, plain).prefetch(Phase.CONNECT, env.ctx)
+    assert on.prefetched == [Phase.CONNECT]
+    assert off.prefetched == [] and exempt.prefetched == []
+
+
+async def test_prefetch_errors_go_to_on_error(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "score"))
+    boom = Stub("penalty_box", prefetch=True)
+
+    def bad(ctx: CheckContext, trigger: Phase) -> None:
+        raise RuntimeError("x")
+
+    boom.prefetch = bad  # type: ignore[method-assign]
+    env.engine(boom).prefetch(Phase.CONNECT, env.ctx)
+    assert [n for n, _ in env.errors] == ["penalty_box"]

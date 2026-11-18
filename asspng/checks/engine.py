@@ -62,7 +62,7 @@ class CheckEngine:
     def __init__(
         self,
         checks: Sequence[Check],
-        ip_score_sink: Callable[[CheckContext, int, str], Awaitable[None]],
+        ip_score_sink: Callable[[CheckContext, int, str, str], Awaitable[None]],
         on_error: Callable[[str, BaseException], None],
     ) -> None:
         self._checks = tuple(checks)
@@ -84,6 +84,8 @@ class CheckEngine:
             started = time.perf_counter()
             result = await self._run_check(check, ctx, phase, settings.timeout_s)
             ms = (time.perf_counter() - started) * 1000
+            if result is not None and result.bonus:
+                self._bonus(check, ctx, settings, result, phase)
             if result is None or not result.hit:
                 _tap(ctx, phase, check.name, "error" if result is None else "pass", ms=ms)
                 continue
@@ -101,6 +103,28 @@ class CheckEngine:
             return Decision(Outcome.REJECT, rejected, tuple(notes))
         return Decision(Outcome.CONTINUE, None, tuple(notes))
 
+    def prefetch(self, trigger: Phase, ctx: CheckContext) -> None:
+        """Let the checks that want it start early lookups; never raises."""
+        for check in self._checks:
+            start = getattr(check, "prefetch", None)
+            if start is None:
+                continue
+            settings = self._settings(check, ctx)
+            if settings is None or settings.mode is Mode.OFF or self._exempt(check, ctx):
+                continue
+            try:
+                start(ctx, trigger)
+            except Exception as exc:
+                self._on_error(check.name, exc)
+
+    @staticmethod
+    def _bonus(check: Check, ctx: CheckContext, settings: CheckSettings, result: CheckResult,
+               phase: Phase) -> None:
+        """A bonus counts in BLOCK and SCORE mode (also under test mode); never IP score."""
+        if settings.mode in (Mode.BLOCK, Mode.SCORE):
+            _add_score(ctx, f"{check.name}: {result.reason}", result.bonus)
+        _tap(ctx, phase, check.name, "bonus", score=result.bonus, reason=result.reason)
+
     def _settings(self, check: Check, ctx: CheckContext) -> CheckSettings | None:
         prefix = f"checks.{check.name}"
         try:
@@ -117,7 +141,8 @@ class CheckEngine:
     @staticmethod
     def _exempt(check: Check, ctx: CheckContext) -> bool:
         return ("trusted" in check.exempt and ctx.session.trusted) or (
-            "authenticated" in check.exempt and bool(ctx.session.auth_user))
+            "authenticated" in check.exempt and bool(ctx.session.auth_user)) or (
+            "relay" in check.exempt and ctx.session.relay)
 
     async def _run_check(self, check: Check, ctx: CheckContext, phase: Phase,
                          timeout_s: float) -> CheckResult | None:
@@ -131,10 +156,10 @@ class CheckEngine:
     async def _ip_score(self, ctx: CheckContext, settings: CheckSettings,
                         result: CheckResult) -> None:
         score = result.ip_score or settings.ip_score
-        if score <= 0 or spared_from_ip_score(ctx.session):
+        if score <= 0 or result.skip_ip_score or spared_from_ip_score(ctx.session):
             return
         try:
-            await self._sink(ctx, score, result.reason)
+            await self._sink(ctx, score, result.reason, result.ip_net or ctx.session.net_key)
         except Exception as exc:
             self._on_error("ip_score", exc)
 
@@ -153,20 +178,25 @@ class CheckEngine:
         """Apply one hit; return (outcome, reply) when it ends the phase."""
         note = f"{check.name}: {result.reason}"
         mode = settings.mode
-        if mode is Mode.BLOCK and not testmode:
+        blocks = (mode is Mode.BLOCK and not result.score_only) or (
+            mode is Mode.SCORE and result.enforce)
+        if blocks and not testmode:
             if result.temporary:
                 return Outcome.TEMPFAIL, result.reply or R_TEMPFAIL
             return Outcome.REJECT, result.reply or R_REJECT
         session_id = ctx.session.session_id
-        if mode in (Mode.BLOCK, Mode.TEST):
+        if blocks or mode is Mode.TEST:
             notes.append(note)
             _log.info("s=%s would reject: %s", session_id, note)
         elif mode is Mode.MONITOR:
             _log.info("s=%s monitor: %s", session_id, note)
-        elif mode is Mode.SCORE:
+        else:  # SCORE, or BLOCK with a score-only result
             score = result.msg_score or settings.msg_score
             if score != 0:
                 _add_score(ctx, note, score)
+        if mode in (Mode.BLOCK, Mode.SCORE) and result.mark and ctx.txn is not None:
+            ctx.txn.warn = True
+            ctx.txn.marks.append(result.mark)
         return None
 
     def _score_limit(self, ctx: CheckContext, phase: Phase, notes: list[str]) -> Reply | None:
@@ -207,9 +237,11 @@ class CheckEngine:
 
 def _hit_outcome(mode: Mode, testmode: bool, result: CheckResult) -> str:
     """The debug name of what a hit did (see ``CheckEngine._apply``)."""
-    if mode is Mode.BLOCK and not testmode:
+    blocks = (mode is Mode.BLOCK and not result.score_only) or (
+        mode is Mode.SCORE and result.enforce)
+    if blocks and not testmode:
         return "tempfail" if result.temporary else "reject"
-    if mode in (Mode.BLOCK, Mode.TEST):
+    if blocks or mode is Mode.TEST:
         return "would-reject"
     return "monitor" if mode is Mode.MONITOR else "score"
 

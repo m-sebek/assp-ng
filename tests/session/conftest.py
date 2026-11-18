@@ -283,8 +283,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
             ladder_s=[86400, 604800], history_s=7776000, clock=time.time)
         check_errors: list[tuple[str, BaseException]] = []
 
-        async def ip_score_sink(ctx: CheckContext, score: int, reason: str) -> None:
-            await box.add_score(ctx.session.net_key, score, reason)
+        async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
+            await box.add_score(net, score, reason)
 
         engine = CheckEngine(
             [*default_checks(box), *checks],  # the production list and order (R63)
