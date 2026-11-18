@@ -85,7 +85,7 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
     return CheckServices(dns=dns, pool=pool, psl=psl, domains=domains,
                          hostname=config_text(config, "hostname"),
                          listener_addresses=listener_addresses(config.listeners),
-                         alert=alert, health=health)
+                         alert=alert, health=health, regex=config.regex)
 
 
 def build_state(config: ConfigSnapshot, clock: Callable[[], float],

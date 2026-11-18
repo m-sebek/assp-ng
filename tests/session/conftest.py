@@ -310,7 +310,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
                 hostname=str(snap.system["hostname"]),
                 listener_addresses=listener_addresses(snap.listeners),
                 alert=lambda event, message: alerts.append((event, message)),
-                health=health.record)
+                health=health.record, regex=snap.regex)
 
         async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
             await box.add_score(net, score, reason)

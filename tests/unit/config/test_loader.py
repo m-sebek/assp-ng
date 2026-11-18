@@ -439,3 +439,12 @@ def test_health_listen_must_be_loopback_host_and_port(etc_dir: Path, listen: str
     (err,) = errors_of(etc_dir)
     assert "assp-ng.toml" in err and "health.listen" in err
     assert listen not in err
+
+
+def test_config_check_reports_regex_errors(etc_dir: Path) -> None:
+    (etc_dir / "regex").mkdir()
+    (etc_dir / "regex" / "black.txt").write_text("good\n(bad\n", encoding="utf-8")
+    snap = load_config(etc_dir)
+    assert len(snap.regex.get("black").rules) == 1
+    assert len(snap.regex_errors) == 1 and snap.regex_errors[0].startswith("black.txt:2: ")
+    assert load_config(etc_dir / ".").regex.get("bomb").rules == ()

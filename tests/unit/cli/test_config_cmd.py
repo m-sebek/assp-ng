@@ -573,3 +573,12 @@ def test_symlinked_lock_file_is_refused(etc_dir: Path, tmp_path_factory: pytest.
     assert run("config", "set", "testmode", "true") == 1
     assert ".assp-ng.lock" in capsys.readouterr().err
     assert victim.read_text() == "keep" and not (etc_dir / "default.toml").read_text()
+
+
+def test_check_reports_regex_errors_as_fail(etc_dir: Path, run: Callable[..., int],
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+    (etc_dir / "regex").mkdir()
+    (etc_dir / "regex" / "bomb.txt").write_text("(bad\n", encoding="utf-8")
+    assert run("config", "check", probes=good_probes([])) == 1
+    assert any(line.startswith("FAIL regex: bomb.txt:1: ")
+               for line in capsys.readouterr().out.splitlines())

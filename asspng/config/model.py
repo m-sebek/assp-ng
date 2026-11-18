@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
+from asspng.checks.regexfile import RegexLibrary
 from asspng.net.ipnet import NetworkSet
 
 
@@ -55,6 +56,8 @@ class ConfigSnapshot:
     trusted: NetworkSet
     exempt: NetworkSet
     etc_dir: Path
+    regex: RegexLibrary
+    regex_errors: tuple[str, ...] = ()
 
     def get(self, key: str) -> object:
         """Return a SYSTEM value; raises KeyError for any other key."""

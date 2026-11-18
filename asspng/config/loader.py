@@ -8,6 +8,7 @@ single ConfigError, or returns one immutable ConfigSnapshot.
 from __future__ import annotations
 
 import ipaddress
+import logging
 import re
 import socket
 import tomllib
@@ -19,6 +20,7 @@ from typing import Protocol, TypeVar
 
 from sqlalchemy.engine import make_url
 
+from asspng.checks.regexfile import RegexLibrary
 from asspng.config.errors import ConfigError
 from asspng.config.model import (
     CertificateConfig,
@@ -38,6 +40,7 @@ class _Named(Protocol):
 
 
 _T = TypeVar("_T", bound=_Named)
+_log = logging.getLogger(__name__)
 _NAME_RE = re.compile(r"[A-Za-z0-9_-]+")
 _ARRAYS = ("listener", "tls.certificate")
 _LISTENER_FIELDS = frozenset({
@@ -467,6 +470,10 @@ def load_config(etc_dir: Path, registry: Registry = REGISTRY) -> ConfigSnapshot:
     trusted = _load_networks(etc_dir / "trusted-networks.txt", errors)
     exempt = _load_networks(etc_dir / "exempt-networks.txt", errors)
 
+    regex_library, regex_errors = RegexLibrary.load(etc_dir / "regex")
+    for problem in regex_errors:  # not configuration errors: start and reload keep working
+        _log.warning("regex file problem, line skipped: %s", problem)
+
     if errors:
         raise ConfigError(errors)
 
@@ -495,4 +502,6 @@ def load_config(etc_dir: Path, registry: Registry = REGISTRY) -> ConfigSnapshot:
         trusted=trusted,
         exempt=exempt,
         etc_dir=etc_dir,
+        regex=regex_library,
+        regex_errors=tuple(regex_errors),
     )

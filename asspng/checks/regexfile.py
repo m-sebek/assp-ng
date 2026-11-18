@@ -1,0 +1,123 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Admin-editable regular-expression files with weights and a hard search time limit.
+
+One rule per line: ``regex`` or ``regex=>weight``. Matching uses python3-regex, whose
+``search(timeout=...)`` bounds a pathological pattern; a whole file shares one deadline.
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import regex  # type: ignore[import-untyped]
+
+REGEX_FILES = ("black", "bomb", "suspicious", "charsets", "header", "subject", "sender",
+               "invalid-helo", "valid-helo", "invalid-ptr", "valid-ptr", "same-subject-skip")
+_FLAGS = regex.IGNORECASE | regex.VERSION0
+
+
+@dataclass(frozen=True)
+class Rule:
+    pattern: regex.Pattern[str]
+    weight: float
+    line: int
+
+
+@dataclass(frozen=True)
+class RegexHits:
+    rules: tuple[Rule, ...]
+    timed_out: bool
+
+    @property
+    def weight(self) -> float:
+        return sum(rule.weight for rule in self.rules)
+
+
+def _split_weight(line: str) -> tuple[str, float]:
+    head, sep, tail = line.rpartition("=>")
+    if sep and head:
+        try:
+            return head.strip(), float(tail)
+        except ValueError:
+            pass
+    return line, 1.0
+
+
+class RegexFile:
+    def __init__(self, name: str, rules: tuple[Rule, ...] = ()) -> None:
+        self.name = name
+        self.rules = rules
+
+    @classmethod
+    def parse(cls, name: str, text: str) -> tuple[RegexFile, list[str]]:
+        rules: list[Rule] = []
+        errors: list[str] = []
+        for number, raw in enumerate(text.splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            source, weight = _split_weight(line)
+            try:
+                rules.append(Rule(regex.compile(source, _FLAGS), weight, number))
+            except (regex.error, ValueError, OverflowError, RecursionError) as exc:
+                errors.append(f"{name}.txt:{number}: {exc}")
+        return cls(name, tuple(rules)), errors
+
+    @classmethod
+    def load(cls, path: Path) -> RegexFile:
+        """The file at ``path`` (empty when missing or unreadable), ignoring bad lines."""
+        return cls._read(path.stem, path)[0]
+
+    @classmethod
+    def _read(cls, name: str, path: Path) -> tuple[RegexFile, list[str]]:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return cls(name), []
+        except OSError as exc:
+            return cls(name), [f"{name}.txt: cannot read: {exc.strerror or type(exc).__name__}"]
+        return cls.parse(name, text)
+
+    def search(self, text: str, *, timeout_s: float, max_hits: int) -> RegexHits:
+        """Rules matching ``text`` (each at most once, up to ``max_hits``); one deadline
+        covers the whole file and an expired one ends the search with ``timed_out``."""
+        deadline = time.monotonic() + timeout_s
+        hits: list[Rule] = []
+        for rule in self.rules:
+            if len(hits) >= max_hits:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return RegexHits(tuple(hits), True)
+            try:
+                if rule.pattern.search(text, timeout=remaining):
+                    hits.append(rule)
+            except TimeoutError:
+                return RegexHits(tuple(hits), True)
+        return RegexHits(tuple(hits), False)
+
+    def matches_any(self, text: str, *, timeout_s: float) -> bool:
+        """True when some rule matches in time; a timeout counts as no match."""
+        return bool(self.search(text, timeout_s=timeout_s, max_hits=1).rules)
+
+
+class RegexLibrary:
+    def __init__(self, files: dict[str, RegexFile]) -> None:
+        self._files = files
+
+    @classmethod
+    def load(cls, directory: Path) -> tuple[RegexLibrary, list[str]]:
+        files: dict[str, RegexFile] = {}
+        errors: list[str] = []
+        for name in REGEX_FILES:
+            files[name], found = RegexFile._read(name, directory / f"{name}.txt")
+            errors.extend(found)
+        return cls(files), errors
+
+    @classmethod
+    def empty(cls) -> RegexLibrary:
+        return cls({})
+
+    def get(self, name: str) -> RegexFile:
+        return self._files.get(name) or RegexFile(name)

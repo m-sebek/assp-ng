@@ -266,6 +266,8 @@ def cmd_check(args: argparse.Namespace, deps: Deps) -> int:
         return 1
     report(True, "config", f"{len(snap.listeners)} listeners, "
                            f"{len(snap.certificates)} certificates")
+    for problem in snap.regex_errors:
+        report(False, "regex", problem)
     url = str(snap.get("database.url"))
     if url:
         probe("database", partial(deps.probes.database, url))
