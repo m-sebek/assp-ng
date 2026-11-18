@@ -241,11 +241,13 @@ _add("dnsbl.zones", "list[str]",
       "bl.spameatingmonkey.net=>1.2", "b.barracudacentral.org=>1",
       "v4.fullbogons.cymru.com=>1"],
      "DNS blocklist zones, each written zone=>weight, or zone=>weight=>v6 when the zone also "
-     "lists IPv6 addresses. A zone that lists the client IP contributes its weight times "
-     "dnsbl.max_weight to a sum.")
+     "lists IPv6 addresses. Each zone that lists the client IP adds its weight times "
+     "dnsbl.max_weight to a sum. The client counts as listed when that sum reaches "
+     "dnsbl.max_weight or when dnsbl.max_hits zones list it, and as partial when some zone "
+     "lists it but both limits are below.")
 _add("dnsbl.max_weight", "int", 50,
-     "Scale of the zone weights and the summed contribution at which the client IP counts "
-     "as listed: a zone contributes its weight times this value.",
+     "Multiplier applied to every zone weight, and the sum of the zone contributions at "
+     "which the client IP counts as listed.",
      S, minimum=1)
 _add("dnsbl.max_hits", "int", 2,
      "Number of listing zones at which the client IP counts as listed even when the "
