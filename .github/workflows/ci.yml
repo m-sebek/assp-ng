@@ -14,7 +14,8 @@ env:
   # Debian packages the tests need (the same set in every job, spec 10.3).
   PYTHON_PACKAGES: >-
     python3-dnspython python3-redis python3-pymysql python3-sqlalchemy python3-alembic
-    python3-systemd python3-cryptography python3-tomlkit python3-pytest
+    python3-systemd python3-cryptography python3-tomlkit python3-spf python3-dkim
+    python3-authres python3-regex python3-nacl publicsuffix python3-pytest
     python3-pytest-asyncio python3-hypothesis python3-pytest-cov
 
 jobs:
@@ -26,7 +27,7 @@ jobs:
       - name: Install packages
         run: |
           apt-get update
-          apt-get install -y git python3-dnspython python3-redis python3-pymysql python3-sqlalchemy python3-alembic python3-systemd python3-cryptography python3-tomlkit python3-pytest python3-pytest-asyncio python3-hypothesis python3-pytest-cov python3-mypy python3-flake8 redis-server swaks shellcheck
+          apt-get install -y git python3-dnspython python3-redis python3-pymysql python3-sqlalchemy python3-alembic python3-systemd python3-cryptography python3-tomlkit python3-spf python3-dkim python3-authres python3-regex python3-nacl publicsuffix python3-pytest python3-pytest-asyncio python3-hypothesis python3-pytest-cov python3-mypy python3-flake8 redis-server swaks shellcheck
       - uses: actions/checkout@v7
       - name: flake8
         run: python3 -m flake8

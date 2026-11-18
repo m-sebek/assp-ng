@@ -428,7 +428,8 @@ def test_install_script_packages_user_and_directories() -> None:
     assert sorted(apt[3:]) == sorted([
         "python3", "python3-dnspython", "python3-redis", "python3-pymysql",
         "python3-sqlalchemy", "python3-alembic", "python3-systemd", "python3-cryptography",
-        "python3-tomlkit"])
+        "python3-tomlkit", "python3-spf", "python3-dkim", "python3-authres", "python3-regex",
+        "python3-nacl", "publicsuffix"])
     adduser = next(w for w in words if w[0] == "adduser")
     assert "--system" in adduser and "--no-create-home" in adduser
     assert adduser[adduser.index("--shell") + 1] == "/usr/sbin/nologin"

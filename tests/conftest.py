@@ -13,6 +13,7 @@ import pytest
 # Runtime dependencies that must come from Debian packages (docs/development.md).
 _DEPENDENCIES = (
     "dns", "redis", "pymysql", "sqlalchemy", "alembic", "systemd", "cryptography", "tomlkit",
+    "spf", "dkim", "authres", "regex",
 )
 
 

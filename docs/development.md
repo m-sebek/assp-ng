@@ -8,7 +8,7 @@ ASSP-NG targets Python 3.12 or newer and uses only Debian-packaged dependencies
 Install as root on Debian trixie:
 
 ```
-apt install python3-dnspython python3-redis python3-pymysql python3-sqlalchemy python3-alembic python3-systemd python3-cryptography python3-tomlkit python3-pytest python3-pytest-asyncio python3-hypothesis python3-pytest-cov python3-mypy python3-flake8 redis-server swaks shellcheck
+apt install python3-dnspython python3-redis python3-pymysql python3-sqlalchemy python3-alembic python3-systemd python3-cryptography python3-tomlkit python3-spf python3-dkim python3-authres python3-regex python3-nacl publicsuffix python3-pytest python3-pytest-asyncio python3-hypothesis python3-pytest-cov python3-mypy python3-flake8 redis-server swaks shellcheck
 ```
 
 ## Running checks
