@@ -93,3 +93,13 @@ def etc_dir(tmp_path: Path) -> Path:
 
 
 pytest_plugins = ["tests.support.redis_server", "tests.support.e2e"]
+
+
+@pytest.fixture(autouse=True)
+def _no_real_spf_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pyspf resolves through its own DNS hook, not the application's resolver: without this
+    every test that reaches the SPF check would query real DNS. Every name has no records,
+    so SPF evaluates to ``none``; tests that need records patch ``spf.DNSLookup`` again."""
+    import spf  # type: ignore[import-untyped]
+
+    monkeypatch.setattr(spf, "DNSLookup", lambda *args, **kwargs: [])

@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""SpfCheck: prefetch at MAIL, scoring at HEADER."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import cast
+
+import pytest
+import spf  # type: ignore[import-untyped]
+
+from asspng.auth.results import SpfResult
+from asspng.checks.authchecks import SpfCheck
+from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.pool import CheckPool
+from asspng.smtp.address import Address
+from tests.conftest import FakeClock
+from tests.unit.checks.test_dnsbl import DnsblEnv, make
+
+
+def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, sender: str = "a@example.com",
+        **policy: object) -> DnsblEnv:
+    e = make(etc_dir, clock, {}, policy=policy or None)
+    assert e.ctx.services is not None
+    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool)
+    e.session.helo = "mx.example.net"
+    local, _, domain = sender.partition("@")
+    e.txn.mail_from = Address(local, domain) if sender else None
+    return e
+
+
+def fake_result(monkeypatch: pytest.MonkeyPatch, result: str) -> None:
+    monkeypatch.setattr(spf, "check2", lambda **k: (result, ""))
+
+
+async def run(e: DnsblEnv) -> CheckResult:
+    check = SpfCheck()
+    check.prefetch(e.ctx, Phase.MAIL)
+    return await check.run(e.ctx, Phase.HEADER)
+
+
+@pytest.fixture
+def pool() -> Iterator[CheckPool]:
+    p = CheckPool(2, 2)
+    yield p
+    p.close()
+
+
+@pytest.mark.parametrize("result,score", [("fail", 30), ("softfail", 20), ("neutral", 5)])
+async def test_scored_outcomes(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                               monkeypatch: pytest.MonkeyPatch, result: str, score: int) -> None:
+    fake_result(monkeypatch, result)
+    e = env(etc_dir, fake_clock, pool)
+    r = await run(e)
+    assert r.hit and (r.msg_score, r.ip_score) == (score, score)
+    assert r.reason == f"SPF {result} for example.com"
+    assert e.txn.auth.spf == SpfResult(result, "example.com", "mailfrom")
+    assert e.txn.log["spf"] == result
+
+
+@pytest.mark.parametrize("result", ["temperror", "permerror"])
+async def test_errors_score_error(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                  monkeypatch: pytest.MonkeyPatch, result: str) -> None:
+    fake_result(monkeypatch, result)
+    r = await run(env(etc_dir, fake_clock, pool))
+    assert r.hit and (r.msg_score, r.ip_score) == (10, 10)
+    assert r.reason == f"SPF {result} for example.com"
+
+
+async def test_pass_is_bonus(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                             monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_result(monkeypatch, "pass")
+    e = env(etc_dir, fake_clock, pool)
+    r = await run(e)
+    assert not r.hit and r.bonus == -5 and r.reason == "SPF pass for example.com"
+    assert e.txn.auth.spf is not None and e.txn.log["spf"] == "pass"
+
+
+async def test_none_is_neutral_by_default(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_result(monkeypatch, "none")
+    e = env(etc_dir, fake_clock, pool)
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.spf == SpfResult("none", "example.com", "mailfrom")
+
+
+async def test_none_scores_when_configured(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_result(monkeypatch, "none")
+    r = await run(env(etc_dir, fake_clock, pool, **{"checks.spf.score_none": 3}))
+    assert r.hit and r.msg_score == 3 and r.reason == "SPF none for example.com"
+
+
+async def test_null_sender_uses_helo(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_result(monkeypatch, "fail")
+    e = env(etc_dir, fake_clock, pool, sender="")
+    r = await run(e)
+    assert r.reason == "SPF fail for mx.example.net"
+    assert e.txn.auth.spf == SpfResult("fail", "mx.example.net", "helo")
+
+
+async def test_pool_busy_is_temperror(etc_dir: Path, fake_clock: FakeClock) -> None:
+    busy = CheckPool(1, 0)
+    release = threading.Event()
+    first = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e = env(etc_dir, fake_clock, busy)
+        r = await run(e)
+        assert r.hit and r.reason == "SPF temperror for example.com"
+        assert cast(SpfResult, e.txn.auth.spf).result == "temperror"
+    finally:
+        release.set()
+        await first
+        busy.close()
+
+
+async def test_timeout_is_temperror(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+
+    def slow(**k: object) -> tuple[str, str]:
+        release.wait(2)
+        return "pass", ""
+    monkeypatch.setattr(spf, "check2", slow)
+    e = env(etc_dir, fake_clock, pool, **{"checks.spf.timeout_ms": 50})
+    try:
+        r = await run(e)
+        assert r.hit and r.reason == "SPF temperror for example.com"
+    finally:
+        release.set()
+
+
+async def test_nothing_prefetched_is_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                             pool: CheckPool) -> None:
+    e = env(etc_dir, fake_clock, pool)
+    assert await SpfCheck().run(e.ctx, Phase.HEADER) == NEUTRAL
