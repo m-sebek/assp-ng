@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Weighted regular-expression content checks (spec 4.10): black, bomb and header rules.
+
+Each check runs all its file searches in one job of the check pool, so a slow pattern never
+stalls the event loop (``RegexFile.search`` has a deadline and releases the GIL). Matched text
+and patterns never reach a reason or a log line; reasons name the file and the rule lines.
+"""
+from __future__ import annotations
+
+import logging
+from typing import cast
+
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Mode, Phase
+from asspng.checks.message import ParsedMessage, parsed
+from asspng.checks.regexfile import RegexFile, RegexHits, Rule
+
+_log = logging.getLogger(__name__)
+
+Job = tuple[RegexFile, tuple[str, ...]]  # a rule file and the texts it is searched in
+Plan = list[tuple[str, tuple[str, ...]]]  # a rule file name and the texts it is searched in
+
+
+def _search_files(jobs: tuple[Job, ...], timeout_s: float, max_hits: int) -> list[RegexHits]:
+    """Pool job: per file, the distinct rules hit in any of its texts (at most ``max_hits``).
+    A timeout ends that file's search; its hits so far count."""
+    found: list[RegexHits] = []
+    for rule_file, texts in jobs:
+        rules: dict[int, Rule] = {}
+        timed_out = False
+        timeout_line: int | None = None
+        for text in texts:
+            hits = rule_file.search(text, timeout_s=timeout_s, max_hits=max_hits)
+            for rule in hits.rules:
+                rules.setdefault(rule.line, rule)
+            if hits.timed_out:
+                timed_out, timeout_line = True, hits.timeout_line
+                break
+        found.append(RegexHits(tuple(rules.values())[:max_hits], timed_out, timeout_line))
+    return found
+
+
+class _RegexCheck:
+    """Base: subclasses name the check and say which files are searched in which texts."""
+
+    name: str
+    phases: frozenset[Phase]
+    exempt = frozenset({"trusted", "authenticated"})
+
+    def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
+        raise NotImplementedError
+
+    async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        assert ctx.services is not None
+        services = ctx.services
+        message = await parsed(ctx)
+        plan = [(name, texts) for name, texts in self._plan(ctx, message) if texts]
+        jobs = tuple((services.regex.get(name), texts) for name, texts in plan)
+        if not any(rule_file.rules for rule_file, _ in jobs):
+            return NEUTRAL
+        timeout_s = int(cast(int, ctx.setting("regex.search_timeout_ms"))) / 1000
+        max_hits = int(cast(int, ctx.setting("regex.max_hits")))
+        check_s = int(cast(int, ctx.setting(f"checks.{self.name}.timeout_ms"))) / 1000
+        results = await services.pool.run(_search_files, jobs, timeout_s, max_hits,
+                                          timeout_s=check_s)
+        found = [(name, hits) for (name, _), hits in zip(plan, results)]
+        for name, hits in found:
+            if hits.timed_out:
+                _log.warning("s=%s regex timeout in %s.txt line %s", ctx.session.session_id,
+                             name, hits.timeout_line or "?")
+                services.health("regex_timeout")
+        return self._score(ctx, found)
+
+    def _score(self, ctx: CheckContext, found: list[tuple[str, RegexHits]]) -> CheckResult:
+        weight = sum(hits.weight for _, hits in found)
+        prefix = f"checks.{self.name}"
+        score = int(cast(int, ctx.setting(f"{prefix}.msg_score")))
+        reason = "; ".join(
+            f"{name}.txt:{','.join(str(rule.line) for rule in hits.rules)}"
+            for name, hits in found if hits.rules)
+        if weight < 0:
+            bonus = round(weight * score)
+            return CheckResult(False, bonus=bonus, reason=reason) if bonus else NEUTRAL
+        if weight == 0:
+            return NEUTRAL
+        capped = min(round(weight * score), int(cast(int, ctx.setting("regex.max_score"))))
+        if capped == 0:  # the engine would read a 0 as "use the setting"
+            return NEUTRAL
+        ip_score = max(0, round(weight * int(cast(int, ctx.setting(f"{prefix}.ip_score")))))
+        mode = Mode(ctx.setting(f"{prefix}.mode"))
+        return CheckResult(
+            True, msg_score=capped, ip_score=ip_score, skip_ip_score=ip_score == 0,
+            score_only=mode is Mode.BLOCK and weight < 1, reason=reason)
+
+
+class RegexBlackCheck(_RegexCheck):
+    """v1 DoBlackRe: ``black.txt`` over the header and the body text."""
+
+    name = "regex_black"
+    phases = frozenset({Phase.BODY})
+
+    def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
+        return [("black", (message.header_text + "\n" + message.body_text,))]
+
+
+class RegexBombCheck(_RegexCheck):
+    """v1 DoBombRe: ``bomb.txt`` and ``suspicious.txt`` over header and body text, and
+    ``charsets.txt`` over every MIME charset."""
+
+    name = "regex_bomb"
+    phases = frozenset({Phase.BODY})
+
+    def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
+        text = (message.header_text + "\n" + message.body_text,)
+        return [("bomb", text), ("suspicious", text), ("charsets", message.charsets)]
+
+
+class RegexHeaderCheck(_RegexCheck):
+    """v1 DoBombHeaderRe: ``header.txt`` over the header, ``subject.txt`` over the decoded
+    subject, ``sender.txt`` over the envelope sender and each ``From:`` address."""
+
+    name = "regex_header"
+    phases = frozenset({Phase.HEADER})
+
+    def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
+        senders = list(message.from_addresses)
+        sender = ctx.txn.mail_from if ctx.txn is not None else None
+        if sender is not None and (sender.local or sender.domain):
+            senders.insert(0, f"{sender.local}@{sender.domain}")
+        return [("header", (message.header_text,)), ("subject", (message.subject,)),
+                ("sender", tuple(senders))]

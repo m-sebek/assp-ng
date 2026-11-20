@@ -70,7 +70,7 @@ def test_library_loads_known_files_only(tmp_path: Path) -> None:
 class SlowPattern:
     """A pattern needing 0.08 s per search that raises TimeoutError past its timeout."""
 
-    def search(self, text: str, timeout: float) -> None:
+    def search(self, text: str, timeout: float, concurrent: bool = False) -> None:
         time.sleep(min(0.08, timeout))
         if timeout < 0.08:
             raise TimeoutError

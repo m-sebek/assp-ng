@@ -23,6 +23,7 @@ from asspng.checks.limits import (
 from asspng.checks.penalty_box import PenaltyBox, PenaltyBoxCheck
 from asspng.checks.ptr import PtrCheck
 from asspng.checks.recipient import SpamtrapCheck
+from asspng.checks.regexchecks import RegexBlackCheck, RegexBombCheck, RegexHeaderCheck
 from asspng.checks.sender import LocalSpoofCheck, SenderDomainCheck
 from asspng.checks.services import CheckServices
 
@@ -35,6 +36,8 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
     """
     return [PenaltyBoxCheck(box), ConnLimitsCheck(), SessionLimitsCheck(), AuthLimitsCheck(),
             UserRateCheck(), DroplistCheck(), EarlyTalkerCheck(), HeloForgedCheck(),
-            SpamtrapCheck(), GreylistCheck(), MailLoopCheck(), HeloFormatCheck(), TlsBonusCheck(),
+            SpamtrapCheck(), GreylistCheck(), MailLoopCheck(), HeloFormatCheck(),
+            TlsBonusCheck(), RegexHeaderCheck(),
             PtrCheck(), SenderDomainCheck(), SpfCheck(), DkimCheck(), DmarcCheck(),
-            LocalSpoofCheck(), DnsblCheck(), RwlCheck(), SameSubjectCheck()]
+            LocalSpoofCheck(), DnsblCheck(), RwlCheck(), SameSubjectCheck(),
+            RegexBlackCheck(), RegexBombCheck()]

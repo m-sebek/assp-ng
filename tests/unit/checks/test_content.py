@@ -163,5 +163,5 @@ def test_registry_order(etc_dir: Path, fake_clock: FakeClock) -> None:
     assert e.ctx.services is not None
     names = [c.name for c in default_checks(box, e.ctx.services)]
     assert names.index("mail_loop") < names.index("helo_format")
-    assert names[-1] == "same_subject"
+    assert names[-3:] == ["same_subject", "regex_black", "regex_bomb"]
     assert names.index("rwl") < names.index("same_subject")

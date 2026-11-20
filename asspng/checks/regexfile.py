@@ -28,6 +28,7 @@ class Rule:
 class RegexHits:
     rules: tuple[Rule, ...]
     timed_out: bool
+    timeout_line: int | None = None  # the rule being searched when the deadline expired
 
     @property
     def weight(self) -> float:
@@ -91,10 +92,12 @@ class RegexFile:
             if remaining <= 0:
                 return RegexHits(tuple(hits), True)
             try:
-                if rule.pattern.search(text, timeout=remaining):
+                # concurrent=True releases the GIL during the search, so a slow pattern in a
+                # pool thread cannot stall the event loop (the text is an immutable str)
+                if rule.pattern.search(text, timeout=remaining, concurrent=True):
                     hits.append(rule)
             except TimeoutError:
-                return RegexHits(tuple(hits), True)
+                return RegexHits(tuple(hits), True, rule.line)
         return RegexHits(tuple(hits), False)
 
     def matches_any(self, text: str, *, timeout_s: float) -> bool:
