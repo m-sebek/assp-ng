@@ -29,6 +29,7 @@ from asspng.net.ipnet import IPAddress
 from asspng.service.app import Application
 from asspng.smtp.replies import R_DATA_GO, Reply
 from tests.support.certs import make_cert
+from tests.support.fake_dns import FakeDns
 from tests.support.fake_mta import FakeMta
 from tests.support.redis_server import RedisServer
 from tests.support.smtp_client import SmtpDialog, client_tls_context, smtp_dialog
@@ -114,7 +115,7 @@ class Env:
     async def start(self, write: bool = True) -> Application:
         if write:
             self.write()
-        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver())
+        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
         await self.app.start()
         return self.app
 

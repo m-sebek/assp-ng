@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from asspng.auth.psl import PublicSuffixList
+from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList
 from asspng.checks.pool import CheckPool
 from asspng.checks.regexfile import RegexLibrary
@@ -26,7 +27,8 @@ class CheckServices:
     ``listener_addresses`` the specific addresses its listeners are bound to, ``alert(event,
     message)`` sends an alert and ``health(event)`` counts a health event; ``regex`` is the
     configuration's regex file library and ``droplist`` the Spamhaus DROP list (owned and
-    reloaded by the application)."""
+    reloaded by the application) and ``dnsbl_alerts`` the DNSBL error alert limiter (also owned
+    by the application, so it survives configuration reloads)."""
 
     dns: Dns
     pool: CheckPool
@@ -38,6 +40,7 @@ class CheckServices:
     health: Callable[[str], None]
     regex: RegexLibrary
     droplist: DropList
+    dnsbl_alerts: DnsblAlerts
 
 
 def listener_addresses(listeners: Iterable[ListenerConfig]) -> frozenset[IPAddress]:

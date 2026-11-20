@@ -448,3 +448,12 @@ def test_config_check_reports_regex_errors(etc_dir: Path) -> None:
     assert len(snap.regex.get("black").rules) == 1
     assert len(snap.regex_errors) == 1 and snap.regex_errors[0].startswith("black.txt:2: ")
     assert load_config(etc_dir / ".").regex.get("bomb").rules == ()
+
+
+@pytest.mark.parametrize("key,bad", [("dnsbl.zones", '["a.example=>x"]'),
+                                     ("rwl.zones", '["a.example=>0"]')])
+def test_zone_settings_are_validated(etc_dir: Path, key: str, bad: str) -> None:
+    (etc_dir / "assp-ng.toml").write_text(
+        f"{key} = {bad}\n" + (etc_dir / "assp-ng.toml").read_text())
+    (err,) = errors_of(etc_dir)
+    assert key in err and "a.example" in err

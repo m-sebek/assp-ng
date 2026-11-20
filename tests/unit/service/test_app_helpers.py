@@ -20,6 +20,7 @@ import pytest
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import CheckContext, Phase, SessionInfo
+from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.pool import CheckPool
 from asspng.checks.services import CheckServices
 from asspng.config.loader import load_config
@@ -368,7 +369,8 @@ def check_pool() -> Iterator[CheckPool]:
 def check_services(config: ConfigSnapshot, pool: CheckPool) -> CheckServices:
     return build_services(config, dns=FakeDns(), pool=pool, psl=PublicSuffixList.parse("com\n"),
                           domains=lambda: DomainIndex([]), alert=lambda event, message: None,
-                          health=lambda event: None)
+                          health=lambda event: None,
+                          dnsbl_alerts=DnsblAlerts(lambda event, message: None, time.time))
 
 
 def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: CheckPool) -> None:

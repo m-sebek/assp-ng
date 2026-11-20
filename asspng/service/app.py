@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from asspng.auth.psl import PublicSuffixList
+from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList, StaleWatch, droplist_path
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.pool import CheckPool
@@ -101,7 +102,8 @@ class Application:
     """The proxy service: ``start()``, serve until ``shutdown()`` (or SIGTERM / SIGINT);
     ``wait_closed()`` returns once it has stopped.
 
-    ``backend_factory`` and ``resolver`` replace the SMTP backend and the PTR resolver (tests).
+    ``backend_factory``, ``resolver`` and ``dns`` replace the SMTP backend, the PTR resolver and
+    the checks' DNS resolver (tests: no test may query real DNS).
     ``clock`` returns wall-clock seconds.
     """
 
@@ -122,6 +124,7 @@ class Application:
     _psl: PublicSuffixList
     _droplist: DropList
     _droplist_stale: StaleWatch
+    _dnsbl_alerts: DnsblAlerts
     _domains: LocalDomains
     _tls: CertificateStore
     _debug_rules: DebugRules
@@ -135,11 +138,13 @@ class Application:
         *,
         backend_factory: Callable[[ListenerConfig], Backend] | None = None,
         resolver: PtrResolver | None = None,
+        dns: Dns | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._config_path = config_path
         self._backend_factory = backend_factory
         self._resolver_override = resolver
+        self._dns_override = dns
         self._clock = clock
         self._runtime: Runtime | None = None
         self._stack = contextlib.AsyncExitStack()  # closes what start() opened, in reverse
@@ -334,7 +339,7 @@ class Application:
     def _build_check_support(self, config: ConfigSnapshot) -> None:
         """What every configuration's check services share: the DNS resolver of the checks,
         the check thread pool (closed on shutdown) and the public suffix list."""
-        self._dns = AsyncDns(config_seconds(config, "timeouts.dns"))
+        self._dns = self._dns_override or AsyncDns(config_seconds(config, "timeouts.dns"))
         health = self._health
         self._pool = CheckPool(config_int(config, "pool.threads"),
                                config_int(config, "pool.queue"),
@@ -343,12 +348,14 @@ class Application:
         self._psl = PublicSuffixList.load()
         self._droplist = _load_droplist(droplist_path(config))
         self._droplist_stale = StaleWatch(self._alerts.send, self._clock)
+        self._dnsbl_alerts = DnsblAlerts(self._alerts.send, self._clock)
 
     def _check_services(self, config: ConfigSnapshot) -> CheckServices:
         """The check services of ``config`` (built for each runtime)."""
         return build_services(config, dns=self._dns, pool=self._pool, psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
-                              health=self._health.record, droplist=self._droplist)
+                              health=self._health.record, droplist=self._droplist,
+                              dnsbl_alerts=self._dnsbl_alerts)
 
     def _domain_index(self) -> DomainIndex:
         """The current local domains; the checks run only once they were loaded."""

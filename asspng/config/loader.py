@@ -20,6 +20,7 @@ from typing import Protocol, TypeVar
 
 from sqlalchemy.engine import make_url
 
+from asspng.checks.dnsbl import parse_zones
 from asspng.checks.regexfile import RegexLibrary
 from asspng.config.errors import ConfigError
 from asspng.config.model import (
@@ -77,6 +78,16 @@ def _read_toml(path: Path, errors: list[str]) -> dict[str, object] | None:
     return None
 
 
+_ZONE_KEYS = frozenset({"dnsbl.zones", "rwl.zones"})
+
+
+def _validate_zones(key: str, value: object) -> None:
+    try:
+        parse_zones(value)  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise ConfigError(f"{key}: {exc}") from None
+
+
 def _load_values(path: Path, allowed: tuple[Level, ...], registry: Registry, errors: list[str]
                  ) -> tuple[dict[str, object], dict[str, list[dict[str, object]]] | None]:
     """Read one file, flatten it and coerce every key; problems go to ``errors``.
@@ -117,6 +128,8 @@ def _load_values(path: Path, allowed: tuple[Level, ...], registry: Registry, err
             continue
         try:
             values[key] = registry.coerce(key, value)
+            if key in _ZONE_KEYS:
+                _validate_zones(key, values[key])
         except ConfigError as exc:
             errors.append(f"{path}: {exc}")
     return values, arrays
