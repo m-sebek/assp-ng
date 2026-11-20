@@ -38,6 +38,7 @@ from asspng.config.registry import Level, Setting
 from asspng.config.settings import REGISTRY
 from asspng.db.migrate import upgrade
 from asspng.db.repository import DomainRepository, write_audit
+from asspng.net.lookup import AsyncDns, Dns
 from asspng.postfix.env import PostfixEnv
 from asspng.service.alerts import Alerter
 from asspng.service.control import control_request
@@ -84,6 +85,7 @@ class Deps:
     control: Callable[..., Awaitable[object]] = control_request
     alerter_factory: Callable[..., Alerter] = Alerter
     droplist_fetch: Callable[[str], str] = fetch_text
+    dns_factory: Callable[[float], Dns] = AsyncDns
     # Root-owned directory of the notify rate-limit stamps (systemd RuntimeDirectory=).
     notify_stamp_dir: Path = Path("/run/assp-ng-notify")
     # Postfix integration assistant (postfix_cmd)
