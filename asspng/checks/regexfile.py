@@ -14,7 +14,7 @@ import regex  # type: ignore[import-untyped]
 
 REGEX_FILES = ("black", "bomb", "suspicious", "charsets", "header", "subject", "sender",
                "invalid-helo", "valid-helo", "invalid-ptr", "valid-ptr", "same-subject-skip")
-_FLAGS = regex.IGNORECASE | regex.VERSION0
+_FLAGS = regex.IGNORECASE | regex.DOTALL | regex.VERSION0
 
 
 @dataclass(frozen=True)

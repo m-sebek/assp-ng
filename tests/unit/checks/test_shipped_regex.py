@@ -25,7 +25,7 @@ def test_every_shipped_file_compiles_without_errors(name: str) -> None:
     if name != "header":  # v1 shipped bombheaderre.txt empty
         assert parsed.rules, f"{name}.txt has no rules"
     first = text.splitlines()[0]
-    assert first.startswith("#") and "2026-11-18" in first
+    assert first.startswith("#") and ("2026-11-18" in first or "2026-11-20" in first)
 
 
 def test_shipped_files_load_as_a_library() -> None:
@@ -38,6 +38,27 @@ def test_shipped_files_load_as_a_library() -> None:
     assert library.get("invalid-helo").matches_any("localhost", timeout_s=1)
     assert library.get("same-subject-skip").matches_any("Mail delivery failed", timeout_s=1)
     assert any(rule.weight != 1.0 for rule in library.get("suspicious").rules)
+
+
+def test_new_invalid_ptr_rules() -> None:
+    library, _ = RegexLibrary.load(SHIPPED)
+    rules = library.get("invalid-ptr")
+    for name in ("dsl-1-2-3-4.dyn.example.net", "4.3.2.1.in-addr.example.net",
+                 "host-0a000001.example.org", "pool-10_0_0_1.isp.example", "ppp12.example.net",
+                 "unknown.example.com", "lte.example.net"):
+        assert rules.matches_any(name, timeout_s=1), name
+    for name in ("mail.example.com", "mx1.example.org", "smtp.example.net",
+                 "ghost.example.com", "deadbeef.example.com"):
+        assert not rules.matches_any(name, timeout_s=1), name
+
+
+def test_no_third_party_licence_notice_in_shipped_files() -> None:
+    for path in SHIPPED.glob("*.txt"):
+        text = path.read_text(encoding="utf-8").lower()
+        for word in ("copyright", "all rights reserved", "linuxmagic", "non-commercial"):
+            if path.name == "invalid-ptr.txt" and word in ("linuxmagic", "non-commercial"):
+                continue  # the header says why the v1 list was replaced
+            assert word not in text, (path.name, word)
 
 
 def test_config_init_copies_missing_regex_files_and_keeps_edited_ones(tmp_path: Path) -> None:

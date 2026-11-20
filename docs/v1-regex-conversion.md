@@ -25,9 +25,8 @@ per line.
 
 ## Differences from v1 matching
 
-- ASSP-NG compiles with `IGNORECASE | VERSION0` and without `DOTALL`: a `.` does not match a
-  newline. This affects only patterns where a `.` can sit at a line break (for example
-  `..\% off`); prefix a rule with `(?s)` to restore the v1 behaviour for it.
+- ASSP-NG compiles with `IGNORECASE | DOTALL | VERSION0`, the same `i` and `s` flags as v1,
+  so a `.` matches a newline as in v1 (ruling R9).
 - v1 joins every rule into one alternation, so an inline flag leaks into all later rules.
   `blackre.txt` contains `(?-i)subject\: GOOD DAY`: in v1 this switched case-insensitive
   matching off for **all following black rules** (a v1 defect). The shipped rule is
@@ -73,7 +72,7 @@ in the converted file.
 | `sender.txt` | `bombsenderre.txt` | 7 | 7 | 0 |
 | `invalid-helo.txt` | `invalidHeloRe` default | 4 | 3 | 0 (1 duplicate) |
 | `valid-helo.txt` | `validHeloRe` default | 1 | 1 | 0 |
-| `invalid-ptr.txt` | `invalidptr.txt` | 100 | 100 | 0 |
+| `invalid-ptr.txt` | replaced, own work (see below) | 100 (not shipped) | 14 | 100 (licence) |
 | `valid-ptr.txt` | `validptr.txt` | 13 | 13 | 0 |
 | `same-subject-skip.txt` | `SameSubjectSkipRe` default | 6 | 6 | 0 |
 
@@ -82,6 +81,14 @@ Shipped = v1 rules - dropped - duplicates + extra rules from splitting top-level
 
 ## Provenance and licence
 
-`invalid-ptr.txt` keeps the header of the v1 file: it is a sample list by LinuxMagic Inc.
-("licenced for Non-Commercial use, or servers with less than 500 Email Addresses"). Check that
-licence before redistributing it in a commercial setting.
+- `invalid-ptr.txt`: the v1 file (`files/invalidptr.txt`, 100 rules) is a sample list by
+  LinuxMagic Inc. marked "All Rights Reserved" and "licenced for Non-Commercial use". A public
+  GPL-3.0 repository must not redistribute it (ruling R10), so it is **not** shipped and none of
+  its lines were copied. The shipped file is a new list written for ASSP-NG on 2026-11-20 (14
+  rules): an IPv4 address embedded with `-`, `_` or `.`, a hexadecimal IPv4 label, and common
+  dynamic or access-network keywords as separate labels or label parts (weaker, weight 0.5,
+  for customer-style words such as `host`, `home`, `ip`). The "Counts" row above shows it as 100
+  v1 rules not shipped.
+- All other shipped files were checked for copyright or licence notices (`copyright`,
+  `licence`, `all rights`, `(c)`, `supplied by`): none has one. They come from ASSP v1
+  (GPL-2.0-or-later) and are redistributable under GPL-3.0-or-later. A test guards this.

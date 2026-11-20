@@ -93,3 +93,8 @@ def test_expired_deadline_skips_the_remaining_rules(monkeypatch: pytest.MonkeyPa
     hits = rf.search("one two", timeout_s=1.0, max_hits=5)
     assert hits.timed_out
     assert [rule.line for rule in hits.rules] == [1]
+
+
+def test_dot_matches_a_newline_as_in_v1() -> None:
+    rf = parse("foo.bar")
+    assert rf.matches_any("foo\nbar", timeout_s=1)
