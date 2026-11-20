@@ -1,0 +1,169 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""DkimCheck: prefetch at HEADER over a private reader, scoring."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import dkim  # type: ignore[import-untyped]
+import pytest
+
+from asspng.auth.results import DkimSignature
+from asspng.checks.authchecks import DkimCheck
+from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.pool import CheckPool
+from asspng.proxy.buffer import BufferBudget, MessageBuffer
+from tests.conftest import FakeClock
+from tests.support.dkim_keys import rsa_key, sign
+from tests.unit.checks.test_dnsbl import DnsblEnv, make
+
+MSG = (b"From: a@example.com\r\nTo: b@example.net\r\nSubject: hi\r\n"
+       b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nHello world\r\n")
+PRIV, TXT = rsa_key(2048)
+
+
+@pytest.fixture
+def pool() -> Iterator[CheckPool]:
+    p = CheckPool(2, 2)
+    yield p
+    p.close()
+
+
+def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, message: bytes,
+        **policy: object) -> tuple[DnsblEnv, MessageBuffer]:
+    e = make(etc_dir, clock, {}, policy=policy or None)
+    assert e.ctx.services is not None
+    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool)
+    buf = MessageBuffer(BufferBudget(1_000_000), tmp_path, 100_000, 1_000_000)
+    buf.write(message)
+    e.txn.message = buf
+    return e, buf
+
+
+def key_dns(monkeypatch: pytest.MonkeyPatch, txt: bytes | None = TXT) -> None:
+    monkeypatch.setattr(dkim.dnsplug, "get_txt", lambda name, timeout=5: txt)
+
+
+async def run(e: DnsblEnv) -> CheckResult:
+    check = DkimCheck()
+    check.prefetch(e.ctx, Phase.HEADER)
+    return await check.run(e.ctx, Phase.HEADER)
+
+
+async def test_pass_is_bonus(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                             tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "sel", PRIV))
+    r = await run(e)
+    assert not r.hit and r.bonus == -5 and r.reason == "DKIM pass for example.com"
+    assert e.txn.auth.dkim == [DkimSignature("example.com", "sel", "pass")]
+    assert e.txn.log["dkim"] == "pass(example.com)"
+
+
+async def test_fail_scores(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                           tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    signed = sign(MSG, "example.com", "sel", PRIV).replace(b"Hello", b"Jello")
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+    r = await run(e)
+    assert r.hit and (r.msg_score, r.ip_score) == (5, 0)
+    assert r.reason == "DKIM signature invalid"
+    assert e.txn.log["dkim"] == "fail"
+
+
+async def test_any_pass_wins(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                             tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    good = sign(MSG, "example.com", "good", PRIV)
+    bad = b"DKIM-Signature: v=1; garbage\r\n" + good
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, bad)
+    r = await run(e)
+    assert not r.hit and r.bonus == -5
+    assert [s.result for s in e.txn.auth.dkim or []] == ["permerror", "pass"]
+    assert e.txn.log["dkim"] == "pass(example.com)"
+
+
+async def test_unsigned_is_neutral_and_stored_empty(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG)
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dkim == [] and e.txn.log["dkim"] == "none"
+
+
+async def test_max_signatures_setting(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                      tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    signed = sign(sign(sign(MSG, "a.example", "s", PRIV), "b.example", "s", PRIV),
+                  "c.example", "s", PRIV)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+    e.ctx.config = dataclasses.replace(e.ctx.config, system={
+        **e.ctx.config.system, "checks.dkim.max_signatures": 2})
+    await run(e)
+    assert len(e.txn.auth.dkim or []) == 2
+
+
+async def test_reader_is_private_and_closed(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    e, buf = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "sel", PRIV))
+    readers: list[Any] = []
+    real_open = buf.open_reader
+    loop_thread = threading.get_ident()
+    opened_on: list[int] = []
+
+    def spy() -> Any:
+        opened_on.append(threading.get_ident())
+        r = real_open()
+        readers.append(r)
+        return r
+    buf.open_reader = spy  # type: ignore[method-assign]
+    await run(e)
+    assert opened_on == [loop_thread] and len(readers) == 1 and readers[0].closed
+
+
+async def test_pool_busy_is_neutral_and_closes_reader(
+        etc_dir: Path, fake_clock: FakeClock, tmp_path: Path) -> None:
+    busy = CheckPool(1, 0)
+    release = threading.Event()
+    first = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e, buf = env(etc_dir, fake_clock, busy, tmp_path, sign(MSG, "example.com", "s", PRIV))
+        readers: list[Any] = []
+        real_open = buf.open_reader
+        buf.open_reader = lambda: readers.append(real_open()) or readers[-1]  # type: ignore
+        assert await run(e) == NEUTRAL
+        assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
+        assert readers and readers[0].closed
+    finally:
+        release.set()
+        await first
+        busy.close()
+
+
+async def test_timeout_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                  tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+
+    def slow(name: bytes, timeout: float = 5) -> bytes:
+        release.wait(2)
+        return TXT
+    monkeypatch.setattr(dkim.dnsplug, "get_txt", slow)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
+               **{"checks.dkim.timeout_ms": 50})
+    try:
+        assert await run(e) == NEUTRAL
+        assert e.txn.auth.dkim is None
+    finally:
+        release.set()
+
+
+async def test_nothing_prefetched_is_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                             pool: CheckPool, tmp_path: Path) -> None:
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG)
+    assert await DkimCheck().run(e.ctx, Phase.HEADER) == NEUTRAL

@@ -103,3 +103,12 @@ def _no_real_spf_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     import spf  # type: ignore[import-untyped]
 
     monkeypatch.setattr(spf, "DNSLookup", lambda *args, **kwargs: [])
+
+
+@pytest.fixture(autouse=True)
+def _no_real_dkim_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    """dkimpy resolves through its own DNS function: every key is missing unless a test passes
+    its own ``dnsfunc`` or patches ``dkim.dnsplug.get_txt`` again."""
+    import dkim.dnsplug  # type: ignore[import-untyped]
+
+    monkeypatch.setattr(dkim.dnsplug, "get_txt", lambda name, timeout=5: None)

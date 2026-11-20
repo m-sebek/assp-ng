@@ -294,7 +294,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         # check from scoring the session tests' senders (it has its own unit tests).
         snap = dataclasses.replace(snap, default_layer=MappingProxyType(
             {**snap.default_layer, "checks.sender_domain.mode": "off",
-             "checks.spf.mode": "off"}))
+             "checks.spf.mode": "off", "checks.dkim.mode": "off"}))
         if implicit_tls:  # production: implicit TLS is the submissions listener's
             listener = {**(listener or {}), "kind": ListenerKind.SUBMISSIONS}
         listener_cfg: ListenerConfig = dataclasses.replace(
