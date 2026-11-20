@@ -1,0 +1,15 @@
+# ASSP-NG default valid-ptr.txt: converted on 2026-11-18 from ASSP v1.10.1 files/validptr.txt.
+# One rule per line: regex or regex=>weight. Edit freely; see docs/v1-regex-conversion.md.
+static
+^mail\d*\.
+^mailhost\d*\.
+^mta(out)?\d*\.
+^mx\d*\.
+^smtp\d*\.
+^smtpq\d*\.
+^relay\d*\.
+^smtpdel\.
+^post\.
+^posta\d*\.
+^correo\d*\.
+^mm-notify-out

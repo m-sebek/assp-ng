@@ -1,0 +1,411 @@
+# ASSP-NG default black.txt: converted on 2026-11-18 from ASSP v1.10.1 files/blackre.txt.
+# One rule per line: regex or regex=>weight. Edit freely; see docs/v1-regex-conversion.md.
+\breplica watches\b
+nigeria=>0.5
+\bMegaDik\b
+\bcock\b
+\bpenis\b
+\bpills\b
+\bOriginal Viagra\b
+\bbetter sexlife\b
+\benlargement\b
+\borgasm\b
+\berections\b
+\bViagra\b
+\bbig dick\b
+\bsperma\b
+\bErectionsk\b
+\bStamina\b
+\bsildenafil\b
+\bcitrate\b
+\bErectile\b
+COMPENSATION FUNDS TRANSFERRING
+Viiagra=>3
+Bis zu 80 Prozent Beitragsersparnis=>3
+Affordable pharmacy
+Payroll Invoice=>3
+pharmacy
+From The Federal Bureau of Investigation (FBI)=>3
+no-reply.sparksse.de=>3
+The stock is on a roll again
+technische Strung
+BIG NEWS COULD
+Ihr Termin im Palast=>3
+PUSH THIS STOCK=>3
+Ruby Palace=>3
+Express_Shipment_Notification=>3
+From, .DHL . .Info.telekom.de
+NEED A LOAN=>3
+Bestellung=>-2
+The Bat. .v3.0.1.33. Professional
+Targo Bank Konto=>3
+Rechtsanwalt Kostenrechnung=>3
+Maennerprodukte online
+Subject. NDN=>3
+Republic of Benin
+vviaqira the lessons of
+UPS - Your package is available for pickup
+www@gate05.vnet.de
+V I A G R A
+HIGHLY CONFIDENTIAL
+This seriously happened
+robo0077=>3
+This code is valid for 2 days
+Leiferanschrift
+bank of nigeria
+administration of iworld.de
+E2Ma Database Services BV
+SP Manager
+
+Willkommensbonus=>3
+Willkommens.Bonus=>3
+BB20110901072-R1
+euro lotto
+Verifizierung ihrer PACKSTATION
+Mailer Media
+This is a personal email directed to you
+Bitte verifizieren Sie Ihre PACKSTATION
+We have decided to donate
+Better Business Bureau
+news@xmediaking.de
+Voellig Wahr!
+Sahel-Sahara-Bank
+Canadian Pharmacy
+Personalagentur sucht
+Stellangebot
+info.uhrenlager.com
+uhrenlager.gmail.com
+Wir entdeckten unregelm..ige T.tigkeit auf Ihrem Konto
+banking.postbank-a.com
+bounce.mkt4080.com
+immeasurable pleasure
+(?-i:subject\: GOOD DAY)
+I NEED YOUR REPLY NOW
+OFFIZIELLE GEWINNBENACHRITIGUNG
+Read Message and Reply Back Immediately
+Message From Capt Vera Mendes
+Attn: Reply Immediately
+PP-1124-075-998
+Reply wenn Sie
+Leiferanschrift
+cmsuk.@googlegroups.com
+paypal.@info.paypal.com
+spoof@paypal.com
+Local Wives
+unser Kunde starb OHNE TESTAMENT
+Join FREE
+Dear respected one
+unsere Dienstleistungen zu verkaufen
+CONTACT AVGLO COURIER COMPANY
+Sie gewonnen haben
+rh1884@googlemail.com
+mail.weihnachtspost=>2
+Business Week Journal
+Del Courier Company
+http:\/\/(?:\w[\w\.\-]*\.\w\w+|\[[\d\.]*\.\d+\])\/to\.php
+Subject:.{1,60}Zahlen Sie ... Euro
+Subject:.{1,60}MergerTrader Stock
+Subject:.{1,60}Micro- Cap
+Subject:.{1,60}MicroCap
+Subject:.{1,60}Penny Stock
+Subject:.{1,60}Samurai Stock
+Subject:.{1,60}Small Stock
+Subject:.{1,60}Smallcap
+Subject\: Fwd\[..\]\:
+Subject\: Re\[..\]\:
+such a huge amount of money
+sucking cocks
+Sucks Cock
+sumpleif.info
+sumpleif\.info
+sune365\.net
+sunsoft\.com\.tw
+sunstarcasino
+supawatchz\.net
+superedms5\.myweb\.hinet\.net/3/01
+supergreenhoodia\.net
+support_.{1,30}@.{1,30}bank.de
+support_num_.{1,20}@volksbank.de
+support_reference
+support_refnum_
+support_ref_
+supprefnum........@
+supprefnum.{1,20}@volksbank.de
+supprefnum.{1,30}bank.de
+supprefnum_id_.{1,20}@volksbank.de
+Suppresion du Virus
+Suppression de fichier due a un virusMail Delivery
+suslik\.biz
+sweetsitesonline.info
+sweetsitesonline\.info
+swiss watch
+Symantec AntiVirus detected a violation
+S\*x
+t888\.com\.tw
+tabs Online
+takemeoff.info
+takemeoff\.info
+tashop\.idv\.tw
+technik\@db.de
+Teengirl
+telbarato.com
+telekom-de.-.cgi\.com
+telepacific\.net
+tendasecia\.com\.br
+Test ob es geht
+tests=COMES_FROM_TRUSTED_SOURCE
+Thank.You.for.Joining.
+The following action has been taken: remove
+The message is currently Purged
+THE NATIONAL LOTTERY
+The original message was received at
+the pharmacies
+the pharmacy
+the same old dildo
+thebestofferzanddealz\.info
+thecompetitiveadvantage\.net
+thegoodnnedonlyforyou\.info
+thennedonlyforyou.info
+thennedonlyforyou\.info
+THERUSMARKET
+these great duplicates
+thewebbpros\.net
+They may have substantial positions in the securities
+this account is fraudulent and will be suspended
+This is an Advertisement
+THIS IS NOT A SCAM
+THIS IS NOT SPAM
+This mailing complies with all United States regulatory
+times-123\.net
+tipharm\.info
+tissots\.net
+to contain a Virus
+tomandus\.info
+tonightimtired\.com
+toshygatty@daybreakcommunications\.net
+toughguy.net
+TRANSFER OF THIS FUND TO YOUR NORMINATED ACCOUNT
+transfer the money  into your bank account
+transfering the fund into your nominated Bank Account
+transfering this money to your account
+transient non-fatal delivery error
+traumkontaktchat
+troccife\.info
+Trovato virus nel messaggio
+Tru\$t
+try-logos\.net
+tsrparaclk.biz
+tsrparaclk\.biz
+ttct\.edu\.tw
+twopiecebox\.info
+tyaracing\.info
+Uebersandt
+Uebersandt durch eine fremde E-mail-Adresse
+uncoopedkh\.info
+Undelivered mail: VIRUS FOUND
+Unfortunately your message was blocked as a possible Virus was detected
+United States regulatory and jurisdictional laws
+united\-cuna\.info
+Universal Promotion LOTTERY
+unquenched\.net
+unsubscripe
+UNTERSTUEZUNG
+unterstutzung..@postbank
+Upd.ate
+update\-user2818\.info
+uropatia\.net
+
+usinadramatica\.com\.br
+ustomisan\.info
+Usuario Inexistente
+uusxhtvpxjfq@venturalink\.net
+Vrus figyelmeztets! Virus warning!
+V a l \/ u m
+V \/ a g r a
+V+\s.\sA+\s.\sL+\s.\sI+\s.\sU+\s.\sM+\s
+V+\s.\sI+\s.\sA+\s.\sG+\s.\sR+\s.\sA+\s
+valenmik@mailrus.ru
+valent@mailrus.ru
+varldensfest\.info
+vasodilax\.info
+vendas\.nom\.br
+venice168\.com\.tw
+versand@premiumreifen.de
+Verwende bei der Anmeldung meine Nummer
+verybestonthenets\.net
+viagemexpress\.com\.br
+Viagra
+victoriabliss\.info
+vidasbelt\.com\.br
+virilforce\.med\.br
+virtualhealthinc\.info
+VIRUS .{0,99}IN \(A \)?MAIL FROM YOUi
+Virus Alert
+Virus Alert
+VIRUS ALERT !
+Virus Alert \-
+Virus Alert \- ScanMail for Lotus Notes \-\->
+VIRUS ALERT:
+Virus attachment removed
+Virus Check Alert
+Virus detectado en el mensaje
+VIRUS DETECTADO PARA
+
+VIRUS EN SU CORREO
+Virus encontrado
+Virus encontrado en el mensaje enviado
+Virus entfernt
+VIRUS FOUND AND REMOVED
+Virus found in a message you sent
+Virus found in message from you!
+Virus found, original message not delivered\.
+virus from
+VIRUS Ihrer Nachricht
+Virus in einer E\-Mail von Ihnen gefunden!
+VIRUS IN IHRER
+Virus in mail
+Virus in mail from you
+virus in outgoing mail
+Virus in una mail per lei
+virus in verschickter
+virus in verschickter Nachricht gefunden
+VIRUS IN YOUR MAIL
+Virus incident
+Virus infection detected!!!
+Virus infection notice
+Virus intercepted
+VIRUS MESSAGE
+Virus Notification from
+Virus Notification:
+Virus Quarantine Notification
+VIRUS REJECT
+Virus trovato in un messaggio inviato
+Virus Warning
+Virus Warning from MailScan to Mail\-Sender!
+VIRUS WARNING\( :\)?
+Virus [fF]ound in message
+VIRUS \(.{1,50}\) IN MAIL
+VIRUS \(Worm\.\)
+Virus \(\\(.{1,50}\\) \)?in Ihrer Nachrichti
+VIRUS.{0,99} EM SUA MENSAGEM
+viruses detected
+Virusinformation
+Virusveszely! Virus warning!
+VirusWall asp\-next.com has quarantined a message
+Viruswarnung
+Virus\.pif gefunden \- Message Rejected
+visibility hidden
+vohuwofidire\.net
+Volksbank haben einige Technische Probleme in der Bank
+Votre message contient un virus
+voxcar\.biz
+vr-id\@
+vr\@volksbank\.de
+vr\@vr-networld\.de
+vuzajadi\.biz
+wagerific.biz
+wagerific\.biz
+waiif.biz
+waiif\.biz
+Wanna get laid tonight
+Warning Possible Virus Alert !!!
+WARNING VIRUS FOUND!!!
+Warning \- Virus detected in email
+
+Warning: antivirus system report
+Warning: E\-mail virus detected
+Warning: Possible Virus Infection
+Warning: Virus found by AVAS Anti\-Virus module
+WARNING: YOU MAY HAVE A VIRUS
+WARNING: YOU WERE SENT A VIRUS
+was blocked by our Spam Firewall
+watch-jewelry
+WatchDog: Virus gefunden
+WATCHHES
+WAYAROUND.INFO
+wayaround\.info
+We approved your loan
+We do not answer on email reply
+we may have to close your account temporarily
+We were compensated.{1,10}dollars to distribute this report
+We.are.(glad|so.happy).you.joined
+
+webconsumerincentives\.net
+webconsumerpromotions\.net
+webincentivedepartment\.net
+webincentivegiveaway\.net
+webmaster@adressenverwaltung.org
+webmastercandy.com
+webpromotionaldepartment\.net
+websitegreatlife\.info
+weight loss
+Weiterinformieren erwuenscht
+Welcome.To.(Bar|Cat|Coo|Dog|Dow|Ent|Fun|Gam|Int|Job|Jok|MP3|Mob|Net|Off|Onl|Pet|Pok|Rec|Res)
+wellness.lt
+wesorich\.net
+WGF9JFjZYiPxgB5hXbcTOw@newsletters.microsoft.com
+whitetabletnet\.info
+Windows-1251=>0.9
+
+WinSoft Company
+Wirdpreis
+withhold up to ..%
+worldclassmarketing@uk2\.net
+worldsfinestwatchs\.net
+worldshoppingmall\.info
+wumort\.net
+wundf\*cken
+www.geocities.com
+www.mediomglobal.net
+www.mykezyke
+www.sabrina-thale.de
+www\.eventosquis\.kit\.net/eventos/cursos/msg
+www\.hpg\.ig\.com\.br/galeria/index\.php3\?int=1
+X+a+n+a+x+
+X+\s.\sA+\s.\sN+\s.\sA+\s.\sX+\s
+X-Amavis-Alert\: BAD HEADER MIME error\: error\: unexpected end of header
+X-Env-Sender:.{1,50}\.com\.cn
+X-Originating-IP. 127.0.0.1
+X-Ticot: Quit receiving mails
+X-Virtualservergroup: ffadult
+X-xssl.net-MailScanner: Not scanned
+xcool\.net
+xenios.org
+xpectdealz25\.info
+y-falconry\.net
+Yahoo! Groupsl\: You
+yahoo.com.ar
+You attempted to send a message
+YOU HAVE WON THE LOTTERY
+YOU MAY HAVE A VIRUS
+You Save: \$.00.00
+you will be entitled to ..% of every payment
+Young cutie
+young teens
+Young.{1,50}schoolgirl
+your account has been used to send
+your credit will not disqualify you
+Your email requires verification
+Your Loan
+Your mail was deleted by Norton Antivirus
+Your reward will be
+YOUR ROAD TO FINANCIAL FREEDOM
+your woman
+your-video-store.net
+You\'ve received
+ysbank\.com\.tw
+yucxyrx\.net
+z6\.com\.br
+zafarqc\.net
+zooxanthella\.net
+zxcvbdf\.net
+zzmort\.net
+BIG5
+CHINESEBIG
+GB2312
+KS_C_5601
+KOI8
+EUC-KR
+ISO-2022
+CP1251
+Release Order VIA ATM

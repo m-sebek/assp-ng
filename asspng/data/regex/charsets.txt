@@ -1,0 +1,10 @@
+# ASSP-NG default charsets.txt: converted on 2026-11-18 from ASSP v1.10.1 files/charsets.txt.
+# One rule per line: regex or regex=>weight. Edit freely; see docs/v1-regex-conversion.md.
+charset=.?BIG5
+charset=.?CHINESEBIG
+charset=.?GB2312
+charset=.?KS_C_5601
+charset=.?KOI8
+charset=.?EUC-KR
+charset=.?ISO-2022
+charset=.?CP1251

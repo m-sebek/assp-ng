@@ -96,6 +96,16 @@ else
     echo "    kept the existing $ETC/default.toml"
 fi
 
+echo "==> Default regex files"
+install -d -m 0755 -o root -g root "$ETC/regex"
+for shipped in "$OPT"/asspng/data/regex/*.txt; do
+    target="$ETC/regex/$(basename "$shipped")"
+    if [ ! -e "$target" ]; then
+        install -m 0644 -o root -g root "$shipped" "$target"
+        echo "    created $target"
+    fi
+done
+
 cat <<'NEXT'
 
 ASSP-NG is installed but not started. Next steps (docs/installation.md has the details):

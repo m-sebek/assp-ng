@@ -44,6 +44,7 @@ from asspng.state.base import StateStore
 from asspng.state.redis_store import RedisStore
 
 DEFAULT_DIR = Path("/etc/assp-ng")
+SHIPPED_REGEX = Path(__file__).resolve().parent.parent / "data" / "regex"
 SERVICE = "assp-ng-proxy"
 _POLICY = (Level.RECIPIENT, Level.SENDER)
 _URL_KEYS = frozenset({"database.url", "redis.url"})
@@ -212,9 +213,35 @@ def _load(etc: Path) -> ConfigSnapshot:
 
 # --- init, doc ---------------------------------------------------------------------------
 
+def _install_regex_files(etc: Path) -> list[str]:
+    """Copy the shipped regex files that are missing from ``<etc>/regex/``; never overwrite."""
+    directory = etc / "regex"
+    created: list[str] = []
+    for source in sorted(SHIPPED_REGEX.glob("*.txt")):
+        target = directory / source.name
+        if target.exists():
+            continue
+        if not directory.is_dir():
+            directory.mkdir(parents=True, exist_ok=True)
+            directory.chmod(0o755)
+        try:
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as out:
+            out.write(source.read_bytes())
+        target.chmod(0o644)
+        created.append(source.name)
+    return created
+
+
 def cmd_init(args: argparse.Namespace, deps: Deps) -> int:
     etc = _etc(args)
     _require_root(etc, deps)
+    _require_dir(etc)
+    created = _install_regex_files(etc)
+    if created:
+        print(f"wrote {len(created)} regex files to {etc / 'regex'}")
     target = etc / "default.toml"
     if target.exists() and not args.force:
         raise CliError(1, f"{target} already exists; use --force to replace it "

@@ -1,0 +1,5 @@
+# ASSP-NG default invalid-helo.txt: converted on 2026-11-18 from the invalidHeloRe default in ASSP v1.10.1 assp.pl.
+# One rule per line: regex or regex=>weight. Edit freely; see docs/v1-regex-conversion.md.
+^[^\.]+\.?$
+\.user=>0.5
+^\d+\.\d+\.\d+\.\d+$

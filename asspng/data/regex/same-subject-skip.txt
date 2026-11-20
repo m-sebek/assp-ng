@@ -1,0 +1,8 @@
+# ASSP-NG default same-subject-skip.txt: converted on 2026-11-18 from the SameSubjectSkipRe default in ASSP v1.10.1 assp.pl.
+# One rule per line: regex or regex=>weight. Edit freely; see docs/v1-regex-conversion.md.
+Mail delivery failed
+itunes
+Returned to Sender
+Delivery Status Notification
+List-Unsubscribe
+Newsletter

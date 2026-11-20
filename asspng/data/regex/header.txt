@@ -1,0 +1,2 @@
+# ASSP-NG default header.txt: converted on 2026-11-18 from ASSP v1.10.1 files/bombheaderre.txt.
+# One rule per line: regex or regex=>weight. Edit freely; see docs/v1-regex-conversion.md.

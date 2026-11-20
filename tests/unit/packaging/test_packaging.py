@@ -357,6 +357,9 @@ def test_install_script_static_content() -> None:
     assert not re.search(r"^\s*(mysql|mariadb)\b", text, re.M)
     assert "root:assp-ng" in text and "0750" in text and "0640" in text
     assert "copytruncate" not in text
+    # the shipped regex files are copied only when missing
+    assert '"$OPT"/asspng/data/regex/*.txt' in text
+    assert re.search(r'if \[ ! -e "\$target" \]', text)
 
 
 # --- documentation ---------------------------------------------------------------------
