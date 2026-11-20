@@ -19,9 +19,11 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectControlGroups=yes
-RestrictAddressFamilies=AF_INET AF_INET6
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 RestrictNamespaces=yes
 LockPersonality=yes
 CapabilityBoundingSet=
-# paths.cache defaults to /var/lib/assp-ng/cache; the one place this unit may write.
-ReadWritePaths=/var/lib/assp-ng
+# paths.cache defaults to /var/lib/assp-ng/cache; systemd creates /var/lib/assp-ng (as the
+# proxy unit does) so the first run works on a fresh install.
+StateDirectory=assp-ng
+StateDirectoryMode=0750

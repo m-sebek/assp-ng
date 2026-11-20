@@ -10,12 +10,13 @@ import json
 import logging
 import os
 import tempfile
+import time
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
 from asspng.config.model import ConfigSnapshot
@@ -30,6 +31,8 @@ _log = logging.getLogger(__name__)
 DROP_V4_URL = "https://www.spamhaus.org/drop/drop_v4.json"
 DROP_V6_URL = "https://www.spamhaus.org/drop/drop_v6.json"
 FETCH_TIMEOUT_S = 30
+FETCH_DEADLINE_S = 60
+MAX_BODY_BYTES = 8 * 1024 * 1024
 MIN_NETWORKS = 100
 STALE_AFTER_S = 7 * 86400
 STALE_ALERT_EVERY_S = 86400
@@ -122,8 +125,14 @@ class StaleWatch:
         self._alert = alert
         self._clock = clock
         self._last = -float(STALE_ALERT_EVERY_S)
+        self._warned_missing = False
 
     def check(self, droplist: DropList) -> None:
+        if not droplist.updated:  # never loaded: the check is neutral, nothing to alert about
+            if not self._warned_missing:
+                self._warned_missing = True
+                _log.warning("no Spamhaus DROP data yet: run assp-ng droplist update")
+            return
         now = self._clock()
         if now - droplist.updated <= STALE_AFTER_S:
             return
@@ -136,13 +145,36 @@ class StaleWatch:
 
 # --- download and file format (assp-ng droplist update) ---------------------------------
 
-def fetch_text(url: str) -> str:
-    """Download ``url`` (HTTPS only) and return its text; raises ``OSError`` on failure."""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The pinned URLs answer directly: any redirect is a failure."""
+
+    def redirect_request(self, req: urllib.request.Request, fp: Any, code: int, msg: str,
+                         headers: Any, newurl: str) -> None:
+        raise OSError("unexpected redirect")
+
+
+def fetch_text(url: str, opener: Any = None, *, clock: Callable[[], float] = time.monotonic
+               ) -> str:
+    """Download ``url`` (HTTPS only, no redirects) and return its text; raises ``OSError`` on
+    failure, when the body exceeds 8 MiB or the whole download takes more than 60 s."""
     if not url.startswith("https://"):
         raise OSError("only https URLs are fetched")
+    if opener is None:
+        opener = urllib.request.build_opener(_NoRedirect)
     request = urllib.request.Request(url, headers={"User-Agent": "assp-ng"})
-    with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_S) as response:
-        return cast(bytes, response.read()).decode("utf-8")
+    deadline = clock() + FETCH_DEADLINE_S
+    body = bytearray()
+    with opener.open(request, timeout=FETCH_TIMEOUT_S) as response:
+        while True:
+            chunk = cast(bytes, response.read(65536))
+            if not chunk:
+                break
+            body += chunk
+            if len(body) > MAX_BODY_BYTES:
+                raise OSError("response too large")
+            if clock() > deadline:
+                raise OSError("download too slow")
+    return bytes(body).decode("utf-8")
 
 
 def parse_drop_lines(text: str) -> list[str]:

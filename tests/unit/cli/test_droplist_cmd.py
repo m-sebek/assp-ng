@@ -80,3 +80,13 @@ def test_default_output_is_the_cache_path(etc_dir: Path, tmp_path: Path) -> None
     deps = deps_with({DROP_V4_URL: v4_text(150), DROP_V6_URL: V6_TEXT})
     assert main(["--config-dir", str(etc_dir), "droplist", "update"], deps=deps) == 0
     assert (cache / "droplist.json").exists()
+
+
+def test_missing_cache_directory_is_created(etc_dir: Path, tmp_path: Path) -> None:
+    cache = tmp_path / "var" / "cache"
+    toml = etc_dir / "assp-ng.toml"
+    toml.write_text(toml.read_text() + f'\n[paths]\ncache = "{cache}"\n')
+    deps = deps_with({DROP_V4_URL: v4_text(150), DROP_V6_URL: V6_TEXT})
+    assert main(["--config-dir", str(etc_dir), "droplist", "update"], deps=deps) == 0
+    assert (cache / "droplist.json").exists()
+    assert stat.S_IMODE(cache.stat().st_mode) == 0o750

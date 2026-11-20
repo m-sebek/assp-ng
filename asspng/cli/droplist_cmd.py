@@ -51,6 +51,7 @@ def cmd_droplist_update(args: argparse.Namespace, deps: Deps) -> int:
     if len(networks) < MIN_NETWORKS:
         raise CliError(1, f"only {len(networks)} networks downloaded (at least {MIN_NETWORKS} "
                           "expected); the old list is kept")
+    target.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
     write_atomic(target, render(networks), _owner() if deps.geteuid() == 0 else None)
     print(f"wrote {len(networks)} networks to {target}")
     return 0

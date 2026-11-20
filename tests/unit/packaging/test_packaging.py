@@ -121,7 +121,9 @@ def test_droplist_units() -> None:
     assert service["User"] == ["assp-ng"] and service["Group"] == ["assp-ng"]
     assert service["ExecStart"] == ["/usr/local/bin/assp-ng droplist update"]
     assert service["ProtectSystem"] == ["strict"] and service["NoNewPrivileges"] == ["yes"]
-    assert "/var/lib/assp-ng" in service["ReadWritePaths"][0]
+    assert service["StateDirectory"] == ["assp-ng"]
+    assert service["StateDirectoryMode"] == ["0750"]
+    assert "AF_UNIX" in service["RestrictAddressFamilies"][0].split()
     assert parse_unit(DROP_SERVICE)["Unit"]["OnFailure"] == ["assp-ng-notify@%n.service"]
     timer = parse_unit(DROP_TIMER)
     assert timer["Timer"]["OnCalendar"] == ["daily"]

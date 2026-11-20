@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import io
 import os
+import urllib.request
 from pathlib import Path
 from typing import cast
 
@@ -15,7 +17,10 @@ from asspng.checks.droplist import (
     DroplistCheck,
     StaleWatch,
     droplist_path,
+    _NoRedirect,
+    fetch_text,
     parse_drop_lines,
+    write_atomic,
 )
 from asspng.checks.services import CheckServices
 from asspng.net.ipnet import parse_ip
@@ -130,3 +135,71 @@ def test_stale_droplist_alerts_once() -> None:
     now[0] += 86400
     watch.check(old)
     assert len(sent) == 2
+
+
+def test_missing_file_never_alerts_and_warns_once(caplog: pytest.LogCaptureFixture) -> None:
+    sent: list[tuple[str, str]] = []
+    watch = StaleWatch(lambda e, m: sent.append((e, m)), lambda: 1e9)
+    with caplog.at_level("WARNING"):
+        watch.check(DropList.empty())
+        watch.check(DropList.empty())
+    assert sent == []
+    assert len([r for r in caplog.records if "no Spamhaus DROP data yet" in r.message]) == 1
+
+
+def test_write_failure_leaves_no_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+                                           ) -> None:
+    target = tmp_path / "droplist.json"
+    target.write_text("old")
+
+    def boom(src: object, dst: object) -> None:
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", boom)
+    with pytest.raises(OSError):
+        write_atomic(target, "new", None)
+    assert [p.name for p in tmp_path.iterdir()] == ["droplist.json"]
+    assert target.read_text() == "old"
+
+
+class _Resp:
+    def __init__(self, size: int) -> None:
+        self._data = io.BytesIO(b"x" * size)
+
+    def read(self, n: int = -1) -> bytes:
+        return self._data.read(n)
+
+    def __enter__(self) -> _Resp:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+class _Opener:
+    def __init__(self, size: int) -> None:
+        self.size = size
+
+    def open(self, request: urllib.request.Request, timeout: float) -> _Resp:
+        return _Resp(self.size)
+
+
+def test_fetch_caps_the_body_size() -> None:
+    assert fetch_text("https://x.test/a", _Opener(1000)) == "x" * 1000
+    with pytest.raises(OSError):
+        fetch_text("https://x.test/a", _Opener(9 * 1024 * 1024))
+
+
+def test_fetch_enforces_a_total_deadline() -> None:
+    ticks = iter([0.0, 0.0, 61.0, 62.0, 63.0])
+    with pytest.raises(OSError):
+        fetch_text("https://x.test/a", _Opener(5 * 1024 * 1024), clock=lambda: next(ticks))
+
+
+def test_fetch_refuses_http_and_redirects() -> None:
+    with pytest.raises(OSError):
+        fetch_text("http://x.test/a", _Opener(10))
+    request = urllib.request.Request("https://x.test/a")
+    with pytest.raises(OSError):
+        _NoRedirect().redirect_request(
+            request, io.BytesIO(), 302, "Found", {}, "http://evil.test/")
