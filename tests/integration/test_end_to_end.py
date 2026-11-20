@@ -403,6 +403,17 @@ async def test_invalid_reload_keeps_config(env: Env, broken: str) -> None:
     assert broken in log
 
 
+async def test_dnsbl_alert_limiter_survives_reload(env: Env) -> None:
+    app = await env.start()
+    limiter = app._dnsbl_alerts
+    before = app._runtime.services  # type: ignore[union-attr]
+    assert before.dnsbl_alerts is limiter
+    assert await app.reload() is True
+    after = app._runtime.services  # type: ignore[union-attr]
+    assert after is not before and after.dnsbl_alerts is limiter
+    assert app._check_services(app.config).dnsbl_alerts is limiter
+
+
 async def test_reload_during_transaction_keeps_policy(env: Env) -> None:
     # Every message scores 0 >= limit 0: only test mode lets it through, tagged.
     env.default_toml = "testmode = true\n[scoring]\nlimit = 0\nwarn = 0\n"

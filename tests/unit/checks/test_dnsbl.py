@@ -38,8 +38,8 @@ from tests.support.fake_dns import FakeDns
 from tests.unit.checks.test_limits import Env
 
 ZEN = "zen.spamhaus.org"
-IP = "192.0.2.7"
-REV = "7.2.0.192"
+IP = "8.8.4.4"
+REV = "4.4.8.8"
 
 Records = Mapping[tuple[str, str], Answer | Sequence[str]]
 
@@ -56,6 +56,7 @@ class DnsblEnv(Env):
             self.ctx.config = snap
             self.ctx.default_policy = resolver.default_policy()
             self.txn.policy = resolver.for_recipient(Address("bob", "example.com"))
+        self.session.client_ip = parse_ip(IP)  # public: private clients are never queried
         self.alerts: list[tuple[str, str]] = []
         self.health: list[str] = []
         self.dns = dns
@@ -191,9 +192,9 @@ async def test_dns_failure_and_timeout_are_neutral(etc_dir: Path, fake_clock: Fa
 
 async def test_ipv6_client_queries_only_v6_zones(etc_dir: Path, fake_clock: FakeClock) -> None:
     env = make(etc_dir, fake_clock)
-    env.session.client_ip = parse_ip("2001:db8::1")
+    env.session.client_ip = parse_ip("2606:4700::1")
     await run_dnsbl(env)
-    zones = {name.split("0.1.0.0.2.", 1)[1] for name, _ in env.dns.calls}
+    zones = {name.split("7.4.6.0.6.2.", 1)[1] for name, _ in env.dns.calls}
     assert zones == {ZEN, "dnsbl-1.uceprotect.net"}
 
 
@@ -278,3 +279,33 @@ def test_alerts_once_per_zone_and_hour() -> None:
     now[0] = 3601
     alerts.error(ZEN, "127.255.255.255")
     assert len(sent) == 3 and "excessive" in sent[2][1]
+
+
+@pytest.mark.parametrize("ip", ["10.1.2.3", "127.0.0.1", "169.254.1.1", "fe80::1", "::1",
+                                "::ffff:10.0.0.1"])
+async def test_private_clients_are_never_queried(etc_dir: Path, fake_clock: FakeClock,
+                                                 ip: str) -> None:
+    env = make(etc_dir, fake_clock, {(f"{REV}.bl.spamcop.net", "A"): ["127.0.0.2"]})
+    env.session.client_ip = parse_ip(ip)
+    assert not (await run_dnsbl(env)).hit
+    rwl = RwlCheck()
+    rwl.prefetch(env.ctx, Phase.CONNECT)
+    res = await rwl.run(env.ctx, Phase.HEADER)
+    assert not res.hit and res.bonus == 0
+    assert await rwl_trust(env.ctx) is None
+    await asyncio.sleep(0.01)
+    assert env.dns.calls == []
+
+
+@pytest.mark.parametrize("answer", ["127.0.5.4", "127.0.5.255", "127.0.0.2"])
+async def test_rwl_trust_above_three_is_not_a_listing(etc_dir: Path, fake_clock: FakeClock,
+                                                      answer: str) -> None:
+    env = make(etc_dir, fake_clock, {(f"{REV}.list.dnswl.org", "A"): [answer]})
+    check = RwlCheck()
+    check.prefetch(env.ctx, Phase.CONNECT)
+    res = await check.run(env.ctx, Phase.HEADER)
+    if answer == "127.0.0.2":  # 127.0.0.2 is trust 2 (category 0): still valid
+        assert res.bonus == -10
+        return
+    assert res.bonus == 0 and not res.hit
+    assert await rwl_trust(env.ctx) is None

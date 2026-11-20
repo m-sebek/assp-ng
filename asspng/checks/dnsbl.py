@@ -19,7 +19,7 @@ from ipaddress import IPv4Address
 from typing import Literal, cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
-from asspng.net.ipnet import IPAddress
+from asspng.net.ipnet import IPAddress, is_private
 from asspng.net.lookup import Answer
 
 _ZONE_RE = re.compile(r"[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+")
@@ -151,6 +151,10 @@ class DnsblAlerts:
 # --- lookups ------------------------------------------------------------------------------
 
 def _active(zones: Sequence[Zone], ip: IPAddress) -> list[Zone]:
+    """The zones to query for ``ip``: none for private, loopback and link-local addresses
+    (they would leak internal addresses and burn the resolver's query quota)."""
+    if is_private(ip):
+        return []
     return [z for z in zones if ip.version == 4 or z.ipv6]
 
 
@@ -265,7 +269,9 @@ async def _trust(ctx: CheckContext) -> tuple[int, str] | None:
         if verdict != "listed":
             continue
         for _, _, _, last in _loopback_codes(answer.values):
-            trust = min(last, 3)
+            if last > 3:  # DNSWL trust is 0-3; anything else is not a valid listing
+                continue
+            trust = last
             if best is None or trust > best[0]:
                 best = (trust, zone.name)
     return best
