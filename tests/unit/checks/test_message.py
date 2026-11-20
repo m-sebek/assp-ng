@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Parsed message view: header fields, subject, From:, body text, charsets."""
+from __future__ import annotations
+
+import asyncio
+import threading
+import base64
+import io
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from asspng.checks import message as message_mod
+from asspng.checks.lookups import Lookups
+from asspng.checks.message import ParsedMessage, normalize_subject, parse_message, parsed
+from asspng.checks.pool import CheckPool, PoolBusy
+from asspng.proxy.buffer import BufferBudget, MessageBuffer
+
+
+def parse(raw: bytes, max_body: int = 10_000, raw_limit: int = 1 << 20) -> ParsedMessage:
+    return parse_message(io.BytesIO(raw), max_body, raw_limit)
+
+
+def test_unfolded_fields_and_subject_decoding() -> None:
+    raw = (b"Received: from a (b)\r\n\tby c; Mon, 1 Jan 2024\r\n"
+           b"Subject: =?UTF-8?B?SGVsbG8gdsOtdGFq?=\r\n =?utf-8?q?_world?=\r\n"
+           b"X-Long: one\r\n two\r\n\tthree\r\n\r\nbody\r\n")
+    p = parse(raw)
+    assert p.fields[0] == ("Received", "from a (b) by c; Mon, 1 Jan 2024")
+    assert ("X-Long", "one two three") in p.fields
+    assert p.subject == "Hello vítaj world"
+    assert p.received == ("from a (b) by c; Mon, 1 Jan 2024",)
+    assert "one two three" in p.header_text
+    assert "body" not in p.header_text
+
+
+def test_broken_encoded_word_is_kept_readable() -> None:
+    p = parse(b"Subject: =?utf-8?q?broken\r\n\r\nx")
+    assert "broken" in p.subject
+    p = parse(b"Subject: =?no-such-charset?q?abc?=\r\n\r\nx")
+    assert "abc" in p.subject
+    p = parse(b"Subject: =?utf-8?b?/w==?= tail\r\n\r\nx")
+    assert "tail" in p.subject
+
+
+def test_non_utf8_header_bytes_do_not_raise() -> None:
+    p = parse(b"Subject: caf\xe9 \xff\r\nFrom: =?x?q?a?= <A@Ex.COM>\r\nX-A: \x80\r\n\r\nb")
+    assert p.subject.startswith("caf")
+    assert "\udce9" not in p.subject
+    assert dict(p.fields)["X-A"] == "\udc80"
+    assert p.from_addresses == ("A@ex.com",)
+
+
+def test_from_addresses_multiple_fields_and_groups() -> None:
+    raw = (b'From: "Bob" <Bob@EXAMPLE.org>, carol@Foo.NET\r\n'
+           b"From: undisclosed: dave@Bar.com, eve@baz.io;\r\n"
+           b"From: \r\n\r\nx")
+    p = parse(raw)
+    assert p.from_fields == 3
+    assert p.from_addresses == ("Bob@example.org", "carol@foo.net", "dave@bar.com",
+                                "eve@baz.io")
+    assert parse(b"Subject: x\r\n\r\n").from_fields == 0
+
+
+def test_body_text_decodes_qp_and_base64_and_respects_the_limit() -> None:
+    b64 = base64.encodebytes("Ahoj svet žluťoučký".encode("iso-8859-2", "replace")).decode()
+    raw = ("MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=XX\r\n\r\n"
+           "--XX\r\nContent-Type: text/plain; charset=utf-8\r\n"
+           "Content-Transfer-Encoding: quoted-printable\r\n\r\n"
+           "caf=C3=A9 =\r\nsoft\r\n"
+           "--XX\r\nContent-Type: text/html; charset=iso-8859-2\r\n"
+           f"Content-Transfer-Encoding: base64\r\n\r\n{b64}"
+           "--XX\r\nContent-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\n"
+           "SECRET\r\n--XX--\r\n").encode()
+    p = parse(raw)
+    assert "café soft" in p.body_text
+    assert "Ahoj svet" in p.body_text
+    assert "SECRET" not in p.body_text
+    assert len(parse(raw, max_body=6).body_text) == 6
+    assert parse(raw, max_body=0).body_text == ""
+    assert len(parse(raw, raw_limit=200).body_text) < len(p.body_text)
+
+
+def test_nested_multipart_and_charsets() -> None:
+    raw = (b"Content-Type: multipart/mixed; boundary=A\r\n\r\n"
+           b"--A\r\nContent-Type: multipart/alternative; boundary=B\r\n\r\n"
+           b"--B\r\nContent-Type: text/plain; charset=\"UTF-8\"\r\n\r\none\r\n"
+           b"--B\r\nContent-Type: text/html; charset=Windows-1250\r\n\r\ntwo\r\n--B--\r\n"
+           b"--A\r\nContent-Type: text/plain; charset=bogus-9\r\n\r\nthree\r\n--A--\r\n")
+    p = parse(raw)
+    assert p.charsets == ("utf-8", "windows-1250", "bogus-9")
+    assert p.body_text.split("\n")[0] == "one"
+    assert "three" in p.body_text
+
+
+def test_deep_nesting_does_not_raise() -> None:
+    raw = b"".join(b"Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d\r\n" % (i, i)
+                   for i in range(400)) + b"Content-Type: text/plain\r\n\r\nx"
+    assert isinstance(parse(raw), ParsedMessage)
+
+
+def test_normalize_subject() -> None:
+    assert normalize_subject("RE: Fwd: Order 12345  shipped") == "order # shipped"
+    assert normalize_subject("Re[2]: AW: SV:odp: hi 1 22") == "hi # #"
+    assert normalize_subject("  Wg : x ") == "x"
+    assert normalize_subject("Reply to me") == "reply to me"
+    assert normalize_subject("") == ""
+
+
+def make_ctx(tmp_path: Path, pool: CheckPool, *, size: int = 10) -> tuple[Any, MessageBuffer]:
+    buf = MessageBuffer(BufferBudget(10_000), tmp_path, 100, 10_000)
+    buf.write(b"Subject: hi\r\nFrom: a@b.c\r\n\r\nbody\r\n")
+    txn = SimpleNamespace(number=3, message=buf, parsed=None)
+    cfg = SimpleNamespace(get=lambda key: 4096)
+    ctx = SimpleNamespace(txn=txn, services=SimpleNamespace(pool=pool), lookups=Lookups(),
+                          config=cfg)
+    return ctx, buf
+
+
+async def test_parsed_is_computed_once_per_transaction(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    real = message_mod.parse_message
+
+    def spy(reader: Any, max_body: int, raw_limit: int = 1 << 20) -> ParsedMessage:
+        calls.append(type(reader).__name__)
+        return real(reader, max_body, raw_limit)
+
+    monkeypatch.setattr(message_mod, "parse_message", spy)
+    pool = CheckPool(2, 2)
+    ctx, buf = make_ctx(tmp_path, pool)
+    try:
+        first, second = await asyncio.gather(parsed(cast(Any, ctx)), parsed(cast(Any, ctx)))
+        assert first is second is ctx.txn.parsed
+        assert first.subject == "hi" and first.body_text.strip() == "body"
+        assert await parsed(cast(Any, ctx)) is first
+        assert len(calls) == 1
+    finally:
+        ctx.lookups.cancel_all()
+        pool.close()
+        buf.close()
+
+
+async def test_parsed_pool_overflow_raises_and_closes_reader(tmp_path: Path) -> None:
+    pool = CheckPool(1, 0)
+    ctx, buf = make_ctx(tmp_path, pool)
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    gate = threading.Event()
+
+    def block() -> None:
+        loop.call_soon_threadsafe(started.set)
+        gate.wait(5)
+
+    busy = asyncio.ensure_future(pool.run(block, timeout_s=5))
+    await started.wait()
+    try:
+        with pytest.raises(PoolBusy):
+            await parsed(cast(Any, ctx))
+        assert ctx.txn.parsed is None
+    finally:
+        gate.set()
+        await busy
+        ctx.lookups.cancel_all()
+        pool.close()
+        buf.close()

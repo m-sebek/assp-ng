@@ -22,6 +22,7 @@ from asspng.state.base import StateStore
 
 if TYPE_CHECKING:
     from asspng.checks.lookups import Lookups
+    from asspng.checks.message import ParsedMessage
     from asspng.checks.services import CheckServices
 
 
@@ -121,6 +122,7 @@ class TransactionInfo:
     marks: list[str] = field(default_factory=list)
     origin_ip: IPAddress | None = None
     origin_net: str = ""
+    parsed: ParsedMessage | None = None
 
 
 @dataclass

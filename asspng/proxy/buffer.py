@@ -2,6 +2,7 @@
 """Message buffer with a global RAM budget and a private on-disk spool."""
 from __future__ import annotations
 
+import io
 import logging
 import os
 import tempfile
@@ -143,6 +144,23 @@ class MessageBuffer:
                 return
             pos += len(data)
             yield data
+
+    def open_reader(self) -> BinaryIO:
+        """An independent read-only view of the whole message, with its own offset.
+
+        Call it on the event loop; the returned object may then be used from another thread
+        and keeps working after ``close()``. Raises ``ValueError`` like other reads when the
+        buffer is closed or failed."""
+        self._check_usable("read from")
+        if self._file is None:
+            return io.BytesIO(bytes(self._mem))
+        assert self._path is not None
+        try:
+            self._file.flush()
+        except OSError:
+            self._failed = True
+            raise
+        return open(self._path, "rb")
 
     def close(self) -> None:
         if self._closed:

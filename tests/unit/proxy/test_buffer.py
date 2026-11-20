@@ -282,3 +282,35 @@ def test_purge_spool_continues_after_unlink_failure(
         assert purge_spool(tmp_path) == 1
     assert (tmp_path / "a").exists() and not (tmp_path / "b").exists()
     assert "cannot remove" in caplog.text
+
+
+def test_open_reader_in_memory_is_independent_and_survives_close(tmp_path: Path) -> None:
+    _, buf = make(tmp_path)
+    buf.write(b"hello world")
+    first, second = buf.open_reader(), buf.open_reader()
+    assert first.read(5) == b"hello"
+    assert second.read() == b"hello world"
+    assert first.read() == b" world"
+    buf.close()
+    assert second.seek(0) == 0 and second.read(5) == b"hello"
+    with pytest.raises(ValueError):
+        buf.open_reader()
+
+
+def test_open_reader_spooled_has_its_own_offset_and_survives_close(tmp_path: Path) -> None:
+    _, buf = make(tmp_path, memory_limit=4)
+    buf.write(b"0123456789")
+    buf.write(b"abc")
+    assert buf.spooled
+    reader = buf.open_reader()
+    other = buf.open_reader()
+    assert reader.read(4) == b"0123"
+    assert other.read() == b"0123456789abc"
+    assert b"".join(buf.iter_chunks(chunk=3)) == b"0123456789abc"
+    assert reader.read() == b"456789abc"
+    buf.close()
+    assert list(tmp_path.iterdir()) == []
+    reader.seek(2)
+    assert reader.read(3) == b"234"
+    reader.close()
+    other.close()
