@@ -92,3 +92,37 @@ async def test_format_client_literal_and_good_name_pass(
     for name in ("[192.0.2.7]", "mail.example.org", "Mail.Example.Org.", None):
         env = make_helo_env(etc_dir, fake_clock, name)
         assert not (await HeloFormatCheck().run(env.ctx, Phase.HEADER)).hit, name
+
+
+async def test_format_foreign_address_literals_hit(etc_dir: Path, fake_clock: FakeClock) -> None:
+    for name in ("[203.0.113.9]", "[IPv6:2001:db8::1]", "[bad"):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        res = await HeloFormatCheck().run(env.ctx, Phase.HEADER)
+        assert res.hit and res.reason == "address literal HELO", name
+
+
+async def test_format_client_own_ipv6_literal_passes(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "[IPv6:2001:db8::7]")
+    env.session.client_ip = parse_ip("2001:db8::7")
+    assert not (await HeloFormatCheck().run(env.ctx, Phase.HEADER)).hit
+
+
+async def test_format_bad_syntax_hits(etc_dir: Path, fake_clock: FakeClock) -> None:
+    for name in ("my_host.example.com", "a b.example.com", "-a.example.com", "a-.example.com",
+                 "a..example.com", "a" * 64 + ".example.com", "café.example.com"):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        res = await HeloFormatCheck().run(env.ctx, Phase.HEADER)
+        assert res.hit and res.reason == "invalid HELO syntax", name
+
+
+async def test_format_reason_is_capped_and_clean(etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "x\n" + "y" * 300 + ".example.com")
+    res = await HeloFormatCheck().run(env.ctx, Phase.HEADER)
+    assert res.hit and len(res.reason) < 130 and "\n" not in res.reason
+
+
+async def test_forged_empty_name_is_not_local(etc_dir: Path, fake_clock: FakeClock) -> None:
+    for name in (".", "   "):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        assert not (await HeloForgedCheck().run(env.ctx, Phase.MAIL)).hit, name

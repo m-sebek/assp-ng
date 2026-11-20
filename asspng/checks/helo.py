@@ -2,6 +2,8 @@
 """HELO checks: a client claiming to be this server, and a malformed HELO name."""
 from __future__ import annotations
 
+import re
+
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
 from asspng.checks.services import CheckServices
 from asspng.net.ipnet import IPAddress, parse_ip
@@ -10,6 +12,23 @@ from asspng.smtp.replies import Reply
 R_FORGED_HELO = Reply.of(554, "5.7.1 Forged HELO")
 _REGEX_TIMEOUT_S = 0.05
 _FLAG = "helo_forged"
+_LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
+_MAX_NAME = 253
+_MAX_SHOWN = 100
+
+
+def _shown(name: str) -> str:
+    """The HELO name for a reason: control characters replaced, at most 100 characters."""
+    clean = "".join(c if c.isprintable() else "?" for c in name[:_MAX_SHOWN])
+    return clean + "..." if len(name) > _MAX_SHOWN else clean
+
+
+def _valid_syntax(name: str) -> bool:
+    """Letters, digits, hyphens and dots; labels of 1-63 characters that neither start nor end
+    with a hyphen (an underscore is invalid, as in v1)."""
+    if not name or len(name) > _MAX_NAME:
+        return False
+    return all(_LABEL.fullmatch(label) for label in name.split("."))
 
 
 def _normalize(helo: str) -> str:
@@ -30,6 +49,8 @@ def _literal(name: str) -> IPAddress | None:
 
 
 def _ours(services: CheckServices, name: str) -> bool:
+    if not name:
+        return False
     address = _literal(name)
     if address is not None:
         return address in services.listener_addresses
@@ -58,7 +79,7 @@ class HeloForgedCheck:
             return NEUTRAL
         first = _FLAG not in ctx.session.flags
         ctx.session.flags.add(_FLAG)
-        return CheckResult(True, reason=f"forged HELO {name}", reply=R_FORGED_HELO,
+        return CheckResult(True, reason=f"forged HELO {_shown(name)}", reply=R_FORGED_HELO,
                            skip_ip_score=not first)
 
 
@@ -75,10 +96,15 @@ class HeloFormatCheck:
         if services is None or not helo:
             return NEUTRAL
         name = _normalize(helo)
-        if _literal(name) == ctx.session.client_ip:
-            return NEUTRAL
+        if name.startswith("["):
+            address = _literal(name)
+            if address is not None and address == ctx.session.client_ip:
+                return NEUTRAL
+            return CheckResult(True, reason="address literal HELO")
+        if not _valid_syntax(name):
+            return CheckResult(True, reason="invalid HELO syntax")
         if (services.regex.get("invalid-helo").matches_any(name, timeout_s=_REGEX_TIMEOUT_S)
                 and not services.regex.get("valid-helo").matches_any(
                     name, timeout_s=_REGEX_TIMEOUT_S)):
-            return CheckResult(True, reason=f"invalid HELO {name}")
+            return CheckResult(True, reason=f"invalid HELO {_shown(name)}")
         return NEUTRAL
