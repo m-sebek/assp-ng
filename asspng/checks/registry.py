@@ -9,6 +9,7 @@ from __future__ import annotations
 from asspng.checks.authchecks import DkimCheck, DmarcCheck, SpfCheck
 from asspng.checks.base import Check
 from asspng.checks.connection import EarlyTalkerCheck, TlsBonusCheck
+from asspng.checks.content import MailLoopCheck, SameSubjectCheck
 from asspng.checks.dnsbl import DnsblCheck, RwlCheck
 from asspng.checks.droplist import DroplistCheck
 from asspng.checks.greylist import GreylistCheck
@@ -34,6 +35,6 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
     """
     return [PenaltyBoxCheck(box), ConnLimitsCheck(), SessionLimitsCheck(), AuthLimitsCheck(),
             UserRateCheck(), DroplistCheck(), EarlyTalkerCheck(), HeloForgedCheck(),
-            SpamtrapCheck(), GreylistCheck(), HeloFormatCheck(), TlsBonusCheck(), PtrCheck(),
-            SenderDomainCheck(), SpfCheck(), DkimCheck(), DmarcCheck(), LocalSpoofCheck(),
-            DnsblCheck(), RwlCheck()]
+            SpamtrapCheck(), GreylistCheck(), MailLoopCheck(), HeloFormatCheck(), TlsBonusCheck(),
+            PtrCheck(), SenderDomainCheck(), SpfCheck(), DkimCheck(), DmarcCheck(),
+            LocalSpoofCheck(), DnsblCheck(), RwlCheck(), SameSubjectCheck()]

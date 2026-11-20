@@ -1,0 +1,167 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""SameSubject and mail loop checks."""
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+from typing import Any, cast
+
+from asspng.checks.base import Phase
+from asspng.checks.content import MailLoopCheck, SameSubjectCheck
+from asspng.checks.message import ParsedMessage, normalize_subject
+from asspng.checks.penalty_box import PenaltyBox
+from asspng.checks.regexfile import RegexLibrary
+from asspng.checks.registry import default_checks
+from asspng.smtp.replies import Reply
+from tests.conftest import FakeClock
+from tests.unit.checks.test_dnsbl import DnsblEnv, make
+
+SHIPPED = Path(__file__).resolve().parents[3] / "asspng" / "data" / "regex"
+LOOP = "from a by mx.proxy.test with SMTP; Thu, 1 Jan 2026 00:00:00 +0000"
+LOOP_REPLY = Reply.of(554, "5.4.6 Routing loop detected")
+
+
+def env(etc_dir: Path, clock: FakeClock, **system: object) -> DnsblEnv:
+    e = make(etc_dir, clock, **system)
+    e.txn.message = cast(Any, object())  # parsed() only needs it to be set
+    assert e.ctx.services is not None
+    e.ctx.services.regex = RegexLibrary.load(SHIPPED)[0]
+    return e
+
+
+def message(e: DnsblEnv, subject: str = "Hello 1", fields: tuple[str, ...] = ("Subject",),
+            received: tuple[str, ...] = ()) -> None:
+    e.txn.parsed = ParsedMessage(
+        fields=tuple((name, "x") for name in fields), subject=subject, from_addresses=(),
+        from_fields=0, received=received, body_text="", charsets=(), header_text="")
+
+
+async def run_ss(e: DnsblEnv, subject: str, fields: tuple[str, ...] = ("Subject",)) -> Any:
+    message(e, subject, fields)
+    return await SameSubjectCheck().run(e.ctx, Phase.HEADER)
+
+
+async def run_loop(e: DnsblEnv, received: tuple[str, ...]) -> Any:
+    message(e, received=received)
+    return await MailLoopCheck().run(e.ctx, Phase.HEADER)
+
+
+def test_attributes() -> None:
+    c = SameSubjectCheck()
+    assert c.name == "same_subject" and c.phases == {Phase.HEADER}
+    assert c.exempt == {"trusted", "authenticated"}
+    m = MailLoopCheck()
+    assert m.name == "mail_loop" and m.phases == {Phase.HEADER} and m.exempt == frozenset()
+
+
+async def test_sixth_hits_and_mark_outlives_window(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    for n in range(1, 6):
+        assert not (await run_ss(e, f"Special offer {n}")).hit
+    sixth = await run_ss(e, "Special offer 6")
+    assert sixth.hit and sixth.reason == "same subject seen 6 times"
+    fake_clock.advance(3700)
+    seventh = await run_ss(e, "Special offer 7")
+    assert seventh.hit and seventh.reason == "same subject marked as repeated"
+    assert "ffer" not in seventh.reason
+
+
+async def test_mark_state_and_ttl(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    for _ in range(6):
+        await run_ss(e, "Buy now")
+    digest = hashlib.sha256(normalize_subject("Buy now").encode()).hexdigest()
+    assert await e.store.get_hash(f"ssmark:{digest}") == {"m": "1"}
+    fake_clock.advance(360 * 86400 - 10)
+    assert (await run_ss(e, "Buy now")).hit  # refreshes the TTL
+    fake_clock.advance(100 * 86400)
+    assert (await run_ss(e, "Buy now")).hit
+
+
+async def test_marked_path_does_not_count(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    for _ in range(7):
+        await run_ss(e, "Same")
+    digest = hashlib.sha256(b"same").hexdigest()
+    assert await e.store.get(f"ss:{digest}") == "6"
+
+
+async def test_window_expires_without_mark(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    for _ in range(5):
+        await run_ss(e, "Slow")
+    fake_clock.advance(3700)
+    assert not (await run_ss(e, "Slow")).hit
+
+
+async def test_digits_and_prefixes_normalise_alike(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    subjects = ["Order 1", "RE: order 22", "Fwd: Order 333", "order 4444", "ORDER 5", "Order 6"]
+    results = [await run_ss(e, s) for s in subjects]
+    assert [r.hit for r in results] == [False] * 5 + [True]
+
+
+async def test_custom_limit(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock, **{"same_subject.limit": 1})
+    assert not (await run_ss(e, "A")).hit
+    assert (await run_ss(e, "A")).hit
+
+
+async def test_skip_by_subject_and_field_name(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    for _ in range(8):
+        assert not (await run_ss(e, "Mail delivery failed: returning message")).hit
+    for _ in range(8):
+        assert not (await run_ss(e, "Weekly digest", ("Subject", "List-Unsubscribe"))).hit
+    digest = hashlib.sha256(b"weekly digest").hexdigest()
+    assert await e.store.get(f"ss:{digest}") is None
+
+
+async def test_empty_subject_skipped(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    for subject in ("", "   ", "Re: "):
+        for _ in range(7):
+            assert not (await run_ss(e, subject)).hit
+
+
+async def test_loop_by_own_count(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    assert not (await run_loop(e, (LOOP,) * 9)).hit
+    r = await run_loop(e, (LOOP,) * 10)
+    assert r.hit and r.reason == "mail loop: 10 Received fields name this host"
+    assert r.reply == LOOP_REPLY
+
+
+async def test_loop_by_total(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    foreign = "from a by other.example with SMTP; x"
+    assert not (await run_loop(e, (foreign,) * 100)).hit
+    r = await run_loop(e, (foreign,) * 101)
+    assert r.hit and r.reason == "mail loop: 101 Received fields"
+    assert r.reply == LOOP_REPLY
+
+
+async def test_loop_hostname_matching(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    mixed = ("from a BY MX.Proxy.Test. with SMTP", "from a by mx.proxy.test (Postfix) id 1")
+    assert (await run_loop(e, mixed * 5)).hit
+    assert not (await run_loop(e, ("from a by mx.proxy.test.evil with SMTP",) * 10)).hit
+    assert not (await run_loop(e, ("from a by x.mx.proxy.test with SMTP",) * 10)).hit
+    assert not (await run_loop(e, ("from mx.proxy.test with SMTP",) * 10)).hit
+
+
+async def test_loop_max_own_setting(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock, **{"mail_loop.max_own": 2})
+    assert not (await run_loop(e, (LOOP,))).hit
+    assert (await run_loop(e, (LOOP, LOOP))).hit
+
+
+def test_registry_order(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    box = PenaltyBox(e.store, threshold=50, score_cap=100, score_ttl_s=3600,
+                     ladder_s=[60], history_s=3600, clock=e.ctx.clock)
+    assert e.ctx.services is not None
+    names = [c.name for c in default_checks(box, e.ctx.services)]
+    assert names.index("mail_loop") < names.index("helo_format")
+    assert names[-1] == "same_subject"
+    assert names.index("rwl") < names.index("same_subject")

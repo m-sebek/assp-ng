@@ -296,7 +296,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
             {**snap.default_layer, "checks.sender_domain.mode": "off",
              "checks.spf.mode": "off", "checks.dkim.mode": "off",
              "checks.local_spoof.mode": "off", "checks.dmarc.mode": "off",
-             "checks.greylist.mode": "off"}))
+             "checks.greylist.mode": "off",
+             "checks.same_subject.mode": "off"}))
         if implicit_tls:  # production: implicit TLS is the submissions listener's
             listener = {**(listener or {}), "kind": ListenerKind.SUBMISSIONS}
         listener_cfg: ListenerConfig = dataclasses.replace(

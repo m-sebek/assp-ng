@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Content-based header checks (spec 4.10): SameSubject and mail loop detection.
+
+Neither check puts message content into a reason; the subject is only hashed.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import cast
+
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.helo import _REGEX_TIMEOUT_S
+from asspng.checks.message import normalize_subject, parsed
+from asspng.smtp.replies import Reply
+
+R_LOOP = Reply.of(554, "5.4.6 Routing loop detected")
+_MAX_TOTAL = 100  # RFC 5321 6.3: more Received fields than this is a loop
+_BY = re.compile(r"\bby\s+([^\s;()]+)", re.IGNORECASE)
+
+
+def _seconds(ctx: CheckContext, key: str) -> int:
+    return int(cast(int, ctx.config.get(key)))
+
+
+class SameSubjectCheck:
+    """More than ``same_subject.limit`` messages with one normalised subject within
+    ``same_subject.interval`` mark the subject for ``same_subject.expiry``; every message
+    with a marked subject is a hit."""
+
+    name = "same_subject"
+    phases = frozenset({Phase.HEADER})
+    exempt = frozenset({"trusted", "authenticated"})
+
+    async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        message = await parsed(ctx)
+        key = normalize_subject(message.subject)
+        if not key:
+            return NEUTRAL
+        assert ctx.services is not None
+        skip = ctx.services.regex.get("same-subject-skip")
+        if skip.matches_any(message.subject, timeout_s=_REGEX_TIMEOUT_S) or any(
+                skip.matches_any(name, timeout_s=_REGEX_TIMEOUT_S)
+                for name, _ in message.fields):
+            return NEUTRAL
+        digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
+        mark_key = f"ssmark:{digest}"
+        expiry = _seconds(ctx, "same_subject.expiry")
+        if await ctx.state.get_hash(mark_key):
+            await _mark(ctx, mark_key, expiry)  # refresh; a marked subject is not counted
+            return CheckResult(True, reason="same subject marked as repeated")
+        count = await ctx.state.incr_window(f"ss:{digest}", _seconds(ctx, "same_subject.interval"))
+        if count > int(cast(int, ctx.config.get("same_subject.limit"))):
+            await _mark(ctx, mark_key, expiry)
+            return CheckResult(True, reason=f"same subject seen {count} times")
+        return NEUTRAL
+
+
+async def _mark(ctx: CheckContext, key: str, expiry: int) -> None:
+    await ctx.state.update_hash(key, add={}, values={"m": "1"}, defaults={}, ttl_s=expiry)
+
+
+def _host(value: str) -> str | None:
+    found = _BY.search(value)
+    return found.group(1).lower().rstrip(".") if found else None
+
+
+class MailLoopCheck:
+    """Too many ``Received`` fields naming this host, or too many in total (554 5.4.6)."""
+
+    name = "mail_loop"
+    phases = frozenset({Phase.HEADER})
+    exempt: frozenset[str] = frozenset()
+
+    async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        message = await parsed(ctx)
+        assert ctx.services is not None
+        own_name = ctx.services.hostname.lower().rstrip(".")
+        own = sum(1 for value in message.received if _host(value) == own_name)
+        total = len(message.received)
+        if own >= int(cast(int, ctx.config.get("mail_loop.max_own"))):
+            return CheckResult(
+                True, reply=R_LOOP, reason=f"mail loop: {own} Received fields name this host")
+        if total > _MAX_TOTAL:
+            return CheckResult(True, reply=R_LOOP, reason=f"mail loop: {total} Received fields")
+        return NEUTRAL

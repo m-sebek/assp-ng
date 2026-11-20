@@ -104,7 +104,8 @@ class Env:
         (self.etc / "assp-ng.toml").write_text(toml_text(self.system, tables), encoding="utf-8")
         # greylisting is off unless a test turns it on (the dotted key precedes any table)
         (self.etc / "default.toml").write_text(
-            'checks.greylist.mode = "off"\n' + self.default_toml, encoding="utf-8")
+            'checks.greylist.mode = "off"\nchecks.same_subject.mode = "off"\n'
+            + self.default_toml, encoding="utf-8")
 
     def use_tls(self) -> None:
         self.certificates = [{"name": "main", "hostnames": [HOSTNAME], "cert": str(self.cert),
