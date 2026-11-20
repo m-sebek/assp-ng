@@ -1,13 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Email authentication checks (SPF and DKIM; DMARC follows)."""
+"""Email authentication checks: SPF, DKIM and DMARC."""
 from __future__ import annotations
 
 from typing import cast
 
 from asspng.auth.dkim import verify_dkim_pooled
-from asspng.auth.results import DkimSignature, SpfResult
+from asspng.auth.dmarc import evaluate_dmarc
+from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.lookups import Lookups
+from asspng.checks.message import parsed
+from asspng.net.lookup import Answer, Dns
+from asspng.smtp.address import AddressError, normalize_domain
+from asspng.smtp.replies import Reply
 
 _SCORED = {"fail": "fail", "softfail": "softfail", "neutral": "neutral",
            "temperror": "error", "permerror": "error", "none": "none"}
@@ -112,3 +118,110 @@ class DkimCheck:
         return CheckResult(True, msg_score=cast(int, ctx.setting("checks.dkim.score_fail")),
                            ip_score=cast(int, ctx.setting("checks.dkim.ip_score_fail")),
                            reason="DKIM signature invalid")
+
+
+class _LookupsDns:
+    """The ``Dns`` protocol over a session's ``Lookups``: a query already started (by the
+    prefetch) is reused, and every query shows in the debug tap."""
+
+    def __init__(self, lookups: Lookups, dns: Dns, number: int) -> None:
+        self._lookups = lookups
+        self._dns = dns
+        self._number = number
+
+    async def query(self, name: str, rdtype: str) -> Answer:
+        key = f"t{self._number}:dns:{rdtype}:{name}"
+        self._lookups.start_dns(key, self._dns, name, rdtype)
+        answer = await self._lookups.get(key)
+        assert isinstance(answer, Answer)
+        return answer
+
+
+class DmarcCheck:
+    """DMARC (RFC 7489) for the ``From:`` domain, after SPF and DKIM. The ``_dmarc`` query
+    starts at HEADER, while the other checks run. ``dmarc.action`` says what a failure
+    leads to: ``score`` adds the score of the published policy; ``policy`` follows it
+    (``reject`` refuses the message, ``quarantine`` marks it)."""
+
+    name = "dmarc"
+    phases = frozenset({Phase.HEADER})
+    exempt = frozenset({"trusted", "authenticated"})
+
+    def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
+        if trigger is not Phase.HEADER or ctx.services is None or ctx.lookups is None:
+            return
+        txn = ctx.txn
+        if txn is None or txn.message is None:
+            return
+        lookups = ctx.lookups
+        dns = ctx.services.dns
+        number = txn.number
+
+        async def compute() -> str | None:
+            domain = await _author_domain(ctx)
+            if domain is not None:  # start the author query now; the evaluation reuses it
+                name = f"_dmarc.{domain}"
+                lookups.start_dns(f"t{number}:dns:TXT:{name}", dns, name, "TXT")
+            return domain
+
+        lookups.start(f"t{number}:dmarc", compute)
+
+    async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        if ctx.lookups is None or ctx.txn is None or ctx.services is None:
+            return NEUTRAL
+        txn = ctx.txn
+        try:
+            domain = await ctx.lookups.get(f"t{txn.number}:dmarc")
+            if domain is None:
+                outcome = DmarcResult("permerror", "", "")
+            else:
+                assert isinstance(domain, str)
+                outcome = await evaluate_dmarc(
+                    _LookupsDns(ctx.lookups, ctx.services.dns, txn.number), ctx.services.psl,
+                    domain, txn.auth.spf, txn.auth.dkim or [])
+        except Exception:  # pool busy, parse timeout, resolver failure
+            return NEUTRAL
+        txn.auth.dmarc = outcome
+        txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
+        return self._decide(ctx, outcome)
+
+    @staticmethod
+    def _decide(ctx: CheckContext, outcome: DmarcResult) -> CheckResult:
+        if outcome.result not in ("fail", "permerror"):
+            return NEUTRAL
+        permerror = outcome.result == "permerror"
+        policy = "none" if permerror else outcome.policy
+        action = "score" if permerror else cast(str, ctx.setting("dmarc.action"))
+        msg = cast(int, ctx.setting(f"checks.dmarc.score_{policy}"))
+        ip_score = cast(int, ctx.setting(f"checks.dmarc.ip_score_{policy}"))
+        by_policy = action == "policy" and policy in ("reject", "quarantine")
+        would = ("reject" if policy == "reject" else "mark") if by_policy else "score"
+        if permerror:
+            reason = "DMARC permerror: no single From: address"
+        else:
+            reason = f"DMARC fail for {outcome.domain}, policy {policy}, action {would}"
+        if by_policy and policy == "reject":
+            text = f"5.7.1 DMARC policy of {outcome.domain} rejects this message"
+            return CheckResult(True, enforce=True, msg_score=msg, ip_score=ip_score,
+                               reason=reason, reply=Reply.of(550, text))
+        if by_policy:
+            return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason,
+                               mark=f"DMARC quarantine policy of {outcome.domain}")
+        if msg == 0 and ip_score == 0:
+            return NEUTRAL
+        return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
+
+
+async def _author_domain(ctx: CheckContext) -> str | None:
+    """The normalised domain of the single ``From:`` address, or None."""
+    message = await parsed(ctx)
+    if message.from_fields != 1 or len(message.from_addresses) != 1:
+        return None
+    _, at, raw = message.from_addresses[0].rpartition("@")
+    if not at:
+        return None
+    try:
+        domain = normalize_domain(raw)
+    except AddressError:
+        return None
+    return None if not domain or domain.startswith("[") else domain
