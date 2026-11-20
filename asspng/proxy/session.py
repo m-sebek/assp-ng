@@ -276,6 +276,7 @@ class Session:
         ptr, banner = await asyncio.gather(
             self._lookup_ptr(), backend.connect(), return_exceptions=True)
         self._ptr = ptr if isinstance(ptr, PtrResult) else _PTR_UNKNOWN
+        self._info.ptr = self._ptr
         self._tap_connect()
         if isinstance(banner, BackendError):
             await self._backend_down(f"{type(banner).__name__}: {banner}")

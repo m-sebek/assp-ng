@@ -43,6 +43,8 @@ class PtrResult:
 
     name: str | None
     temporary: bool
+    # The first syntactically valid PTR name when none forward-confirms.
+    unconfirmed: str | None = None
 
     @property
     def xclient_value(self) -> str:
@@ -111,6 +113,7 @@ class DnsPtrResolver:
             return PtrResult(None, True)
         rrtype = "A" if isinstance(addr, IPv4Address) else "AAAA"
         temporary = False
+        unconfirmed: str | None = None
         # Only PTR (and below A/AAAA) records are read: their types carry ``target`` and
         # ``address``, and a record of any other type in an answer is ignored.
         targets = [rdata for rdata in answer if isinstance(rdata, PTR)][:MAX_PTR_TARGETS]
@@ -119,6 +122,8 @@ class DnsPtrResolver:
             name = text.rstrip(".").lower()
             if not _valid_hostname(name):
                 continue
+            if unconfirmed is None:
+                unconfirmed = name
             try:
                 fwd = await self._resolver.resolve(text, rrtype, lifetime=self._timeout_s)
             except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
@@ -128,7 +133,7 @@ class DnsPtrResolver:
                 continue
             if any(isinstance(r, (A, AAAA)) and _same_address(r.address, addr) for r in fwd):
                 return PtrResult(name, False)
-        return PtrResult(None, temporary)
+        return PtrResult(None, temporary, unconfirmed)
 
 
 def _same_address(text: str, addr: IPAddress) -> bool:

@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Forged HELO and HELO format checks."""
+from __future__ import annotations
+
+from pathlib import Path
+from typing import cast
+
+from asspng.auth.psl import PublicSuffixList
+from asspng.checks.base import Phase
+from asspng.checks.helo import HeloForgedCheck, HeloFormatCheck
+from asspng.checks.pool import CheckPool
+from asspng.checks.regexfile import RegexLibrary
+from asspng.checks.services import CheckServices
+from asspng.domains.index import DomainEntry, DomainIndex
+from asspng.net.ipnet import parse_ip
+from asspng.smtp.replies import Reply
+from tests.conftest import FakeClock
+from tests.support.fake_dns import FakeDns
+from tests.unit.checks.test_limits import Env
+from tests.unit.checks.test_shipped_regex import SHIPPED
+
+
+def make_helo_env(etc_dir: Path, clock: FakeClock, helo: str | None) -> Env:
+    env = Env(etc_dir, clock)
+    library, _ = RegexLibrary.load(SHIPPED)
+    index = DomainIndex([DomainEntry("example.com", True), DomainEntry("other.test", False)])
+    env.ctx.services = CheckServices(
+        dns=FakeDns(), pool=cast(CheckPool, None), psl=cast(PublicSuffixList, None),
+        domains=lambda: index, hostname="mx.proxy.test",
+        listener_addresses=frozenset({parse_ip("198.51.100.5")}),
+        alert=lambda e, m: None, health=lambda e: None, regex=library)
+    env.session.helo = helo
+    return env
+
+
+async def test_forged_own_hostname(etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "MX.Proxy.Test.")
+    check = HeloForgedCheck()
+    res = await check.run(env.ctx, Phase.MAIL)
+    assert res.hit and res.reply == Reply.of(554, "5.7.1 Forged HELO")
+    assert res.reason == "forged HELO mx.proxy.test"
+    assert check.name == "helo_forged" and check.phases == {Phase.MAIL}
+    assert check.exempt == {"trusted", "authenticated", "relay"}
+
+
+async def test_forged_local_domain_and_subdomain(etc_dir: Path, fake_clock: FakeClock) -> None:
+    for name in ("example.com", "mail.example.com", "a.b.example.com", "other.test"):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        assert (await HeloForgedCheck().run(env.ctx, Phase.MAIL)).hit, name
+
+
+async def test_subdomain_of_exact_only_domain_is_not_forged(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "mail.other.test")
+    assert not (await HeloForgedCheck().run(env.ctx, Phase.MAIL)).hit
+
+
+async def test_forged_own_address_literal(etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "[198.51.100.5]")
+    assert (await HeloForgedCheck().run(env.ctx, Phase.MAIL)).hit
+
+
+async def test_foreign_names_pass(etc_dir: Path, fake_clock: FakeClock) -> None:
+    for name in ("mail.foreign.org", "[203.0.113.9]", "[IPv6:2001:db8::1]", None, "[bad"):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        assert not (await HeloForgedCheck().run(env.ctx, Phase.MAIL)).hit, name
+
+
+async def test_second_hit_adds_no_second_ip_score(etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "mx.proxy.test")
+    check = HeloForgedCheck()
+    first = await check.run(env.ctx, Phase.MAIL)
+    second = await check.run(env.ctx, Phase.MAIL)
+    assert first.hit and not first.skip_ip_score
+    assert second.hit and second.skip_ip_score and second.reply == first.reply
+    assert "helo_forged" in env.session.flags
+
+
+async def test_format_invalid_names(etc_dir: Path, fake_clock: FakeClock) -> None:
+    check = HeloFormatCheck()
+    assert check.name == "helo_format" and check.phases == {Phase.HEADER}
+    assert check.exempt == {"trusted", "authenticated", "relay"}
+    for name in ("localhost", "192.0.2.99", "pc"):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        res = await check.run(env.ctx, Phase.HEADER)
+        assert res.hit, name
+        assert res.reason == f"invalid HELO {name}"
+
+
+async def test_format_client_literal_and_good_name_pass(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    for name in ("[192.0.2.7]", "mail.example.org", "Mail.Example.Org.", None):
+        env = make_helo_env(etc_dir, fake_clock, name)
+        assert not (await HeloFormatCheck().run(env.ctx, Phase.HEADER)).hit, name

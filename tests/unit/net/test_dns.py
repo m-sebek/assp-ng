@@ -86,7 +86,7 @@ async def test_not_confirmed_is_unavailable() -> None:
         (REV4, "PTR"): ptr("fake.example.org."),
         ("fake.example.org.", "A"): addrs("198.51.100.1"),
     })
-    assert await r.lookup(parse_ip("203.0.113.5")) == PtrResult(None, False)
+    assert await r.lookup(parse_ip("203.0.113.5")) == PtrResult(None, False, "fake.example.org")
 
 
 async def test_second_target_confirms_and_limit_of_five() -> None:
@@ -100,7 +100,7 @@ async def test_second_target_confirms_and_limit_of_five() -> None:
     table[(names[1], "A")] = addrs("198.51.100.1")
     table[(names[6], "A")] = addrs("203.0.113.5")
     r, fake = make(table)
-    assert (await r.lookup(parse_ip("203.0.113.5"))) == PtrResult(None, False)
+    assert (await r.lookup(parse_ip("203.0.113.5"))) == PtrResult(None, False, "h0.example.org")
     assert len([c for c in fake.calls if c[1] == "A"]) == 5
 
 
@@ -127,7 +127,7 @@ async def test_forward_timeout_is_temporary() -> None:
         (REV4, "PTR"): ptr("a.example.org."),
         ("a.example.org.", "A"): dns.resolver.LifetimeTimeout(),
     })
-    assert await r.lookup(parse_ip("203.0.113.5")) == PtrResult(None, True)
+    assert await r.lookup(parse_ip("203.0.113.5")) == PtrResult(None, True, "a.example.org")
 
 
 async def test_forward_failure_but_later_confirmation_wins() -> None:
@@ -144,7 +144,7 @@ async def test_forward_nxdomain_not_temporary() -> None:
         (REV4, "PTR"): ptr("a.example.org."),
         ("a.example.org.", "A"): dns.resolver.NXDOMAIN(),
     })
-    assert await r.lookup(parse_ip("203.0.113.5")) == PtrResult(None, False)
+    assert await r.lookup(parse_ip("203.0.113.5")) == PtrResult(None, False, "a.example.org")
 
 
 async def test_timeout_is_tempunavail() -> None:
@@ -273,3 +273,13 @@ async def test_invalid_target_skipped_next_confirms() -> None:
         ("ok.example.org.", "A"): addrs("203.0.113.5"),
     })
     assert (await r.lookup(parse_ip("203.0.113.5"))).name == "ok.example.org"
+
+
+async def test_unconfirmed_name_is_kept() -> None:
+    r, _ = make({
+        (REV4, "PTR"): ptr("bad<name.example.org.", "Fake.Example.org."),
+        ("fake.example.org.", "A"): addrs("198.51.100.1"),
+    })
+    res = await r.lookup(parse_ip("203.0.113.5"))
+    assert res.name is None and not res.temporary
+    assert res.unconfirmed == "fake.example.org"
