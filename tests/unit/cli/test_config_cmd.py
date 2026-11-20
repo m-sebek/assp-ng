@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import dataclasses
 import os
 import stat
 from collections.abc import Callable, Sequence
@@ -13,6 +14,8 @@ from asspng.cli.probes import Probes, ProbeError
 from asspng.cli.scope import ScopeError, parse_scope
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ListenerConfig
+from asspng.domains.index import DomainEntry
+from asspng.service.app_build import SNAPSHOT_FILE
 
 # Remote: needs TLS and a password (ruling R66).
 SECRET_URL = "mysql+pymysql://asspng:hunter2@db.example/asspng?ssl_ca=/etc/ssl/certs/ca.pem"
@@ -582,3 +585,43 @@ def test_check_reports_regex_errors_as_fail(etc_dir: Path, run: Callable[..., in
     assert run("config", "check", probes=good_probes([])) == 1
     assert any(line.startswith("FAIL regex: bomb.txt:1: ")
                for line in capsys.readouterr().out.splitlines())
+
+
+def _spamtrap_check(etc_dir: Path, fakes: Fakes, snapshot: list[DomainEntry] | None,
+                    addresses: str) -> tuple[int, list[Path]]:
+    path = etc_dir / "assp-ng.toml"
+    path.write_text(path.read_text() + f"\n[spamtrap]\naddresses = {addresses}\n")
+    seen: list[Path] = []
+
+    def load(path: Path) -> list[DomainEntry] | None:
+        seen.append(path)
+        return snapshot
+
+    deps = dataclasses.replace(fakes.deps(good_probes([])), domain_snapshot=load)
+    return main(["--config-dir", str(etc_dir), "config", "check"], deps=deps), seen
+
+
+def test_check_warns_for_a_spamtrap_outside_the_local_domains(
+        etc_dir: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    rc, seen = _spamtrap_check(etc_dir, fakes, [DomainEntry("example.com", False)],
+                               '["Trap@Example.com", "x@other.example"]')
+    lines = capsys.readouterr().out.splitlines()
+    assert rc == 0
+    assert lines[-1] == "WARN spamtrap: x@other.example is not in a local domain"
+    assert sum(line.startswith("WARN") for line in lines) == 1
+    assert seen[0].name == SNAPSHOT_FILE
+
+
+def test_check_warns_when_the_domain_snapshot_is_missing(
+        etc_dir: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    rc, _ = _spamtrap_check(etc_dir, fakes, None, '["a@example.com"]')
+    assert rc == 0
+    assert capsys.readouterr().out.splitlines()[-1] == (
+        "WARN spamtrap: local domains unknown (no domain snapshot), "
+        "trap addresses not verified")
+
+
+def test_check_prints_no_spamtrap_line_without_addresses(
+        etc_dir: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    rc, seen = _spamtrap_check(etc_dir, fakes, None, "[]")
+    assert rc == 0 and "WARN" not in capsys.readouterr().out

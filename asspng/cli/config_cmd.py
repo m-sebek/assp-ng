@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from typing import cast
 
 from urllib.parse import quote, urlsplit
 
@@ -38,6 +39,7 @@ from asspng.config.registry import Level, Setting
 from asspng.config.settings import REGISTRY
 from asspng.db.migrate import upgrade
 from asspng.db.repository import DomainRepository, write_audit
+from asspng.domains.index import DomainEntry, DomainIndex, load_snapshot
 from asspng.net.lookup import AsyncDns, Dns
 from asspng.postfix.env import PostfixEnv
 from asspng.service.alerts import Alerter
@@ -86,6 +88,7 @@ class Deps:
     alerter_factory: Callable[..., Alerter] = Alerter
     droplist_fetch: Callable[[str], str] = fetch_text
     dns_factory: Callable[[float], Dns] = AsyncDns
+    domain_snapshot: Callable[[Path], list[DomainEntry] | None] = load_snapshot
     # Root-owned directory of the notify rate-limit stamps (systemd RuntimeDirectory=).
     notify_stamp_dir: Path = Path("/run/assp-ng-notify")
     # Postfix integration assistant (postfix_cmd)
@@ -313,7 +316,27 @@ def cmd_check(args: argparse.Namespace, deps: Deps) -> int:
               partial(deps.probes.backend, listener, connect_s, banner_s))
     for cert in snap.certificates:
         probe(f"certificate {cert.name}", partial(deps.probes.certificate, cert))
+    _check_spamtraps(snap, deps)
     return 1 if failed else 0
+
+
+def _check_spamtraps(snap: ConfigSnapshot, deps: Deps) -> None:
+    """WARN lines (they never change the exit code) for trap addresses outside the local
+    domains. The address is admin configuration, not mail, so the line may name it."""
+    traps = [a.strip() for a in cast("list[str]", snap.get("spamtrap.addresses")) if a.strip()]
+    if not traps:
+        return
+    # Imported here: app_build pulls in the whole service, which a plain check does not need.
+    from asspng.service.app_build import SNAPSHOT_FILE
+    entries = deps.domain_snapshot(Path(str(snap.get("paths.cache"))) / SNAPSHOT_FILE)
+    if entries is None:
+        print("WARN spamtrap: local domains unknown (no domain snapshot), "
+              "trap addresses not verified")
+        return
+    index = DomainIndex(entries)
+    for address in traps:
+        if not index.is_local(address.rpartition("@")[2]):
+            print(f"WARN spamtrap: {address} is not in a local domain")
 
 
 # --- show --------------------------------------------------------------------------------

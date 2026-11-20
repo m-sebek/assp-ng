@@ -66,6 +66,16 @@ def test_greylist_mode_is_not_part_of_the_fingerprint(etc_dir: Path) -> None:
     assert r.for_recipient(rcpt("eva@example.com")).fingerprint != other.fingerprint
 
 
+def test_spamtrap_settings_are_not_part_of_the_fingerprint(etc_dir: Path) -> None:
+    write(etc_dir, "user.d", "jano@example.com",
+          'checks.spamtrap.mode = "off"\nchecks.spamtrap.msg_score = 7\n'
+          'checks.spamtrap.ip_score = 8\nchecks.spamtrap.timeout_ms = 9\n')
+    r = resolver(etc_dir)
+    jano = r.for_recipient(rcpt("jano@example.com"))
+    assert jano.values["checks.spamtrap.msg_score"] == 7
+    assert jano.fingerprint == r.for_recipient(rcpt("ann@example.com")).fingerprint
+
+
 def test_different_testmode_different_fingerprint(etc_dir: Path) -> None:
     write(etc_dir, "user.d", "jano@example.com", "testmode = true\n")
     r = resolver(etc_dir)

@@ -185,7 +185,8 @@ _add("checks.early_talker.wait_ms", "int", 0,
 _check("droplist", 40, "drop list (client IP on the local drop list)", msg_score=40)
 _check("helo_forged", 150, "forged HELO (the client claims one of our own names)",
        R, msg_score=150)
-_check("spamtrap", 50, "spam trap (recipient is a configured trap address)", R, msg_score=50)
+_check("spamtrap", 50, "spam trap (recipient is a configured trap address)", R, msg_score=50,
+       fingerprint=False)
 _check("greylist", 0, "greylisting", R, fingerprint=False)
 _check("helo_format", 10, "HELO format (the HELO is not a valid host name or address literal)",
        R, mode="score", msg_score=10)
