@@ -12,6 +12,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -289,6 +290,10 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         spool.mkdir(exist_ok=True)
         snap = dataclasses.replace(snap, system={
             **snap.system, **BASE_CONFIG, "paths.spool": str(spool), **(config or {})})
+        # Every sender domain is NXDOMAIN with the default FakeDns; keep the sender domain
+        # check from scoring the session tests' senders (it has its own unit tests).
+        snap = dataclasses.replace(snap, default_layer=MappingProxyType(
+            {**snap.default_layer, "checks.sender_domain.mode": "off"}))
         if implicit_tls:  # production: implicit TLS is the submissions listener's
             listener = {**(listener or {}), "kind": ListenerKind.SUBMISSIONS}
         listener_cfg: ListenerConfig = dataclasses.replace(
