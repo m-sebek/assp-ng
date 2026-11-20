@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from typing import cast
 
+from asspng.auth.results import DkimSignature
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.message import parsed
+from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer
 from asspng.smtp.address import AddressError, normalize_domain
 
@@ -101,3 +104,65 @@ class SenderDomainCheck:
             True, msg_score=cast(int, ctx.setting(f"checks.sender_domain.score_{outcome}")),
             ip_score=cast(int, ctx.setting(f"checks.sender_domain.ip_score_{outcome}")),
             reason=reason)
+
+
+def _dkim_covers(services: CheckServices, sig: DkimSignature, domain: str) -> bool:
+    """The signature's domain is ``domain`` or a parent of it in the same organisational
+    domain (``d=com`` never covers example.com)."""
+    d = sig.domain.lower().rstrip(".")
+    if d == domain:
+        return True
+    return (domain.endswith("." + d)
+            and services.psl.org_domain(d) == services.psl.org_domain(domain))
+
+
+class LocalSpoofCheck:
+    """A local domain in the envelope sender or a ``From:`` address that neither SPF nor
+    DKIM authenticates. A temporary SPF or DKIM error for the domain is neutral."""
+
+    name = "local_spoof"
+    phases = frozenset({Phase.HEADER})
+    # "relay" goes together with SpfCheck's relay exemption (Task 25).
+    exempt = frozenset({"trusted", "authenticated", "relay"})
+
+    async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        services, txn = ctx.services, ctx.txn
+        if services is None or txn is None:
+            return NEUTRAL
+        envelope = _domain(ctx)
+        domains: list[str] = [] if envelope is None else [envelope]
+        try:
+            addresses = (await parsed(ctx)).from_addresses
+        except Exception:  # parse failure, pool overflow or timeout: From: is absent
+            addresses = ()
+        for address in addresses:
+            _, at, raw = address.rpartition("@")
+            if not at or not raw:
+                continue
+            try:
+                domain = normalize_domain(raw)
+            except AddressError:
+                continue
+            if domain and not domain.startswith("[") and domain not in domains:
+                domains.append(domain)
+        index = services.domains()
+        for domain in domains:
+            if not index.is_local(domain):
+                continue
+            if self._authenticated(ctx, services, domain, domain == envelope):
+                continue
+            return CheckResult(True, reason=f"unauthenticated local sender domain {domain}")
+        return NEUTRAL
+
+    @staticmethod
+    def _authenticated(ctx: CheckContext, services: CheckServices, domain: str,
+                       is_envelope: bool) -> bool:
+        """True when SPF or DKIM passed for ``domain``, or its own check hit a temporary
+        error (ruling R16: DNS trouble is neutral)."""
+        assert ctx.txn is not None
+        spf = ctx.txn.auth.spf
+        if (is_envelope and spf is not None and spf.identity == "mailfrom"
+                and spf.domain == domain and spf.result in ("pass", "temperror")):
+            return True
+        return any(sig.result in ("pass", "temperror") and _dkim_covers(services, sig, domain)
+                   for sig in ctx.txn.auth.dkim or [])

@@ -1,0 +1,165 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""LocalSpoofCheck: a local domain in the envelope sender or From: needs SPF or DKIM."""
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from asspng.auth.psl import PublicSuffixList
+from asspng.auth.results import DkimSignature, SpfResult
+from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.pool import CheckPool
+from asspng.checks.sender import LocalSpoofCheck
+from asspng.domains.index import DomainEntry, DomainIndex
+from asspng.proxy.buffer import BufferBudget, MessageBuffer
+from asspng.smtp.address import Address
+from tests.conftest import FakeClock
+from tests.unit.checks.test_dnsbl import DnsblEnv, make
+
+PSL = PublicSuffixList.parse("com\nsk\n")
+INDEX = DomainIndex([DomainEntry("example.com", True)])
+
+
+@pytest.fixture
+def pool() -> Iterator[CheckPool]:
+    p = CheckPool(2, 2)
+    yield p
+    p.close()
+
+
+def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, sender: str,
+        from_header: str | None, spf: SpfResult | None = None,
+        dkim: list[DkimSignature] | None = None) -> DnsblEnv:
+    e = make(etc_dir, clock, {})
+    assert e.ctx.services is not None
+    e.ctx.services = dataclasses.replace(
+        e.ctx.services, pool=pool, psl=PSL, domains=lambda: INDEX)
+    local, _, domain = sender.partition("@")
+    e.txn.mail_from = Address(local, domain)
+    header = f"From: {from_header}\r\n" if from_header is not None else ""
+    buf = MessageBuffer(BufferBudget(1_000_000), tmp_path, 100_000, 1_000_000)
+    buf.write(f"{header}To: b@example.net\r\nSubject: hi\r\n\r\nHello\r\n".encode())
+    e.txn.message = buf
+    e.txn.auth.spf = spf
+    e.txn.auth.dkim = dkim
+    return e
+
+
+async def run(e: DnsblEnv) -> CheckResult:
+    return await LocalSpoofCheck().run(e.ctx, Phase.HEADER)
+
+
+def spf(result: str, domain: str = "example.com", identity: str = "mailfrom") -> SpfResult:
+    return SpfResult(result, domain, identity)
+
+
+def sig(domain: str, result: str = "pass") -> DkimSignature:
+    return DkimSignature(domain, "sel", result)
+
+
+def test_attributes() -> None:
+    check = LocalSpoofCheck()
+    assert check.name == "local_spoof" and check.phases == {Phase.HEADER}
+    assert check.exempt == {"trusted", "authenticated", "relay"}
+
+
+async def test_forged_envelope(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                               tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", "a@other.sk")
+    r = await run(e)
+    assert r.hit and r.reason == "unauthenticated local sender domain example.com"
+    assert (r.msg_score, r.ip_score) == (0, 0)  # the engine applies checks.local_spoof.*
+
+
+async def test_forged_from_only(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "Boss <boss@Example.COM>")
+    r = await run(e)
+    assert r.hit and r.reason == "unauthenticated local sender domain example.com"
+
+
+async def test_spf_pass_authenticates(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                      tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", "a@example.com", spf("pass"))
+    assert await run(e) == NEUTRAL
+
+
+async def test_spf_pass_for_helo_identity_does_not(etc_dir: Path, fake_clock: FakeClock,
+                                                   pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None,
+            spf("pass", identity="helo"))
+    assert (await run(e)).hit
+
+
+async def test_spf_pass_does_not_cover_from_domain(etc_dir: Path, fake_clock: FakeClock,
+                                                   pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com",
+            spf("pass", domain="other.sk"))
+    assert (await run(e)).hit
+
+
+async def test_dkim_pass_authenticates(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                       tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com",
+            dkim=[sig("example.com")])
+    assert await run(e) == NEUTRAL
+
+
+async def test_dkim_parent_in_same_org_authenticates_subdomain(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@mail.example.com",
+            dkim=[sig("example.com")])
+    assert await run(e) == NEUTRAL
+
+
+async def test_dkim_tld_does_not_authenticate(etc_dir: Path, fake_clock: FakeClock,
+                                              pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com",
+            dkim=[sig("com")])
+    assert (await run(e)).hit
+
+
+async def test_dkim_fail_does_not_authenticate(etc_dir: Path, fake_clock: FakeClock,
+                                               pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com",
+            dkim=[sig("example.com", "fail")])
+    assert (await run(e)).hit
+
+
+async def test_external_domains_ignored(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                        tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@elsewhere.com")
+    assert await run(e) == NEUTRAL
+
+
+async def test_null_sender_and_no_domain_from_ignored(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "", "postmaster")
+    e.txn.mail_from = None
+    assert await run(e) == NEUTRAL
+
+
+async def test_temperror_spf_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                        tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf("temperror"))
+    assert await run(e) == NEUTRAL
+
+
+async def test_temperror_dkim_is_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                         pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@mail.example.com",
+            dkim=[sig("example.com", "temperror")])
+    assert await run(e) == NEUTRAL
+
+
+async def test_first_unauthenticated_in_order_and_no_services(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", "a@mail.example.com",
+            spf("pass"))
+    r = await run(e)
+    assert r.reason == "unauthenticated local sender domain mail.example.com"
+    e.ctx.services = None
+    assert await run(e) == NEUTRAL
