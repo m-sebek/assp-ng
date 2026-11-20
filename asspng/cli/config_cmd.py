@@ -23,6 +23,7 @@ from urllib.parse import quote, urlsplit
 
 from sqlalchemy.engine import make_url
 
+from asspng.checks.droplist import fetch_text
 from asspng.cli.probes import Probes, ProbeError
 from asspng.proxy.backend import BackendError
 from asspng.service.alerts import _safe_url
@@ -82,6 +83,7 @@ class Deps:
     store_factory: Callable[[str, str, float], StateStore] = RedisStore
     control: Callable[..., Awaitable[object]] = control_request
     alerter_factory: Callable[..., Alerter] = Alerter
+    droplist_fetch: Callable[[str], str] = fetch_text
     # Root-owned directory of the notify rate-limit stamps (systemd RuntimeDirectory=).
     notify_stamp_dir: Path = Path("/run/assp-ng-notify")
     # Postfix integration assistant (postfix_cmd)

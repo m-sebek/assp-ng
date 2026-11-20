@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from asspng.auth.psl import PublicSuffixList
+from asspng.checks.droplist import DropList, StaleWatch, droplist_path
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.pool import CheckPool
 from asspng.checks.services import CheckServices
@@ -83,6 +84,7 @@ DEFAULT_CONFIG = Path("/etc/assp-ng/assp-ng.toml")
 _WATCHDOG_S = 10.0
 _HOUSEKEEPING_S = 10.0
 _CERT_CHECK_S = 86400.0
+_DROPLIST_CHECK_S = 60.0
 _CLOSE_TIMEOUT_S = 1.0
 _CANCEL_WAIT_S = 10.0  # for cancelled sessions to close their connections
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
@@ -118,6 +120,8 @@ class Application:
     _dns: Dns
     _pool: CheckPool
     _psl: PublicSuffixList
+    _droplist: DropList
+    _droplist_stale: StaleWatch
     _domains: LocalDomains
     _tls: CertificateStore
     _debug_rules: DebugRules
@@ -337,12 +341,14 @@ class Application:
                                on_overflow=lambda: health.record("pool_overflow"))
         self._stack.callback(self._pool.close)
         self._psl = PublicSuffixList.load()
+        self._droplist = _load_droplist(droplist_path(config))
+        self._droplist_stale = StaleWatch(self._alerts.send, self._clock)
 
     def _check_services(self, config: ConfigSnapshot) -> CheckServices:
         """The check services of ``config`` (built for each runtime)."""
         return build_services(config, dns=self._dns, pool=self._pool, psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
-                              health=self._health.record)
+                              health=self._health.record, droplist=self._droplist)
 
     def _domain_index(self) -> DomainIndex:
         """The current local domains; the checks run only once they were loaded."""
@@ -391,6 +397,7 @@ class Application:
         self._loop("housekeeping", _HOUSEKEEPING_S, self._housekeeping, immediately=True)
         self._loop("state probe", config_seconds(config, "state.probe_interval_s"),
                    self._state.probe)
+        self._loop("drop list", _DROPLIST_CHECK_S, self._reload_droplist, immediately=True)
         self._loop("certificate check", _CERT_CHECK_S, self._check_certificates,
                    immediately=True)
 
@@ -445,6 +452,16 @@ class Application:
     async def _housekeeping(self) -> None:
         self._housekeeper.tick()
         self._memory_watch.check()
+
+    async def _reload_droplist(self) -> None:
+        """Pick up a new drop list file (the daily timer writes it) and alert when stale."""
+        fresh = self._droplist.reload_if_changed(droplist_path(self.config))
+        if fresh is not self._droplist:
+            self._droplist = fresh
+            if self._runtime is not None:
+                self._runtime.services.droplist = fresh
+            _log.info("drop list reloaded: %d networks", len(fresh))
+        self._droplist_stale.check(fresh)
 
     async def _check_certificates(self) -> None:
         self._alerts.certificates(self._tls.days_left())
@@ -560,6 +577,16 @@ class Application:
 
 
 # --- entry point -------------------------------------------------------------------------------
+
+
+def _load_droplist(path: Path) -> DropList:
+    """The drop list at start: an empty one (and a warning) when the file is missing or bad."""
+    try:
+        return DropList.load(path)
+    except (OSError, ValueError) as exc:
+        _log.warning("no drop list loaded from %s (%s); run 'assp-ng droplist update'", path,
+                     type(exc).__name__)
+        return DropList.empty()
 
 
 def _start_error(exc: Exception) -> str:

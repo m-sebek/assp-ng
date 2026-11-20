@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from asspng.checks.base import Check
 from asspng.checks.connection import EarlyTalkerCheck, TlsBonusCheck
+from asspng.checks.droplist import DroplistCheck
 from asspng.checks.helo import HeloForgedCheck, HeloFormatCheck
 from asspng.checks.limits import (
     AuthLimitsCheck,
@@ -27,5 +28,5 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
     its refused connections neither use the rate counter nor add score.
     """
     return [PenaltyBoxCheck(box), ConnLimitsCheck(), SessionLimitsCheck(), AuthLimitsCheck(),
-            UserRateCheck(), EarlyTalkerCheck(), HeloForgedCheck(), HeloFormatCheck(),
-            TlsBonusCheck(), PtrCheck()]
+            UserRateCheck(), DroplistCheck(), EarlyTalkerCheck(), HeloForgedCheck(),
+            HeloFormatCheck(), TlsBonusCheck(), PtrCheck()]

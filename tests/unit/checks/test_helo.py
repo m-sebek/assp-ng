@@ -7,6 +7,7 @@ from typing import cast
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Phase
+from asspng.checks.droplist import DropList
 from asspng.checks.helo import HeloForgedCheck, HeloFormatCheck
 from asspng.checks.pool import CheckPool
 from asspng.checks.regexfile import RegexLibrary
@@ -28,7 +29,8 @@ def make_helo_env(etc_dir: Path, clock: FakeClock, helo: str | None) -> Env:
         dns=FakeDns(), pool=cast(CheckPool, None), psl=cast(PublicSuffixList, None),
         domains=lambda: index, hostname="mx.proxy.test",
         listener_addresses=frozenset({parse_ip("198.51.100.5")}),
-        alert=lambda e, m: None, health=lambda e: None, regex=library)
+        alert=lambda e, m: None, health=lambda e: None, regex=library,
+        droplist=DropList.empty())
     env.session.helo = helo
     return env
 

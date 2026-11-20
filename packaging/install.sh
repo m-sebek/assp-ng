@@ -73,11 +73,17 @@ install -m 0644 -o root -g root "$SRC/packaging/systemd/assp-ng-proxy.service" \
     "$SYSTEMD/assp-ng-proxy.service"
 install -m 0644 -o root -g root "$SRC/packaging/systemd/assp-ng-notify@.service" \
     "$SYSTEMD/assp-ng-notify@.service"
+install -m 0644 -o root -g root "$SRC/packaging/systemd/assp-ng-droplist.service" \
+    "$SYSTEMD/assp-ng-droplist.service"
+install -m 0644 -o root -g root "$SRC/packaging/systemd/assp-ng-droplist.timer" \
+    "$SYSTEMD/assp-ng-droplist.timer"
 install -m 0644 -o root -g root "$SRC/packaging/logrotate/assp-ng" /etc/logrotate.d/assp-ng
 install -d -m 0755 -o root -g root "$HOOK_DIR"
 install -m 0755 -o root -g root "$SRC/packaging/certbot/assp-ng-deploy-hook" \
     "$HOOK_DIR/assp-ng"
 systemctl daemon-reload
+# The daily Spamhaus DROP list download (the proxy itself is started by the Postfix assistant).
+systemctl enable assp-ng-droplist.timer
 
 echo "==> Configuration files"
 if [ ! -e "$ETC/assp-ng.toml" ]; then

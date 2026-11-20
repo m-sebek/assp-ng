@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 from asspng.auth.psl import PublicSuffixList
+from asspng.checks.droplist import DropList
 from asspng.checks.pool import CheckPool
 from asspng.checks.regexfile import RegexLibrary
 from asspng.config.model import ListenerConfig
@@ -24,7 +25,8 @@ class CheckServices:
     """``domains()`` is the current local domain index, ``hostname`` the proxy's own name,
     ``listener_addresses`` the specific addresses its listeners are bound to, ``alert(event,
     message)`` sends an alert and ``health(event)`` counts a health event; ``regex`` is the
-    configuration's regex file library."""
+    configuration's regex file library and ``droplist`` the Spamhaus DROP list (owned and
+    reloaded by the application)."""
 
     dns: Dns
     pool: CheckPool
@@ -35,6 +37,7 @@ class CheckServices:
     alert: Callable[[str, str], None]
     health: Callable[[str], None]
     regex: RegexLibrary
+    droplist: DropList
 
 
 def listener_addresses(listeners: Iterable[ListenerConfig]) -> frozenset[IPAddress]:

@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "packaging"
 UNIT = PKG / "systemd" / "assp-ng-proxy.service"
 NOTIFY = PKG / "systemd" / "assp-ng-notify@.service"
+DROP_SERVICE = PKG / "systemd" / "assp-ng-droplist.service"
+DROP_TIMER = PKG / "systemd" / "assp-ng-droplist.timer"
 LOGROTATE = PKG / "logrotate" / "assp-ng"
 WRAPPER = PKG / "bin" / "assp-ng"
 HOOK = PKG / "certbot" / "assp-ng-deploy-hook"
@@ -113,6 +115,32 @@ def test_notify_unit() -> None:
     assert "User" not in unit["Service"]
 
 
+def test_droplist_units() -> None:
+    service = parse_unit(DROP_SERVICE)["Service"]
+    assert service["Type"] == ["oneshot"]
+    assert service["User"] == ["assp-ng"] and service["Group"] == ["assp-ng"]
+    assert service["ExecStart"] == ["/usr/local/bin/assp-ng droplist update"]
+    assert service["ProtectSystem"] == ["strict"] and service["NoNewPrivileges"] == ["yes"]
+    assert "/var/lib/assp-ng" in service["ReadWritePaths"][0]
+    assert parse_unit(DROP_SERVICE)["Unit"]["OnFailure"] == ["assp-ng-notify@%n.service"]
+    timer = parse_unit(DROP_TIMER)
+    assert timer["Timer"]["OnCalendar"] == ["daily"]
+    assert timer["Timer"]["RandomizedDelaySec"] == ["1h"]
+    assert timer["Timer"]["Persistent"] == ["true"]
+    assert timer["Install"]["WantedBy"] == ["timers.target"]
+    for path in (DROP_SERVICE, DROP_TIMER):
+        assert path.read_text().splitlines()[0] == "# SPDX-License-Identifier: GPL-3.0-or-later"
+
+
+def test_install_script_installs_and_enables_the_droplist_timer() -> None:
+    text = INSTALL.read_text()
+    for name in ("assp-ng-droplist.service", "assp-ng-droplist.timer"):
+        assert f'"$SRC/packaging/systemd/{name}"' in text
+        assert f'"$SYSTEMD/{name}"' in text
+    assert text.index("systemctl daemon-reload") < text.index(
+        "systemctl enable assp-ng-droplist.timer")
+
+
 def _verify_copy(tmp_path: Path, source: Path) -> subprocess.CompletedProcess[str]:
     """systemd-analyze verify needs ExecStart binaries that exist: point them at ones that do."""
     unit_dir = tmp_path / "units"
@@ -128,7 +156,7 @@ def _verify_copy(tmp_path: Path, source: Path) -> subprocess.CompletedProcess[st
 
 
 @pytest.mark.skipif(shutil.which("systemd-analyze") is None, reason="systemd-analyze missing")
-@pytest.mark.parametrize("source", [UNIT, NOTIFY], ids=lambda p: p.name)
+@pytest.mark.parametrize("source", [UNIT, NOTIFY, DROP_SERVICE, DROP_TIMER], ids=lambda p: p.name)
 def test_systemd_analyze_verify(tmp_path: Path, source: Path) -> None:
     result = _verify_copy(tmp_path, source)
     output = result.stdout + result.stderr

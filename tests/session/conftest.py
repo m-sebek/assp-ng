@@ -18,6 +18,7 @@ import pytest
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Check, CheckContext
+from asspng.checks.droplist import DropList
 from asspng.checks.engine import CheckEngine
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.penalty_box import PenaltyBox
@@ -310,7 +311,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
                 hostname=str(snap.system["hostname"]),
                 listener_addresses=listener_addresses(snap.listeners),
                 alert=lambda event, message: alerts.append((event, message)),
-                health=health.record, regex=snap.regex)
+                health=health.record, regex=snap.regex, droplist=DropList.empty())
 
         async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
             await box.add_score(net, score, reason)

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import CheckContext
+from asspng.checks.droplist import DropList
 from asspng.checks.engine import CheckEngine
 from asspng.checks.penalty_box import PenaltyBox
 from asspng.checks.pool import CheckPool
@@ -79,13 +80,15 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
 def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                    psl: PublicSuffixList, domains: Callable[[], DomainIndex],
                    alert: Callable[[str, str], None],
-                   health: Callable[[str], None]) -> CheckServices:
+                   health: Callable[[str], None],
+                   droplist: DropList | None = None) -> CheckServices:
     """The check services of ``config`` around the application's DNS resolver, check pool
     and public suffix list (they live as long as the application)."""
     return CheckServices(dns=dns, pool=pool, psl=psl, domains=domains,
                          hostname=config_text(config, "hostname"),
                          listener_addresses=listener_addresses(config.listeners),
-                         alert=alert, health=health, regex=config.regex)
+                         alert=alert, health=health, regex=config.regex,
+                         droplist=droplist or DropList.empty())
 
 
 def build_state(config: ConfigSnapshot, clock: Callable[[], float],

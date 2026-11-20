@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Downloads the Spamhaus DROP list into the cache directory; started daily by the timer.
+[Unit]
+Description=ASSP-NG Spamhaus DROP list update
+Wants=network-online.target
+After=network-online.target
+OnFailure=assp-ng-notify@%n.service
+
+[Service]
+Type=oneshot
+User=assp-ng
+Group=assp-ng
+ExecStart=/usr/local/bin/assp-ng droplist update
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+# paths.cache defaults to /var/lib/assp-ng/cache; the one place this unit may write.
+ReadWritePaths=/var/lib/assp-ng
