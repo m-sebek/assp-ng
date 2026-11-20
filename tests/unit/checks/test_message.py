@@ -109,45 +109,30 @@ def test_normalize_subject() -> None:
     assert normalize_subject("") == ""
 
 
-def make_ctx(tmp_path: Path, pool: CheckPool, *, size: int = 10) -> tuple[Any, MessageBuffer]:
-    buf = MessageBuffer(BufferBudget(10_000), tmp_path, 100, 10_000)
+def make_ctx(tmp_path: Path, pool: CheckPool, *, memory_limit: int = 100,
+             ) -> tuple[Any, MessageBuffer, list[Any]]:
+    buf = MessageBuffer(BufferBudget(10_000), tmp_path, memory_limit, 10_000)
     buf.write(b"Subject: hi\r\nFrom: a@b.c\r\n\r\nbody\r\n")
+    readers: list[Any] = []
+    real_open = buf.open_reader
+
+    def spy_open() -> Any:
+        reader = real_open()
+        readers.append(reader)
+        return reader
+
+    buf.open_reader = spy_open  # type: ignore[method-assign]
     txn = SimpleNamespace(number=3, message=buf, parsed=None)
     cfg = SimpleNamespace(get=lambda key: 4096)
     ctx = SimpleNamespace(txn=txn, services=SimpleNamespace(pool=pool), lookups=Lookups(),
                           config=cfg)
-    return ctx, buf
+    return ctx, buf, readers
 
 
-async def test_parsed_is_computed_once_per_transaction(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-    real = message_mod.parse_message
-
-    def spy(reader: Any, max_body: int, raw_limit: int = 1 << 20) -> ParsedMessage:
-        calls.append(type(reader).__name__)
-        return real(reader, max_body, raw_limit)
-
-    monkeypatch.setattr(message_mod, "parse_message", spy)
-    pool = CheckPool(2, 2)
-    ctx, buf = make_ctx(tmp_path, pool)
-    try:
-        first, second = await asyncio.gather(parsed(cast(Any, ctx)), parsed(cast(Any, ctx)))
-        assert first is second is ctx.txn.parsed
-        assert first.subject == "hi" and first.body_text.strip() == "body"
-        assert await parsed(cast(Any, ctx)) is first
-        assert len(calls) == 1
-    finally:
-        ctx.lookups.cancel_all()
-        pool.close()
-        buf.close()
-
-
-async def test_parsed_pool_overflow_raises_and_closes_reader(tmp_path: Path) -> None:
-    pool = CheckPool(1, 0)
-    ctx, buf = make_ctx(tmp_path, pool)
-    started = asyncio.Event()
+async def block_pool(pool: CheckPool) -> tuple[threading.Event, asyncio.Future[None]]:
+    """Occupy the pool's only thread until the returned gate is set."""
     loop = asyncio.get_running_loop()
+    started = asyncio.Event()
     gate = threading.Event()
 
     def block() -> None:
@@ -156,13 +141,108 @@ async def test_parsed_pool_overflow_raises_and_closes_reader(tmp_path: Path) -> 
 
     busy = asyncio.ensure_future(pool.run(block, timeout_s=5))
     await started.wait()
+    return gate, busy
+
+
+@pytest.mark.parametrize("memory_limit", [100, 4], ids=["memory", "spooled"])
+async def test_parsed_is_computed_once_in_a_pool_thread(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memory_limit: int) -> None:
+    calls: list[tuple[str, int]] = []
+    real = message_mod.parse_message
+
+    def spy(reader: Any, max_body: int, raw_limit: int = 1 << 20) -> ParsedMessage:
+        calls.append((type(reader).__name__, threading.get_ident()))
+        return real(reader, max_body, raw_limit)
+
+    monkeypatch.setattr(message_mod, "parse_message", spy)
+    pool = CheckPool(2, 2)
+    ctx, buf, readers = make_ctx(tmp_path, pool, memory_limit=memory_limit)
+    assert buf.spooled == (memory_limit == 4)
+    try:
+        first, second = await asyncio.gather(parsed(cast(Any, ctx)), parsed(cast(Any, ctx)))
+        assert first is second is ctx.txn.parsed
+        assert first.subject == "hi" and first.body_text.strip() == "body"
+        assert await parsed(cast(Any, ctx)) is first
+        assert len(calls) == 1 and len(readers) == 1
+        assert calls[0][1] != threading.get_ident()
+        assert calls[0][0] == ("BufferedReader" if memory_limit == 4 else "BytesIO")
+        assert readers[0].closed
+    finally:
+        ctx.lookups.cancel_all()
+        pool.close()
+        buf.close()
+
+
+async def test_parsed_pool_overflow_raises_and_closes_reader(tmp_path: Path) -> None:
+    pool = CheckPool(1, 0)
+    ctx, buf, readers = make_ctx(tmp_path, pool, memory_limit=4)
+    gate, busy = await block_pool(pool)
     try:
         with pytest.raises(PoolBusy):
             await parsed(cast(Any, ctx))
         assert ctx.txn.parsed is None
+        assert len(readers) == 1 and readers[0].closed
     finally:
         gate.set()
         await busy
         ctx.lookups.cancel_all()
         pool.close()
         buf.close()
+
+
+async def test_parsed_timeout_of_a_queued_job_closes_reader(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(message_mod, "PARSE_TIMEOUT_S", 0.05)
+    pool = CheckPool(1, 1)
+    ctx, buf, readers = make_ctx(tmp_path, pool, memory_limit=4)
+    gate, busy = await block_pool(pool)
+    try:
+        with pytest.raises(TimeoutError):
+            await parsed(cast(Any, ctx))
+        assert ctx.txn.parsed is None
+        assert len(readers) == 1 and readers[0].closed
+    finally:
+        gate.set()
+        await busy
+        ctx.lookups.cancel_all()
+        pool.close()
+        buf.close()
+
+
+async def test_parsed_cancellation_closes_reader(tmp_path: Path) -> None:
+    pool = CheckPool(1, 1)
+    ctx, buf, readers = make_ctx(tmp_path, pool, memory_limit=4)
+    gate, busy = await block_pool(pool)
+    try:
+        waiter = asyncio.ensure_future(parsed(cast(Any, ctx)))
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert len(readers) == 1 and not readers[0].closed
+        ctx.lookups.cancel_all()
+        with pytest.raises(KeyError):
+            await waiter
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert readers[0].closed
+    finally:
+        gate.set()
+        await busy
+        pool.close()
+        buf.close()
+
+
+async def test_closing_the_reader_under_a_running_job_is_swallowed() -> None:
+    reader = io.BytesIO(b"Subject: x\r\n\r\n")
+    reader.close()
+    result = message_mod._parse_and_close(reader, 100)
+    assert result.subject == "" and result.fields == ()
+
+
+def test_hostile_charset_and_addresses_never_raise() -> None:
+    raw = (b"From: <<<>>>, \x00@@, a@b@c\r\nSubject: =?utf-8?q?\x00?=\r\n"
+           b"Content-Type: text/plain; charset=\"utf\x00-8\"\r\n"
+           b"Content-Transfer-Encoding: base64\r\n\r\n!!!notbase64\r\n")
+    assert isinstance(parse(raw), ParsedMessage)
+    raw = (b"Content-Type: multipart/mixed; boundary=A\r\n\r\n--A\r\n"
+           b"Content-Type: text/plain; charset=\"\x00\"\r\n\r\nhello\r\n--A--\r\n")
+    assert "hello" in parse(raw).body_text

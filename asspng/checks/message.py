@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from email.message import Message
 from typing import TYPE_CHECKING, BinaryIO
 
-from asspng.checks.pool import PoolBusy
 
 if TYPE_CHECKING:
     from asspng.checks.base import CheckContext
@@ -73,10 +72,13 @@ def _decode_part(part: Message) -> str:
     payload = part.get_payload(decode=True)
     if not isinstance(payload, bytes):
         return ""
-    charset = part.get_content_charset() or "utf-8"
+    try:
+        charset = part.get_content_charset() or "utf-8"
+    except (LookupError, ValueError):
+        charset = "utf-8"
     try:
         return payload.decode(charset, "replace")
-    except LookupError:
+    except (LookupError, ValueError):
         return payload.decode("utf-8", "replace")
 
 
@@ -86,7 +88,10 @@ def _walk(msg: Message, max_body_bytes: int) -> tuple[str, tuple[str, ...]]:
     charsets: list[str] = []
     try:
         for part in msg.walk():
-            charset = part.get_content_charset()
+            try:
+                charset = part.get_content_charset()
+            except (LookupError, ValueError):
+                charset = None
             if charset:
                 charsets.append(charset.lower())
             if (part.is_multipart() or part.get_content_maintype() != "text"
@@ -96,10 +101,13 @@ def _walk(msg: Message, max_body_bytes: int) -> tuple[str, tuple[str, ...]]:
             if isinstance(disposition, str) and disposition.strip().lower().startswith(
                     "attachment"):
                 continue
-            text = _decode_part(part)[:max_body_bytes - total]
+            try:
+                text = _decode_part(part)[:max_body_bytes - total]
+            except Exception:  # undecodable part: skip it
+                continue
             texts.append(text)
             total += len(text) + 1
-    except RecursionError:  # absurdly nested MIME: keep what was collected
+    except Exception:  # absurdly nested or hostile MIME: keep what was collected
         pass
     return "\n".join(texts)[:max_body_bytes], tuple(charsets)
 
@@ -111,21 +119,28 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     end = _HEADER_END.search(raw)
     header_bytes = raw[:end.start()] if end else raw
     header_text = _unfold(header_bytes.decode("ascii", "surrogateescape"))
+    parser = email.parser.BytesParser(policy=email.policy.compat32)
     try:
-        msg = email.parser.BytesParser(policy=email.policy.compat32).parsebytes(raw)
-    except RecursionError:
-        msg = email.parser.BytesParser(policy=email.policy.compat32).parsebytes(
-            header_bytes, headersonly=True)
+        msg = parser.parsebytes(raw)
+    except Exception:  # e.g. RecursionError on absurd nesting: headers only
+        try:
+            msg = parser.parsebytes(header_bytes, headersonly=True)
+        except Exception:
+            return ParsedMessage((), "", (), 0, (), "", (), header_text)
     fields = tuple((name, _unfold(str(value))) for name, value in msg.raw_items())
     values: dict[str, list[str]] = {}
     for name, value in fields:
         values.setdefault(name.lower(), []).append(value)
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
     body_text, charsets = _walk(msg, max(0, max_body_bytes))
+    try:
+        from_addresses = _from_addresses(values.get("from", []))
+    except Exception:  # malformed address list
+        from_addresses = ()
     return ParsedMessage(
         fields=fields,
         subject=subject,
-        from_addresses=_from_addresses(values.get("from", [])),
+        from_addresses=from_addresses,
         from_fields=len(values.get("from", [])),
         received=tuple(values.get("received", [])),
         body_text=body_text,
@@ -164,8 +179,8 @@ async def parsed(ctx: CheckContext) -> ParsedMessage:
         reader = buffer.open_reader()  # on the event loop: the pool thread never touches
         try:                           # the buffer
             return await pool.run(_parse_and_close, reader, limit, timeout_s=PARSE_TIMEOUT_S)
-        except PoolBusy:
-            reader.close()
+        except BaseException:  # busy, timeout, cancellation: the job may never run
+            reader.close()     # (closing under a running job just fails that job)
             raise
 
     key = f"t{txn.number}:parsed"
@@ -179,5 +194,9 @@ async def parsed(ctx: CheckContext) -> ParsedMessage:
 def _parse_and_close(reader: BinaryIO, max_body_bytes: int) -> ParsedMessage:
     try:
         return parse_message(reader, max_body_bytes)
+    except (ValueError, OSError):
+        if reader.closed:  # the caller gave up and closed the reader; nobody awaits this
+            return ParsedMessage((), "", (), 0, (), "", (), "")
+        raise
     finally:
         reader.close()
