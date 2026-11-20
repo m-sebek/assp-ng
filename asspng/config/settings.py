@@ -15,10 +15,14 @@ MODES = ("off", "block", "monitor", "score", "test")
 
 def _add(key: str, kind: str, default: object, desc: str, level: Level = S, *,
          choices: tuple[str, ...] | None = None, minimum: float | None = None,
-         maximum: float | None = None, non_empty: bool = False) -> None:
+         maximum: float | None = None, non_empty: bool = False,
+         fingerprint: bool = True) -> None:
+    """Register a setting. A recipient-level setting takes part in the policy fingerprint
+    (recipients with different fingerprints cannot share a transaction) unless
+    ``fingerprint`` is False: the reply to it is per recipient, so no split is needed."""
     REGISTRY.register(Setting(
         key, kind, default, level, desc, choices=choices, minimum=minimum, maximum=maximum,
-        fingerprint=level is Level.RECIPIENT, non_empty=non_empty))
+        fingerprint=level is Level.RECIPIENT and fingerprint, non_empty=non_empty))
 
 
 def _count(key: str, default: int, desc: str, level: Level = S, minimum: int = 0) -> None:
@@ -27,24 +31,24 @@ def _count(key: str, default: int, desc: str, level: Level = S, minimum: int = 0
 
 def _check(name: str, ip_score: int, desc: str, level: Level = S, *, mode: str = "block",
            msg_score: int = 0, timeout_ms: int = 1000,
-           modes: tuple[str, ...] = MODES) -> None:
+           modes: tuple[str, ...] = MODES, fingerprint: bool = True) -> None:
     p = f"checks.{name}"
     _add(f"{p}.mode", "str", mode,
          f"Mode of the {desc} check: off disables it, block rejects when it fails, "
          "monitor only logs, score adds msg_score to the message score, test logs what "
          "block would do. ip_score applies in every mode except off.",
-         level, choices=modes)
+         level, choices=modes, fingerprint=fingerprint)
     _add(f"{p}.ip_score", "int", ip_score,
          f"Penalty-box score added to the client IP when the {desc} check fails, in every "
          "mode except off; 0 adds nothing.",
-         level, minimum=0)
+         level, minimum=0, fingerprint=fingerprint)
     _add(f"{p}.msg_score", "int", msg_score,
          f"Score added to the message when the {desc} check fails; used only in score "
          "mode, where 0 adds nothing.",
-         level, minimum=0)
+         level, minimum=0, fingerprint=fingerprint)
     _add(f"{p}.timeout_ms", "int", timeout_ms,
          f"Maximum time in milliseconds the {desc} check may take before it is skipped.",
-         level, minimum=1)
+         level, minimum=1, fingerprint=fingerprint)
 
 
 def _outcome(check: str, outcome: str, msg: int, ip: int, desc: str) -> None:
@@ -182,7 +186,7 @@ _check("droplist", 40, "drop list (client IP on the local drop list)", msg_score
 _check("helo_forged", 150, "forged HELO (the client claims one of our own names)",
        R, msg_score=150)
 _check("spamtrap", 50, "spam trap (recipient is a configured trap address)", R, msg_score=50)
-_check("greylist", 0, "greylisting", R)
+_check("greylist", 0, "greylisting", R, fingerprint=False)
 _check("helo_format", 10, "HELO format (the HELO is not a valid host name or address literal)",
        R, mode="score", msg_score=10)
 _check("ptr", 0, "reverse DNS (PTR)", R, mode="score")
@@ -260,7 +264,7 @@ _add("rwl.zones", "list[str]", ["list.dnswl.org"],
 _add("greylist.embargo", "duration", "5m",
      "How long a new sender, client and recipient triplet is temporarily refused.")
 _add("greylist.window", "duration", "28h",
-     "How long after the embargo a retry of a greylisted triplet is accepted.")
+     "How long after the first attempt a retry of a greylisted triplet is accepted.")
 _add("greylist.expiry", "duration", "36d",
      "How long an accepted greylist triplet stays known without further mail.")
 _add("greylist.ipv4_prefix", "int", 24,

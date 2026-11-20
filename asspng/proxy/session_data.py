@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 
 from asspng.checks.base import CheckContext, Phase, TransactionInfo
 from asspng.checks.engine import R_REJECT, Decision, Outcome
+from asspng.checks.greylist import expire_on_spam
 from asspng.checks.engine import R_TEMPFAIL as R_CHECK_TEMPFAIL
 from asspng.proxy.backend import BackendClosed, BackendError
 from asspng.proxy.buffer import MessageBuffer
@@ -164,6 +165,8 @@ async def _process(session: Session, txn: TransactionInfo, buffer: MessageBuffer
     session._deps.engine.prefetch(Phase.HEADER, session._check_context())
     decision = await _run_checks(session)
     if decision.outcome is Outcome.REJECT:
+        # a check or the score limit refused it for real (not a tempfail, test mode or the MTA)
+        await expire_on_spam(session._check_context())
         await _refuse(session, txn, "rejected", decision.reply or R_REJECT, sink.size)
     elif decision.outcome is Outcome.TEMPFAIL:
         await _refuse(session, txn, "tempfailed", decision.reply or R_CHECK_TEMPFAIL, sink.size)

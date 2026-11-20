@@ -444,25 +444,26 @@ async def _check_and_forward(
 ) -> None:
     """RCPT checks, forwarding and the MTA's verdict.
 
-    The checks already see the recipient's policy. It stays the transaction's policy only
-    when the recipient is accepted: rejected recipients do not count (spec 4.11).
+    The RCPT checks see this recipient's own policy (greylisting is decided per recipient).
+    Afterwards the transaction's policy is the first accepted recipient's: rejected
+    recipients do not count (spec 4.11).
     """
     previous = txn.policy
-    txn.policy, txn.current_rcpt = previous or policy, rcpt
+    txn.policy, txn.current_rcpt = policy, rcpt
     decision = await session._deps.engine.run_phase(Phase.RCPT, session._check_context())
     txn.current_rcpt = None
+    txn.policy = previous
     if decision.outcome is not Outcome.CONTINUE:
-        txn.policy = previous
         await session._refuse(decision.reply or R_REJECT)
         return
     mta = await session._forward(_envelope_line("RCPT TO:", str(rcpt), params))
     if not _accepted(mta):
-        txn.policy = previous
         if mta.code in _INVALID_RCPT_CODES:
             await _invalid_recipient(session, mta)
         else:
             await session._reply(mta)
         return
+    txn.policy = previous or policy
     txn.recipients.append(rcpt)
     session._tap.on_envelope(_path_text(txn.mail_from), [str(r) for r in txn.recipients],
                              session._info.auth_user)

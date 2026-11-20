@@ -58,7 +58,9 @@ def test_all_keys_documented() -> None:
 def test_every_default_coerces_and_fingerprint_matches_level() -> None:
     for s in REGISTRY.all():
         REGISTRY.coerce(s.key, s.default)
-        assert s.fingerprint == (s.level is Level.RECIPIENT), s.key
+        # greylisting is recipient-level but its reply is per recipient (no policy split)
+        assert s.fingerprint == (
+            s.level is Level.RECIPIENT and not s.key.startswith("checks.greylist.")), s.key
 
 
 def test_duplicate_register_raises() -> None:

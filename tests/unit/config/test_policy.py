@@ -55,6 +55,17 @@ def test_same_effective_values_same_fingerprint(etc_dir: Path) -> None:
     assert len(a.fingerprint) == 16
 
 
+def test_greylist_mode_is_not_part_of_the_fingerprint(etc_dir: Path) -> None:
+    write(etc_dir, "user.d", "jano@example.com", 'checks.greylist.mode = "off"\n')
+    write(etc_dir, "user.d", "eva@example.com", 'checks.dnsbl.mode = "off"\n')
+    r = resolver(etc_dir)
+    jano = r.for_recipient(rcpt("jano@example.com"))
+    other = r.for_recipient(rcpt("ann@example.com"))
+    assert jano.values["checks.greylist.mode"] == "off"
+    assert jano.fingerprint == other.fingerprint
+    assert r.for_recipient(rcpt("eva@example.com")).fingerprint != other.fingerprint
+
+
 def test_different_testmode_different_fingerprint(etc_dir: Path) -> None:
     write(etc_dir, "user.d", "jano@example.com", "testmode = true\n")
     r = resolver(etc_dir)

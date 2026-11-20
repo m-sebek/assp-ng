@@ -196,7 +196,7 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `dnsbl.max_hits` | int | `2` | system | Number of listing zones at which the client IP counts as listed even when the summed contribution is below dnsbl.max_weight; otherwise a listing counts as partial. Allowed: at least 1. |
 | `rwl.zones` | list[str] | `["list.dnswl.org"]` | system | DNS allowlist zones that are queried for the client IP. |
 | `greylist.embargo` | duration | `"5m"` | system | How long a new sender, client and recipient triplet is temporarily refused. |
-| `greylist.window` | duration | `"28h"` | system | How long after the embargo a retry of a greylisted triplet is accepted. |
+| `greylist.window` | duration | `"28h"` | system | How long after the first attempt a retry of a greylisted triplet is accepted. |
 | `greylist.expiry` | duration | `"36d"` | system | How long an accepted greylist triplet stays known without further mail. |
 | `greylist.ipv4_prefix` | int | `24` | system | Prefix length in bits of an IPv4 client address used in a greylist triplet. Allowed: 0 to 32. |
 | `greylist.ipv6_prefix` | int | `64` | system | Prefix length in bits of an IPv6 client address used in a greylist triplet. Allowed: 0 to 128. |
