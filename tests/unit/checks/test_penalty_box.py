@@ -245,7 +245,7 @@ async def test_check_only_on_smtp_listener(box: PenaltyBox) -> None:
     check = PenaltyBoxCheck(box)
     assert check.name == "penalty_box"
     assert check.phases == frozenset({Phase.CONNECT})
-    assert check.exempt == frozenset({"trusted"})
+    assert check.exempt == frozenset({"trusted", "relay"})  # spec 5.4
     ctx = _ctx(ListenerKind.SMTP)
     assert not (await check.run(ctx, Phase.CONNECT)).hit
     await box.add_score(NET, 100, "bad actor")

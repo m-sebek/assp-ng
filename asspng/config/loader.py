@@ -482,6 +482,7 @@ def load_config(etc_dir: Path, registry: Registry = REGISTRY) -> ConfigSnapshot:
 
     trusted = _load_networks(etc_dir / "trusted-networks.txt", errors)
     exempt = _load_networks(etc_dir / "exempt-networks.txt", errors)
+    relay = _load_networks(etc_dir / "relay-networks.txt", errors)
 
     regex_library, regex_errors = RegexLibrary.load(etc_dir / "regex")
     for problem in regex_errors:  # not configuration errors: start and reload keep working
@@ -514,6 +515,7 @@ def load_config(etc_dir: Path, registry: Registry = REGISTRY) -> ConfigSnapshot:
         user_layers=MappingProxyType({k: MappingProxyType(v) for k, v in users.items()}),
         trusted=trusted,
         exempt=exempt,
+        relay=relay,
         etc_dir=etc_dir,
         regex=regex_library,
         regex_errors=tuple(regex_errors),

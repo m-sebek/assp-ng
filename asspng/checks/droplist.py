@@ -2,7 +2,8 @@
 """Spamhaus DROP ("Don't Route Or Peer"): networks that must never connect.
 
 ``assp-ng droplist update`` downloads the list into ``<paths.cache>/droplist.json``; the proxy
-reloads that file when it changes. A connection from a listed network is refused at CONNECT.
+reloads that file when it changes. A connection from a listed network is refused at CONNECT; a
+message relayed from one by a relay network (spec 5.4) is refused at HEADER.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.relay import ip_for, net_for
 from asspng.config.model import ConfigSnapshot
 from asspng.net.ipnet import IPAddress
 from asspng.proxy.session_util import config_text
@@ -103,19 +105,24 @@ class DropList:
 
 
 class DroplistCheck:
-    """A client on the Spamhaus DROP list. Relay sessions are checked at HEADER (Task 25)."""
+    """A client on the Spamhaus DROP list, checked at CONNECT. A relay session is checked at
+    HEADER instead, for each message's originating address (neutral when it is unknown)."""
 
     name = "droplist"
-    phases = frozenset({Phase.CONNECT})
+    phases = frozenset({Phase.CONNECT, Phase.HEADER})
     exempt = frozenset({"trusted"})
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         services = ctx.services
-        if services is None or ctx.session.relay:
+        relay = ctx.session.relay
+        if services is None or phase is not (Phase.HEADER if relay else Phase.CONNECT):
             return NEUTRAL
-        if services.droplist.contains(ctx.session.client_ip):
-            return CheckResult(True, reason="client network on Spamhaus DROP", reply=R_DROPLIST)
-        return NEUTRAL
+        ip = ip_for(ctx)
+        if ip is None or not services.droplist.contains(ip):
+            return NEUTRAL
+        who = "originating" if relay else "client"
+        return CheckResult(True, reason=f"{who} network on Spamhaus DROP", reply=R_DROPLIST,
+                           ip_net=net_for(ctx))
 
 
 class StaleWatch:

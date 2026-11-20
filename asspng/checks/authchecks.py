@@ -11,6 +11,7 @@ from asspng.auth.spf import check_spf_pooled
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import parsed
+from asspng.checks.relay import ip_for
 from asspng.net.lookup import Answer, Dns
 from asspng.smtp.address import AddressError, normalize_domain
 from asspng.smtp.replies import Reply
@@ -22,23 +23,29 @@ _SCORED = {"fail": "fail", "softfail": "softfail", "neutral": "neutral",
 class SpfCheck:
     """SPF is started at MAIL FROM and scored with the message: ``pass`` earns ``bonus_pass``,
     ``fail``, ``softfail`` and ``neutral`` their scores, ``temperror`` and ``permerror`` the
-    ``error`` scores, ``none`` the ``none`` scores. The relay's own address is not checked
-    (ruling R14)."""
+    ``error`` scores, ``none`` the ``none`` scores. For a relay session (spec 5.4) it starts at
+    HEADER for the message's originating address, never for the relay's own; the origin's
+    HELO name is not reliably known, so it is empty (ruling R21b: a null sender gets
+    ``none``). Without an originating address SPF is skipped (neutral)."""
 
     name = "spf"
     phases = frozenset({Phase.HEADER})
-    exempt = frozenset({"trusted", "authenticated", "relay"})
+    exempt = frozenset({"trusted", "authenticated"})
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
-        if trigger is not Phase.MAIL or ctx.services is None or ctx.lookups is None:
+        relay = ctx.session.relay
+        if trigger is not (Phase.HEADER if relay else Phase.MAIL):
             return
-        if ctx.txn is None:
+        if ctx.services is None or ctx.lookups is None or ctx.txn is None:
+            return
+        origin = ip_for(ctx)
+        if origin is None:
             return
         sender = ctx.txn.mail_from
         address = f"{sender.local}@{sender.domain}" if sender is not None else ""
         pool = ctx.services.pool
-        ip = str(ctx.session.client_ip)
-        helo = ctx.session.helo or ""
+        ip = str(origin)
+        helo = "" if relay else ctx.session.helo or ""
         timeout_s = cast(int, ctx.setting("checks.spf.timeout_ms")) / 1000
         ctx.lookups.start(
             f"t{ctx.txn.number}:spf",

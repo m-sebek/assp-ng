@@ -242,6 +242,34 @@ def _install_regex_files(etc: Path) -> list[str]:
     return created
 
 
+RELAY_NETWORKS_TEXT = """\
+# Relay networks: mail servers that relay mail to us for others, such as a backup MX or
+# a provider's forwarding hosts. For mail from them ASSP-NG reads the originating address
+# from the Received fields: the DNS blocklist, allowlist, DROP, PTR, SPF and same-subject
+# checks evaluate that address, and their IP score goes to its network, never to the
+# relay. Greylisting, the early-talker and HELO checks, the per-network connection limits
+# and the penalty box do not apply to the relay itself. A relay network does not allow
+# relaying to other domains; a network that is also in trusted-networks.txt is trusted.
+#
+# One network per line in CIDR notation, IPv4 or IPv6, for example 192.0.2.0/24 or
+# 2001:db8:1::/48; a bare address is a single host. Host bits must be zero. '#' starts a
+# comment. After a change: assp-ng config check && systemctl reload assp-ng-proxy
+"""
+
+
+def _install_relay_networks(etc: Path) -> Path | None:
+    """Create ``<etc>/relay-networks.txt`` with comments only, unless it exists."""
+    target = etc / "relay-networks.txt"
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        return None
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(RELAY_NETWORKS_TEXT)
+    target.chmod(0o644)
+    return target
+
+
 def cmd_init(args: argparse.Namespace, deps: Deps) -> int:
     etc = _etc(args)
     _require_root(etc, deps)
@@ -249,6 +277,9 @@ def cmd_init(args: argparse.Namespace, deps: Deps) -> int:
     created = _install_regex_files(etc)
     if created:
         print(f"wrote {len(created)} regex files to {etc / 'regex'}")
+    relay = _install_relay_networks(etc)
+    if relay is not None:
+        print(f"wrote {relay}")
     target = etc / "default.toml"
     if target.exists() and not args.force:
         raise CliError(1, f"{target} already exists; use --force to replace it "

@@ -106,9 +106,10 @@ async def test_check_hit_and_reply(etc_dir: Path, fake_clock: FakeClock,
     res = await check.run(env.ctx, Phase.CONNECT)
     assert res.hit and res.reply == Reply.of(554, "5.7.1 Access denied")
     assert res.reason == "client network on Spamhaus DROP"
-    assert check.name == "droplist" and check.phases == {Phase.CONNECT}
+    assert check.name == "droplist" and check.phases == {Phase.CONNECT, Phase.HEADER}
     assert check.exempt == {"trusted"}
-    env.session.relay = True
+    assert res.ip_net == env.session.net_key
+    env.session.relay = True  # a relay is checked by its message's origin at HEADER
     assert not (await check.run(env.ctx, Phase.CONNECT)).hit
 
 

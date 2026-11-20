@@ -246,8 +246,8 @@ class Application:
                 _log.warning("%s: %s", change, note)
             else:
                 _log.info("%s", change)
-        _log.info("configuration reloaded (%d trusted and %d exempt networks)",
-                  len(new.trusted), len(new.exempt))
+        _log.info("configuration reloaded (%d trusted, %d exempt and %d relay networks)",
+                  len(new.trusted), len(new.exempt), len(new.relay))
         return True
 
     async def shutdown(self) -> None:
@@ -355,7 +355,7 @@ class Application:
         return build_services(config, dns=self._dns, pool=self._pool, psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
                               health=self._health.record, droplist=self._droplist,
-                              dnsbl_alerts=self._dnsbl_alerts)
+                              dnsbl_alerts=self._dnsbl_alerts, ptr=self._resolver)
 
     def _domain_index(self) -> DomainIndex:
         """The current local domains; the checks run only once they were loaded."""

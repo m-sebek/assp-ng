@@ -267,8 +267,9 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
     says: the session starts TLS with the ``tls`` store's context) and
     any ``SessionDeps`` field (``resolver``, ``tls``, ``domains``, ``backend_factory``...).
     Without ``services`` the checks get a ``FakeDns`` without records (every name is
-    NXDOMAIN), a small check pool, the system's public suffix list and the ``domains``;
-    alerts go to ``Proxy.alerts`` and health events to ``Proxy.health``.
+    NXDOMAIN), a small check pool, the system's public suffix list, the ``domains`` and the
+    session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health events to
+    ``Proxy.health``.
     """
     servers: list[asyncio.Server] = []
     proxies: list[Proxy] = []
@@ -312,6 +313,9 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         health = FakeHealth()
         alerts: list[tuple[str, str]] = []
         domains = overrides.get("domains") or (lambda: DomainIndex([]))
+        # One resolver for the session's PTR and the checks' (the originating address of
+        # relayed mail), as in production.
+        resolver = overrides.pop("resolver", None) or FakeResolver()
         services = overrides.pop("services", None)
         if services is None:
             pool = CheckPool(2, 4, on_overflow=lambda: health.record("pool_overflow"))
@@ -323,7 +327,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
                 alert=lambda event, message: alerts.append((event, message)),
                 health=health.record, regex=snap.regex, droplist=DropList.empty(),
                 dnsbl_alerts=DnsblAlerts(
-                    lambda event, message: alerts.append((event, message)), time.time))
+                    lambda event, message: alerts.append((event, message)), time.time),
+                ptr=resolver)
 
         async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
             await box.add_score(net, score, reason)
@@ -336,7 +341,6 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         debug_log = DebugLog(debug_dir / "debug.log", 10_000_000, lambda: None)
         logs.append(debug_log)
         records: list[MaillogRecord] = []
-        resolver = overrides.pop("resolver", None) or FakeResolver()
         values: dict[str, Any] = {
             "config": snap,
             "policies": PolicyResolver(snap),

@@ -31,6 +31,7 @@ from asspng.db.repository import DatabaseDomainSource
 from asspng.domains.index import DomainEntry, DomainIndex, load_snapshot
 from asspng.domains.refresher import DomainHolder, DomainRefresher
 from asspng.log.debug import DebugLog, DebugRules
+from asspng.net.dns import PtrResolver
 from asspng.net.lookup import Dns
 from asspng.proxy.backend import Backend, SmtpBackend
 from asspng.proxy.buffer import purge_spool
@@ -83,14 +84,16 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                    alert: Callable[[str, str], None],
                    health: Callable[[str], None],
                    dnsbl_alerts: DnsblAlerts,
+                   ptr: PtrResolver,
                    droplist: DropList | None = None) -> CheckServices:
-    """The check services of ``config`` around the application's DNS resolver, check pool
-    and public suffix list (they live as long as the application)."""
+    """The check services of ``config`` around the application's DNS resolver, check pool,
+    public suffix list and PTR resolver (they live as long as the application)."""
     return CheckServices(dns=dns, pool=pool, psl=psl, domains=domains,
                          hostname=config_text(config, "hostname"),
                          listener_addresses=listener_addresses(config.listeners),
                          alert=alert, health=health, regex=config.regex,
-                         droplist=droplist or DropList.empty(), dnsbl_alerts=dnsbl_alerts)
+                         droplist=droplist or DropList.empty(), dnsbl_alerts=dnsbl_alerts,
+                         ptr=ptr)
 
 
 def build_state(config: ConfigSnapshot, clock: Callable[[], float],

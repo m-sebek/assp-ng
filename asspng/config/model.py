@@ -55,6 +55,7 @@ class ConfigSnapshot:
     user_layers: Mapping[str, Mapping[str, object]]
     trusted: NetworkSet
     exempt: NetworkSet
+    relay: NetworkSet  # servers that relay mail to us for others (spec 5.4); trusted wins
     etc_dir: Path
     regex: RegexLibrary
     regex_errors: tuple[str, ...] = ()

@@ -34,7 +34,7 @@ from asspng.domains.index import DomainIndex
 from asspng.net.ipnet import parse_ip
 from asspng.net.lookup import Answer
 from tests.conftest import FakeClock
-from tests.support.fake_dns import FakeDns
+from tests.support.fake_dns import FakeDns, FakePtrResolver
 from tests.unit.checks.test_limits import Env
 
 ZEN = "zen.spamhaus.org"
@@ -60,13 +60,15 @@ class DnsblEnv(Env):
         self.alerts: list[tuple[str, str]] = []
         self.health: list[str] = []
         self.dns = dns
+        self.ptr = FakePtrResolver()
         self.ctx.lookups = Lookups()
         self.ctx.services = CheckServices(
             dns=dns, pool=cast(CheckPool, None), psl=None,  # type: ignore[arg-type]
             domains=lambda: DomainIndex([]), hostname="mx.proxy.test",
             listener_addresses=frozenset(), alert=lambda e, m: self.alerts.append((e, m)),
             health=self.health.append, regex=RegexLibrary({}), droplist=DropList.empty(),
-            dnsbl_alerts=DnsblAlerts(lambda e, m: self.alerts.append((e, m)), clock.now))
+            dnsbl_alerts=DnsblAlerts(lambda e, m: self.alerts.append((e, m)), clock.now),
+            ptr=self.ptr)
 
 
 def make(etc_dir: Path, clock: FakeClock, records: Records | None = None,

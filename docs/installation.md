@@ -137,19 +137,29 @@ assp-ng domain list
 
 Run `assp-ng config set testmode false` once the logs show no false positives.
 
-### Trusted and exempt networks
+### Trusted, exempt and relay networks
 
-Two optional files in `/etc/assp-ng` are security policy, so only root may change them:
+Three optional files in `/etc/assp-ng` are security policy, so only root may change them:
 
 - `trusted-networks.txt`: clients in these networks may **relay without AUTH**. They are also
   spared the penalty box and never collect IP score.
 - `exempt-networks.txt`: clients in these networks skip the per-network connection limits
   (concurrent connections and connections per minute) and never collect IP score. This does
   **not** allow relaying.
+- `relay-networks.txt`: mail servers that relay mail to you for others, such as your backup
+  MX or a provider's forwarding hosts. For their mail ASSP-NG reads the originating address
+  from the `Received` field the relay added (else the topmost one): the DNS blocklist and
+  allowlist, Spamhaus DROP, PTR, SPF and same-subject checks evaluate that address (Spamhaus
+  PBL answers are ignored for it), and its network collects the IP score. When no
+  originating address can be read, these checks skip the message. The relay itself never
+  collects IP score, is never refused by the penalty box and skips the per-network connection
+  limits; greylisting, the early-talker and HELO checks do not apply to it. This does **not**
+  allow relaying. A network listed in `trusted-networks.txt` as well is trusted.
+  `assp-ng config init` creates this file with comments only.
 
-Both hold one network per line in CIDR notation, IPv4 or IPv6, for example `192.0.2.0/24` or
-`2001:db8:1::/48`. A bare address is a single host. Host bits must be zero (`192.0.2.0/24`, not
-`192.0.2.1/24`). `#` starts a comment and blank lines are ignored. An invalid line makes the
+All three hold one network per line in CIDR notation, IPv4 or IPv6, for example `192.0.2.0/24`
+or `2001:db8:1::/48`. A bare address is a single host. Host bits must be zero (`192.0.2.0/24`,
+not `192.0.2.1/24`). `#` starts a comment and blank lines are ignored. An invalid line makes the
 whole configuration invalid; `assp-ng config check` names the file and the line. After a
 change, check and reload:
 

@@ -47,11 +47,13 @@ def _hit(reason: str, reply: Reply) -> CheckResult:
 
 
 class ConnLimitsCheck:
-    """Concurrent connections and new connections per minute, per client network."""
+    """Concurrent connections and new connections per minute, per client network. Not for
+    the networks in ``exempt-networks.txt``, nor for a relay network (spec 5.4: the core's
+    connection checks do not apply to the relay itself)."""
 
     name = "conn_limits"
     phases = frozenset({Phase.CONNECT})
-    exempt: frozenset[str] = frozenset()
+    exempt = frozenset({"relay"})
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.session.exempt:

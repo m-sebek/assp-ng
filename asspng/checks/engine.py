@@ -5,7 +5,9 @@ Score precedence: the effective message or IP score of a hit is the check result
 it is non-zero, otherwise the configured ``checks.<name>.msg_score`` / ``ip_score``. Core
 checks return 0, so configuration decides, and an admin can disable a check's score by setting
 it to 0. A non-zero message score, positive or negative (bonuses), is added in SCORE mode; only
-a positive IP score is sent to the IP score sink.
+a positive IP score is sent to the IP score sink, for the result's ``ip_net`` or else
+``net_for(ctx)``: in a relay session the originating network, and nobody while it is unknown,
+so a relay never collects IP score itself (spec 5.4).
 
 Debug output (spec 8.11): every check decision goes to the context's tap as one ``CHK`` line
 with the phase, the check, its outcome (pass, error, exempt, reject, tempfail, would-reject,
@@ -28,8 +30,10 @@ from asspng.checks.base import (
     CheckSettings,
     Mode,
     Phase,
+    SessionInfo,
     spared_from_ip_score,
 )
+from asspng.checks.relay import net_for
 from asspng.log.debug import CHK
 from asspng.smtp.replies import R_SCORE, Reply
 
@@ -156,10 +160,11 @@ class CheckEngine:
     async def _ip_score(self, ctx: CheckContext, settings: CheckSettings,
                         result: CheckResult) -> None:
         score = result.ip_score or settings.ip_score
-        if score <= 0 or result.skip_ip_score or spared_from_ip_score(ctx.session):
+        net = result.ip_net or net_for(ctx)
+        if score <= 0 or result.skip_ip_score or not net or _spared(ctx.session):
             return
         try:
-            await self._sink(ctx, score, result.reason, result.ip_net or ctx.session.net_key)
+            await self._sink(ctx, score, result.reason, net)
         except Exception as exc:
             self._on_error("ip_score", exc)
 
@@ -233,6 +238,15 @@ class CheckEngine:
         for note in notes:
             if note not in kept:  # a repeated phase (a second EHLO) notes nothing new
                 kept.append(note)
+
+
+def _spared(session: SessionInfo) -> bool:
+    """Whether a hit adds no IP score. A relay session scores the originating network, which
+    is never private, so only trust and authentication spare it; its exempt status covers the
+    relay's own limits, not the origin."""
+    if session.relay:
+        return session.trusted or bool(session.auth_user)
+    return spared_from_ip_score(session)
 
 
 def _hit_outcome(mode: Mode, testmode: bool, result: CheckResult) -> str:

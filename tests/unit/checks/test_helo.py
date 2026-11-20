@@ -18,7 +18,7 @@ from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.net.ipnet import parse_ip
 from asspng.smtp.replies import Reply
 from tests.conftest import FakeClock
-from tests.support.fake_dns import FakeDns
+from tests.support.fake_dns import FakeDns, FakePtrResolver
 from tests.unit.checks.test_limits import Env
 from tests.unit.checks.test_shipped_regex import SHIPPED
 
@@ -32,7 +32,8 @@ def make_helo_env(etc_dir: Path, clock: FakeClock, helo: str | None) -> Env:
         domains=lambda: index, hostname="mx.proxy.test",
         listener_addresses=frozenset({parse_ip("198.51.100.5")}),
         alert=lambda e, m: None, health=lambda e: None, regex=library,
-        droplist=DropList.empty(), dnsbl_alerts=DnsblAlerts(lambda e, m: None, time.time))
+        droplist=DropList.empty(), dnsbl_alerts=DnsblAlerts(lambda e, m: None, time.time),
+        ptr=FakePtrResolver())
     env.session.helo = helo
     return env
 

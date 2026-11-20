@@ -2,24 +2,38 @@
 """Reverse DNS check: a missing, unconfirmed or generated PTR name."""
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.relay import net_for
+from asspng.net.dns import PtrResult
 
 _REGEX_TIMEOUT_S = 0.05
 
 
 class PtrCheck:
     """Outcomes ``missing`` (no PTR record) and ``generic`` (a name that does not confirm or
-    looks generated). A temporary DNS failure is neutral. Relayed mail is exempt until the
-    originating address's PTR is looked up (Task 25)."""
+    looks generated). A temporary DNS failure is neutral. The client's PTR comes from the
+    session (looked up at connect); for a relay session (spec 5.4) the PTR of each message's
+    originating address is looked up at HEADER with the core's resolver (``services.ptr``),
+    and the check is neutral when that address is unknown."""
 
     name = "ptr"
     phases = frozenset({Phase.HEADER})
-    exempt = frozenset({"trusted", "authenticated", "relay"})
+    exempt = frozenset({"trusted", "authenticated"})
+
+    def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
+        if trigger is not Phase.HEADER or not ctx.session.relay:
+            return
+        services, lookups, txn = ctx.services, ctx.lookups, ctx.txn
+        if services is None or lookups is None or txn is None or txn.origin_ip is None:
+            return
+        resolver, origin = services.ptr, txn.origin_ip
+        lookups.start(f"t{txn.number}:ptr", lambda: resolver.lookup(origin))
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
-        ptr = ctx.session.ptr
+        ptr = await self._origin_ptr(ctx) if ctx.session.relay else ctx.session.ptr
         if ptr is None or ctx.services is None or ptr.temporary:
             return NEUTRAL
         if ptr.name is None and ptr.unconfirmed is None:
@@ -33,7 +47,27 @@ class PtrCheck:
         return NEUTRAL
 
     @staticmethod
+    async def _origin_ptr(ctx: CheckContext) -> PtrResult | None:
+        """The PTR of the originating address, if its lookup finished within the check's
+        timeout; None when there is no lookup or it failed."""
+        lookups, txn = ctx.lookups, ctx.txn
+        if lookups is None or txn is None or txn.origin_ip is None:
+            return None
+        task = asyncio.ensure_future(lookups.get(f"t{txn.number}:ptr"))
+        try:
+            await asyncio.wait({task}, timeout=cast(int, ctx.setting("checks.ptr.timeout_ms"))
+                               / 1000)
+        finally:
+            if not task.done():
+                task.cancel()
+        if not task.done() or task.cancelled() or task.exception() is not None:
+            return None
+        found = task.result()
+        return found if isinstance(found, PtrResult) else None
+
+    @staticmethod
     def _hit(ctx: CheckContext, outcome: str, reason: str) -> CheckResult:
         return CheckResult(
             True, msg_score=cast(int, ctx.setting(f"checks.ptr.score_{outcome}")),
-            ip_score=cast(int, ctx.setting(f"checks.ptr.ip_score_{outcome}")), reason=reason)
+            ip_score=cast(int, ctx.setting(f"checks.ptr.ip_score_{outcome}")), reason=reason,
+            ip_net=net_for(ctx))

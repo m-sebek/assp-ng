@@ -2,6 +2,9 @@
 """DNS blocklists (ASSP v1's weighted RBL logic) and the DNS allowlist (DNSWL bonus).
 
 The lookups start at CONNECT (``prefetch``) and the checks decide at HEADER, after DATA.
+A relay session (spec 5.4) is looked up at HEADER instead, for the message's originating
+address (``ip_for``), as lookups of the transaction; Spamhaus PBL answers are ignored for it,
+as Spamhaus requires: an end-user address that sent through its provider is not suspicious.
 A blocklist answers inside ``127.0.0.0/8``; some answers are error codes, not listings (for
 example Spamhaus answers ``127.255.255.254`` to queries through a public resolver). Error
 answers are neutral and raise one alert per zone and hour, so a misconfigured resolver can
@@ -19,6 +22,7 @@ from ipaddress import IPv4Address
 from typing import Literal, cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.relay import ip_for, net_for
 from asspng.net.ipnet import IPAddress, is_private
 from asspng.net.lookup import Answer
 
@@ -158,12 +162,23 @@ def _active(zones: Sequence[Zone], ip: IPAddress) -> list[Zone]:
     return [z for z in zones if ip.version == 4 or z.ipv6]
 
 
+def _key(ctx: CheckContext, prefix: str, zone: str) -> str:
+    """A session lookup, or for a relay session one of the transaction (its message's
+    originating address)."""
+    if ctx.session.relay:
+        return f"t{ctx.txn.number if ctx.txn is not None else 0}:{prefix}:{zone}"
+    return f"s:{prefix}:{zone}"
+
+
 def _prefetch(ctx: CheckContext, trigger: Phase, prefix: str, zones: Sequence[Zone]) -> None:
-    if trigger is not Phase.CONNECT or ctx.services is None or ctx.lookups is None:
+    start = Phase.HEADER if ctx.session.relay else Phase.CONNECT
+    if trigger is not start or ctx.services is None or ctx.lookups is None:
         return
-    ip = ctx.session.client_ip
+    ip = ip_for(ctx)
+    if ip is None:  # a relayed message without an originating address
+        return
     for zone in _active(zones, ip):
-        ctx.lookups.start_dns(f"s:{prefix}:{zone.name}", ctx.services.dns,
+        ctx.lookups.start_dns(_key(ctx, prefix, zone.name), ctx.services.dns,
                               query_name(ip, zone.name), "A")
 
 
@@ -172,10 +187,11 @@ async def _collect(ctx: CheckContext, prefix: str, zones: Sequence[Zone], timeou
     """The answers that arrived within ``timeout_s``; failed, missing and late ones are left
     out (their zones count as neutral)."""
     lookups = ctx.lookups
-    if lookups is None:
+    ip = ip_for(ctx)
+    if lookups is None or ip is None:
         return {}
-    tasks = {z.name: asyncio.ensure_future(lookups.get(f"s:{prefix}:{z.name}"))
-             for z in _active(zones, ctx.session.client_ip)}
+    tasks = {z.name: asyncio.ensure_future(lookups.get(_key(ctx, prefix, z.name)))
+             for z in _active(zones, ip)}
     if not tasks:
         return {}
     try:
@@ -231,7 +247,10 @@ class DnsblCheck:
             answer = answers.get(zone.name)
             if answer is None or answer.status != "ok":
                 continue
-            verdict = classify(zone.name, answer.values)
+            values = answer.values
+            if ctx.session.relay:  # an originating address: PBL answers do not list it
+                values = tuple(v for v in values if not is_pbl(zone.name, [v]))
+            verdict = classify(zone.name, values)
             if verdict == "error":
                 _report_error(ctx, zone.name, answer)
             elif verdict == "listed":
@@ -246,11 +265,11 @@ class DnsblCheck:
             return CheckResult(
                 True, msg_score=cast(int, ctx.setting("checks.dnsbl.score_listed")),
                 ip_score=cast(int, ctx.setting("checks.dnsbl.ip_score_listed")),
-                reason=f"listed in {names}")
+                reason=f"listed in {names}", ip_net=net_for(ctx))
         return CheckResult(
             True, msg_score=cast(int, ctx.setting("checks.dnsbl.score_partial")),
             ip_score=cast(int, ctx.setting("checks.dnsbl.ip_score_partial")),
-            score_only=True, reason=f"partially listed in {names}")
+            score_only=True, reason=f"partially listed in {names}", ip_net=net_for(ctx))
 
 
 async def _trust(ctx: CheckContext) -> tuple[int, str] | None:
@@ -278,8 +297,9 @@ async def _trust(ctx: CheckContext) -> tuple[int, str] | None:
 
 
 async def rwl_trust(ctx: CheckContext) -> int | None:
-    """The highest RWL trust level of the client, or ``None`` (not listed, no lookups, timeout
-    or error). Greylisting uses it at RCPT."""
+    """The highest RWL trust level of the client (in a relay session: of the message's
+    originating address), or ``None`` (not listed, no lookups, timeout or error). Greylisting
+    uses it at RCPT."""
     found = await _trust(ctx)
     return None if found is None else found[0]
 

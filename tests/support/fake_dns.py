@@ -6,6 +6,8 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 
+from asspng.net.dns import PtrResult
+from asspng.net.ipnet import IPAddress
 from asspng.net.lookup import Answer, Dns
 
 
@@ -40,3 +42,16 @@ class FakeDns(Dns):
         if isinstance(found, Answer):
             return found
         return Answer("ok", tuple(found))
+
+
+class FakePtrResolver:
+    """``PtrResolver`` double: answers from a table of address text -> ``PtrResult``; any
+    other address has no PTR record. ``lookups`` records the addresses asked for."""
+
+    def __init__(self, results: Mapping[str, PtrResult] = {}) -> None:
+        self._results = dict(results)
+        self.lookups: list[IPAddress] = []
+
+    async def lookup(self, addr: IPAddress) -> PtrResult:
+        self.lookups.append(addr)
+        return self._results.get(str(addr), PtrResult(None, False))

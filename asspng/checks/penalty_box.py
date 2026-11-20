@@ -134,11 +134,13 @@ class PenaltyBox:
 
 
 class PenaltyBoxCheck:
-    """Refuse connections from blocked networks (port-25 listeners only)."""
+    """Refuse connections from blocked networks (port-25 listeners only). A relay network
+    (spec 5.4) is never refused: it collects no IP score itself, and its network may be
+    blocked for another host in it (or by hand)."""
 
     name = "penalty_box"
     phases = frozenset({Phase.CONNECT})
-    exempt = frozenset({"trusted"})
+    exempt = frozenset({"trusted", "relay"})
 
     def __init__(self, box: PenaltyBox) -> None:
         self._box = box

@@ -15,14 +15,19 @@ connects), once the MTA accepted MAIL (MAIL) and once the message is buffered (H
 transaction's lookups (keys ``t<number>:``) are cancelled when it ends, all of them when the
 session ends.
 
+Relay networks (spec 5.4): a client in ``relay-networks.txt`` that is not trusted is a relay.
+For each of its messages the originating address is read from the buffered header right before
+the HEADER prefetch (``session_data``), so the IP-based lookups start for that address.
+
 Logging: every client line passes ``redact_auth`` before it reaches the debug tap, and an
 over-long line or a line without a known verb (it may be an AUTH payload) is only reported
 by its length. Besides the dialogue the tap gets the session's events (spec 8.11): the state
 mode at connect and on each change, the check decisions (``CHK``, from the engine), the PTR
 lookup (``DNS``), a ``connect`` line once the PTR name is known (``ptr=-`` when the session
-ended before the lookup) and a ``TLS`` line after each handshake. Replies relayed from the
-MTA lose their control characters before they reach the client. Each message gets its own
-maillog record; one session record is written at the end only if there was none.
+ended before the lookup), a ``TLS`` line after each handshake and, in a relay session, an
+``origin`` line per message (``ip=-`` when no originating address was found). Replies relayed
+from the MTA lose their control characters before they reach the client. Each message gets
+its own maillog record; one session record is written at the end only if there was none.
 
 Shutdown: the application calls ``notify_shutdown()`` and then cancels the task. A session that
 was waiting for a client command answers 421 first; any other one closes without a word, so a
@@ -125,6 +130,7 @@ class Session:
         self._peer_port = peer[1]
         self.id = secrets.token_hex(4)
         client_ip = parse_ip(peer[0])
+        trusted = client_ip in deps.config.trusted
         self._info = SessionInfo(
             session_id=self.id,
             client_ip=client_ip,
@@ -134,11 +140,13 @@ class Session:
             tls_version=tls_version(writer),
             auth_user=None,
             helo=None,
-            trusted=client_ip in deps.config.trusted,
+            trusted=trusted,
             exempt=client_ip in deps.config.exempt,
             messages=0,
             protocol_errors=0,
             invalid_recipients=0,
+            # A relay network (spec 5.4); a client in the trusted networks too is trusted.
+            relay=not trusted and client_ip in deps.config.relay,
         )
         self._tap = SessionTap(self.id, deps.debug_rules, deps.debug_log,
                                self._int("debug.ring_lines"))

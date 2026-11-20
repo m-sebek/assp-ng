@@ -122,8 +122,7 @@ class LocalSpoofCheck:
 
     name = "local_spoof"
     phases = frozenset({Phase.HEADER})
-    # "relay" goes together with SpfCheck's relay exemption (Task 25).
-    exempt = frozenset({"trusted", "authenticated", "relay"})
+    exempt = frozenset({"trusted", "authenticated"})  # relays: SPF of the originating address
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         services, txn = ctx.services, ctx.txn

@@ -15,6 +15,7 @@ from asspng.cli.scope import ScopeError, parse_scope
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ListenerConfig
 from asspng.domains.index import DomainEntry
+from asspng.net.ipnet import load_network_file
 from asspng.service.app_build import SNAPSHOT_FILE
 
 # Remote: needs TLS and a password (ruling R66).
@@ -236,6 +237,25 @@ def test_init_creates_file_with_mode_0640(tmp_path: Path, fakes: Fakes) -> None:
     target.mkdir()
     assert main(["--config-dir", str(target), "config", "init"], deps=fakes.deps()) == 0
     assert stat.S_IMODE((target / "default.toml").stat().st_mode) == 0o640
+
+
+def test_init_writes_a_commented_relay_networks_file_once(
+        tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    target = tmp_path / "fresh"
+    target.mkdir()
+    assert main(["--config-dir", str(target), "config", "init"], deps=fakes.deps()) == 0
+    path = target / "relay-networks.txt"
+    assert f"wrote {path}" in capsys.readouterr().out
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    lines = path.read_text().splitlines()
+    assert lines and all(line.startswith("#") or not line.strip() for line in lines)
+    assert any("backup MX" in line for line in lines)
+    assert load_network_file(path) == []
+    path.write_text("192.0.2.0/24\n")
+    assert main(["--config-dir", str(target), "config", "init", "--force"],
+                deps=fakes.deps()) == 0
+    assert path.read_text() == "192.0.2.0/24\n"  # never replaced
+    assert f"wrote {path}" not in capsys.readouterr().out
 
 
 def test_existing_mode_is_kept(etc_dir: Path, run: Callable[..., int]) -> None:

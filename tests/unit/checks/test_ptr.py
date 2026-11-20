@@ -25,7 +25,7 @@ async def test_missing_ptr(etc_dir: Path, fake_clock: FakeClock) -> None:
     assert res.hit and (res.msg_score, res.ip_score) == (10, 10)
     assert res.reason == "no PTR record"
     assert check.name == "ptr" and check.phases == {Phase.HEADER}
-    assert check.exempt == {"trusted", "authenticated", "relay"}
+    assert check.exempt == {"trusted", "authenticated"}  # relays: tests/unit/checks/test_relay.py
 
 
 async def test_unconfirmed_is_generic(etc_dir: Path, fake_clock: FakeClock) -> None:

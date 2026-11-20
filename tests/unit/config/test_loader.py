@@ -8,6 +8,7 @@ from asspng.config.loader import load_config
 from asspng.config.model import ListenerKind
 from asspng.config.registry import Level, Registry, Setting
 from asspng.config.settings import REGISTRY
+from asspng.net.ipnet import parse_ip
 from tests.conftest import MINIMAL_SYSTEM_TOML
 
 CERT = """
@@ -332,6 +333,22 @@ def test_network_files(etc_dir: Path) -> None:
     (etc_dir / "exempt-networks.txt").write_text("192.0.2.0/24\n")
     snap = load_config(etc_dir)
     assert len(snap.trusted) == 1 and len(snap.exempt) == 1
+
+
+def test_relay_networks_file(etc_dir: Path) -> None:
+    assert len(load_config(etc_dir).relay) == 0  # a missing file is an empty set
+    (etc_dir / "relay-networks.txt").write_text(
+        "# backup MX\n192.0.2.0/24\n\n2001:db8:5::/48  # provider\n203.0.113.9\n")
+    snap = load_config(etc_dir)
+    assert len(snap.relay) == 3 and len(snap.trusted) == 0
+    assert parse_ip("192.0.2.77") in snap.relay and parse_ip("2001:db8:5::1") in snap.relay
+    assert parse_ip("203.0.113.9") in snap.relay and parse_ip("203.0.113.10") not in snap.relay
+
+
+def test_bad_relay_networks_file_is_error(etc_dir: Path) -> None:
+    (etc_dir / "relay-networks.txt").write_text("192.0.2.0/24\n192.0.2.1/24\n")
+    (err,) = errors_of(etc_dir)
+    assert "relay-networks.txt:2" in err
 
 
 def test_bad_network_file_is_error(etc_dir: Path) -> None:

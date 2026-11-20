@@ -17,6 +17,7 @@ from asspng.checks.pool import CheckPool
 from asspng.checks.regexfile import RegexLibrary
 from asspng.config.model import ListenerConfig
 from asspng.domains.index import DomainIndex
+from asspng.net.dns import PtrResolver
 from asspng.net.ipnet import IPAddress, parse_ip
 from asspng.net.lookup import Dns
 
@@ -28,7 +29,9 @@ class CheckServices:
     message)`` sends an alert and ``health(event)`` counts a health event; ``regex`` is the
     configuration's regex file library and ``droplist`` the Spamhaus DROP list (owned and
     reloaded by the application) and ``dnsbl_alerts`` the DNSBL error alert limiter (also owned
-    by the application, so it survives configuration reloads)."""
+    by the application, so it survives configuration reloads). ``ptr`` is the core's
+    forward-confirming PTR resolver, the one sessions use for their client; the checks use it
+    for the originating address of relayed mail (spec 5.4)."""
 
     dns: Dns
     pool: CheckPool
@@ -41,6 +44,7 @@ class CheckServices:
     regex: RegexLibrary
     droplist: DropList
     dnsbl_alerts: DnsblAlerts
+    ptr: PtrResolver
 
 
 def listener_addresses(listeners: Iterable[ListenerConfig]) -> frozenset[IPAddress]:

@@ -98,9 +98,11 @@ class SessionInfo:
 
 
 def spared_from_ip_score(session: SessionInfo) -> bool:
-    """Whether the client never collects IP score: trusted, exempt, authenticated or a
-    private address. The check engine and the session's own abuse scoring share this."""
-    return (session.trusted or session.exempt or bool(session.auth_user)
+    """Whether the client never collects IP score: trusted, exempt, authenticated, a relay
+    (the IP score of its messages goes to their originating network, spec 5.4) or a private
+    address. The session's own abuse scoring uses this; the check engine too, except that it
+    scores the originating network of a relay session's message."""
+    return (session.trusted or session.exempt or bool(session.auth_user) or session.relay
             or is_private(session.client_ip))
 
 

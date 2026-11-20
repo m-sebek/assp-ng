@@ -63,7 +63,7 @@ def sig(domain: str, result: str = "pass") -> DkimSignature:
 def test_attributes() -> None:
     check = LocalSpoofCheck()
     assert check.name == "local_spoof" and check.phases == {Phase.HEADER}
-    assert check.exempt == {"trusted", "authenticated", "relay"}
+    assert check.exempt == {"trusted", "authenticated"}
 
 
 async def test_forged_envelope(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,

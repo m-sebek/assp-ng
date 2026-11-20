@@ -57,7 +57,7 @@ from asspng.service.health import HealthState
 from asspng.service.memory import MemoryGuard
 from asspng.state.controller import StateController, StateMode
 from asspng.state.memory_store import MemoryStore
-from tests.support.fake_dns import FakeDns
+from tests.support.fake_dns import FakeDns, FakePtrResolver
 
 
 class RecordingAlerter(Alerter):
@@ -366,11 +366,13 @@ def check_pool() -> Iterator[CheckPool]:
     pool.close()
 
 
-def check_services(config: ConfigSnapshot, pool: CheckPool) -> CheckServices:
+def check_services(config: ConfigSnapshot, pool: CheckPool,
+                   ptr: FakePtrResolver | None = None) -> CheckServices:
     return build_services(config, dns=FakeDns(), pool=pool, psl=PublicSuffixList.parse("com\n"),
                           domains=lambda: DomainIndex([]), alert=lambda event, message: None,
                           health=lambda event: None,
-                          dnsbl_alerts=DnsblAlerts(lambda event, message: None, time.time))
+                          dnsbl_alerts=DnsblAlerts(lambda event, message: None, time.time),
+                          ptr=ptr or FakePtrResolver())
 
 
 def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: CheckPool) -> None:
@@ -383,7 +385,9 @@ def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: Chec
     )
     config = dataclasses.replace(config, listeners=listeners,
                                  system={**config.system, "hostname": "mx.example"})
-    services = check_services(config, check_pool)
+    resolver = FakePtrResolver()
+    services = check_services(config, check_pool, resolver)
+    assert services.ptr is resolver  # the core's PTR resolver, for relayed mail (spec 5.4)
     assert services.hostname == "mx.example"
     assert services.listener_addresses == {ipaddress.ip_address("192.0.2.25"),
                                            ipaddress.ip_address("2001:db8::25")}

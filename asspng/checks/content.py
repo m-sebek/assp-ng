@@ -6,17 +6,16 @@ Neither check puts message content into a reason; the subject is only hashed.
 from __future__ import annotations
 
 import hashlib
-import re
 from typing import cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
 from asspng.checks.helo import _REGEX_TIMEOUT_S
 from asspng.checks.message import normalize_subject, parsed
+from asspng.checks.relay import net_for, received_by
 from asspng.smtp.replies import Reply
 
 R_LOOP = Reply.of(554, "5.4.6 Routing loop detected")
 _MAX_TOTAL = 100  # RFC 5321 6.3: more Received fields than this is a loop
-_BY = re.compile(r"\bby\s+([^\s;()]+)", re.IGNORECASE)
 
 
 def _seconds(ctx: CheckContext, key: str) -> int:
@@ -26,7 +25,8 @@ def _seconds(ctx: CheckContext, key: str) -> int:
 class SameSubjectCheck:
     """More than ``same_subject.limit`` messages with one normalised subject within
     ``same_subject.interval`` mark the subject for ``same_subject.expiry``; every message
-    with a marked subject is a hit."""
+    with a marked subject is a hit. Its IP score goes to ``net_for``: for relayed mail the
+    originating network, and none when that is unknown (the message still counts)."""
 
     name = "same_subject"
     phases = frozenset({Phase.HEADER})
@@ -48,21 +48,21 @@ class SameSubjectCheck:
         expiry = _seconds(ctx, "same_subject.expiry")
         if await ctx.state.get_hash(mark_key):
             await _mark(ctx, mark_key, expiry)  # refresh; a marked subject is not counted
-            return CheckResult(True, reason="same subject marked as repeated")
+            return _hit(ctx, "same subject marked as repeated")
         count = await ctx.state.incr_window(f"ss:{digest}", _seconds(ctx, "same_subject.interval"))
         if count > int(cast(int, ctx.config.get("same_subject.limit"))):
             await _mark(ctx, mark_key, expiry)
-            return CheckResult(True, reason=f"same subject seen {count} times")
+            return _hit(ctx, f"same subject seen {count} times")
         return NEUTRAL
+
+
+def _hit(ctx: CheckContext, reason: str) -> CheckResult:
+    net = net_for(ctx)
+    return CheckResult(True, reason=reason, ip_net=net, skip_ip_score=not net)
 
 
 async def _mark(ctx: CheckContext, key: str, expiry: int) -> None:
     await ctx.state.update_hash(key, add={}, values={"m": "1"}, defaults={}, ttl_s=expiry)
-
-
-def _host(value: str) -> str | None:
-    found = _BY.search(value)
-    return found.group(1).lower().rstrip(".") if found else None
 
 
 class MailLoopCheck:
@@ -76,7 +76,7 @@ class MailLoopCheck:
         message = await parsed(ctx)
         assert ctx.services is not None
         own_name = ctx.services.hostname.lower().rstrip(".")
-        own = sum(1 for value in message.received if _host(value) == own_name)
+        own = sum(1 for value in message.received if received_by(value) == own_name)
         total = len(message.received)
         if own >= int(cast(int, ctx.config.get("mail_loop.max_own"))):
             return CheckResult(

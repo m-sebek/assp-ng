@@ -31,7 +31,9 @@ from typing import TYPE_CHECKING
 from asspng.checks.base import CheckContext, Phase, TransactionInfo
 from asspng.checks.engine import R_REJECT, Decision, Outcome
 from asspng.checks.greylist import expire_on_spam
+from asspng.checks.relay import note_origin
 from asspng.checks.engine import R_TEMPFAIL as R_CHECK_TEMPFAIL
+from asspng.log.debug import SES
 from asspng.proxy.backend import BackendClosed, BackendError
 from asspng.proxy.buffer import MessageBuffer
 from asspng.proxy.session_util import message_record, sanitized_text
@@ -162,6 +164,8 @@ async def _process(session: Session, txn: TransactionInfo, buffer: MessageBuffer
         await _refuse(session, txn, "rejected", R_HEADER_TOO_LARGE, sink.size)
         return
     txn.message = buffer
+    if session._info.relay:  # the HEADER lookups are for the originating address (spec 5.4)
+        _note_origin(session, txn, header)
     session._deps.engine.prefetch(Phase.HEADER, session._check_context())
     decision = await _run_checks(session)
     if decision.outcome is Outcome.REJECT:
@@ -209,6 +213,15 @@ def _read_header(session: Session, buffer: MessageBuffer) -> tuple[bytes, bool] 
     header, body_start = split_header(head)
     # Without an empty line the whole head is the header: complete only if it is all there is.
     return header, body_start != len(header) or buffer.size == len(head)
+
+
+def _note_origin(session: Session, txn: TransactionInfo, header: bytes) -> None:
+    """Read the originating address of a relay session's message from its header block
+    (bounded by ``HEADER_LIMIT``) on the event loop, before the HEADER prefetch (ruling R21).
+    The debug tap shows it next to the client address it already shows."""
+    origin = note_origin(txn, session._info, header, session._int("network.ipv4_prefix"),
+                         session._int("network.ipv6_prefix"))
+    session._tap.line(SES, f"origin ip={'-' if origin is None else origin}")
 
 
 async def _run_checks(session: Session) -> Decision:

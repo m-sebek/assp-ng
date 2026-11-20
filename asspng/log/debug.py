@@ -36,7 +36,8 @@ from asspng.net.ipnet import network_key, parse_ip
 
 _log = logging.getLogger("asspng.debug")
 
-SES = "SES"  # session events: "connect ip=... ptr=... listener=..." and "TLS <version>"
+SES = "SES"  # session events: "connect ip=... ptr=... listener=...", "TLS <version>" and
+#               (relay sessions, spec 5.4) "origin ip=..." per message
 CHK = "CHK"  # one line per check decision: phase, check, outcome, scores, duration
 DNS = "DNS"  # DNS lookups: the client's PTR name
 STATE = "STATE"  # the state store's mode at connect and on each change
