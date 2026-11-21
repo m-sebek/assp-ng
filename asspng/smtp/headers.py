@@ -40,35 +40,54 @@ def strip_fields(header: bytes, prefix: str) -> bytes:
     return b"".join(kept)
 
 
-_COMMENT = re.compile(r"\([^()]*\)")
-
-
-_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
-
-
 def _names_us(value: str, wanted: str) -> bool:
     """Whether an Authentication-Results value names ``wanted`` as its authserv-id.
 
-    A comment is dropped, a quoted-string id is unquoted and a version number is ignored.
-    A value that cannot be parsed cleanly (an unterminated comment or quoted-string) counts
-    as ours when the name appears in it at all: a forged field must not escape on a
-    technicality.
+    Comments (nested, with backslash escapes) before the id are skipped, a quoted-string id is
+    unquoted and a version number is ignored. A comment or quoted-string that opens before the
+    first ";" and never closes cannot be parsed cleanly: the value counts as ours when the name
+    appears in it at all, so a forged field does not escape on a technicality.
     """
-    previous = None
-    while previous != value:  # nested comments: peel the innermost first
-        previous, value = value, _COMMENT.sub(" ", value)
-    if "(" in value:  # an unterminated comment swallows the rest of the value
+    token: str | None = None
+    depth = 0
+    i = 0
+    while i < len(value):
+        char = value[i]
+        if depth:
+            if char == "\\":
+                i += 1
+            elif char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+        elif char == ";":
+            break
+        elif char == "(":
+            if token is not None:
+                break
+            depth = 1
+        elif char.isspace():
+            if token is not None:
+                break
+        elif char == '"' and token is None:
+            quoted: list[str] = []
+            i += 1
+            while i < len(value) and value[i] != '"':
+                if value[i] == "\\":
+                    i += 1
+                if i < len(value):
+                    quoted.append(value[i])
+                i += 1
+            if i >= len(value):  # unterminated quoted-string
+                return wanted in value.split(";", 1)[0].lower()
+            token = "".join(quoted)
+            break
+        else:
+            token = (token or "") + char
+        i += 1
+    if depth and token is None:  # an unterminated comment swallows the rest of the value
         return wanted in value.lower()
-    head = value.split(";", 1)[0].strip()
-    if head.startswith('"'):
-        quoted = _QUOTED.match(head)
-        if quoted is None:
-            return wanted in head.lower()
-        token = quoted.group(1).replace("\\", "")
-    else:
-        tokens = head.split()
-        token = tokens[0] if tokens else ""
-    return token.rstrip(".").lower() == wanted
+    return (token or "").rstrip(".").lower() == wanted
 
 
 def strip_auth_results(header: bytes, authserv_id: str) -> bytes:
