@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 import asspng.auth.dkim
+from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
 from asspng.checks.authchecks import DkimCheck
 from asspng.checks.base import NEUTRAL, CheckResult, Phase
@@ -25,6 +26,7 @@ from tests.unit.checks.test_dnsbl import DnsblEnv, make
 MSG = (b"From: a@example.com\r\nTo: b@example.net\r\nSubject: hi\r\n"
        b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nHello world\r\n")
 PRIV, TXT = rsa_key(2048)
+PSL = PublicSuffixList.parse("com\nnet\norg\nexample\n")
 
 
 @pytest.fixture
@@ -38,7 +40,7 @@ def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, messag
         **policy: object) -> tuple[DnsblEnv, MessageBuffer]:
     e = make(etc_dir, clock, {}, policy=policy or None)
     assert e.ctx.services is not None
-    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool)
+    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool, psl=PSL)
     buf = MessageBuffer(BufferBudget(1_000_000), tmp_path, 100_000, 1_000_000)
     buf.write(message)
     e.txn.message = buf
@@ -84,7 +86,8 @@ async def test_any_pass_wins(etc_dir: Path, fake_clock: FakeClock, pool: CheckPo
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, bad)
     r = await run(e)
     assert not r.hit and r.bonus == -5
-    assert [s.result for s in e.txn.auth.dkim or []] == ["permerror", "pass"]
+    # the signature aligned with From: (example.com) is verified first (ruling R28)
+    assert [s.result for s in e.txn.auth.dkim or []] == ["pass", "permerror"]
     assert e.txn.log["dkim"] == "pass(example.com)"
 
 
@@ -124,7 +127,9 @@ async def test_reader_is_private_and_closed(
         return r
     buf.open_reader = spy  # type: ignore[method-assign]
     await run(e)
-    assert opened_on == [loop_thread] and len(readers) == 1 and readers[0].closed
+    # one reader for the parse (the author domain orders the signatures), one for DKIM
+    assert opened_on == [loop_thread] * 2 and len(readers) == 2
+    assert all(r.closed for r in readers)
 
 
 async def test_pool_busy_is_neutral_and_closes_reader(
@@ -147,8 +152,11 @@ async def test_pool_busy_is_neutral_and_closes_reader(
         busy.close()
 
 
-async def test_timeout_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
-                                  tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_timeout_is_neutral_but_evaluated(etc_dir: Path, fake_clock: FakeClock,
+                                                pool: CheckPool, tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job out of time records its signatures as temperror (neutral, ruling R27); since
+    re-review N1 it never leaves the result unset, which DMARC would read as no evidence."""
     release = threading.Event()
 
     def slow(name: bytes, timeout: float = 5) -> bytes:
@@ -159,7 +167,8 @@ async def test_timeout_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: Ch
                **{"checks.dkim.timeout_ms": 50})
     try:
         assert await run(e) == NEUTRAL
-        assert e.txn.auth.dkim is None
+        assert e.txn.auth.dkim == [DkimSignature("example.com", "s", "temperror")]
+        assert e.txn.log["dkim"] == "temperror"
     finally:
         release.set()
 

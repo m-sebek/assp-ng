@@ -17,9 +17,11 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+import dns.exception
 import pytest
 
 import asspng
+import asspng.auth.dkim
 from asspng.checks.pool import PoolBusy
 from asspng.config.registry import Level, parse_duration
 from asspng.config.settings import REGISTRY
@@ -272,6 +274,70 @@ async def test_dmarc_policy_action_rejects_spoofed_bank(
     assert proxy.maillog[-1].extra["dmarc"] == "fail(reject)"
     assert proxy.maillog[-1].extra["spf"] == "fail"
     assert proxy.check_errors == []
+
+
+SLOW = "slow.attacker.example"  # a domain whose name servers never answer key lookups
+
+
+def slow_signatures(monkeypatch: pytest.MonkeyPatch, proxy: Proxy) -> None:
+    """Key lookups under ``SLOW`` hang until their lifetime ends, as dnspython's would; the
+    others keep the fake DNS of the proxy."""
+    fake = proxy.deps.services.dns
+    assert isinstance(fake, FakeDns)
+
+    def lookup(name: bytes, timeout: float = 5) -> bytes | None:
+        if SLOW.encode() in name:
+            time.sleep(timeout)
+            raise dns.exception.Timeout()
+        return fake.dkim_txt(name, timeout)
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lookup)
+
+
+def signed_by_slow(message: bytes, forged_by: str | None = None) -> bytes:
+    """``message`` with two signatures by ``SLOW`` on top and, with ``forged_by``, a forged
+    signature of that domain below them (its selector has no key)."""
+    key, _ = bank_key()
+    if forged_by is not None:
+        message = sign(message, forged_by, "forged", key)
+    for selector in ("a", "b"):
+        message = sign(message, SLOW, selector, key)
+    return message
+
+
+@pytest.mark.parametrize("forged", [False, True], ids=["unsigned", "forged-signature"])
+async def test_slow_signatures_cannot_save_a_spoofed_bank(
+        start: Start, etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
+        forged: bool) -> None:
+    """Re-review N1: two signatures whose key lookups hang made the DKIM job overrun, so
+    DKIM was "not evaluated" and DMARC a neutral temperror instead of the bank's reject."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    proxy = await start(OTHER_PEER, default_layer={"checks.dkim.timeout_ms": 1000})
+    slow_signatures(monkeypatch, proxy)
+    helo, sender = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    message = signed_by_slow(plain(sender), BANK if forged else None)
+    assert await deliver(proxy, helo, sender, message) == Reply.of(
+        550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+    await proxy.wait_sessions()
+    assert proxy.fake.messages == []  # type: ignore[attr-defined]
+    record = proxy.maillog[-1]
+    assert record.extra["dmarc"] == "fail(reject)"
+    # the forged bank signature is a permerror (no key), the slow ones are temperror
+    assert record.extra["dkim"] == ("fail" if forged else "temperror")
+    assert proxy.check_errors == []
+
+
+async def test_slow_signatures_cannot_save_a_forged_local_sender(
+        start: Start, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy = await start(OTHER_PEER, default_layer={"checks.dkim.timeout_ms": 1000})
+    slow_signatures(monkeypatch, proxy)
+    helo, sender = f"mx.{OTHER}", f"carol@{LOCAL}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    assert await deliver(proxy, helo, sender, signed_by_slow(plain(sender, "Lunch"))) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+    assert b"X-ASSP-NG-Score: 20 (local_spoof=20)" in header_of(wire)
+    assert proxy.maillog[-1].extra["dkim"] == "temperror"
 
 
 async def test_slow_dns_does_not_stall_other_sessions(

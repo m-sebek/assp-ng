@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Re-review N1 and ruling R28: one deadline for a DKIM job, signatures aligned with the
+author domain first, and a result for every signature the job considered, so a sender's slow
+key lookups cannot make its message's DKIM "not evaluated" (which DMARC and local_spoof
+read as missing evidence)."""
+from __future__ import annotations
+
+import asyncio
+import io
+import threading
+import time
+from collections.abc import Callable, Iterator
+from functools import lru_cache
+
+import dns.exception
+import dns.resolver
+import pytest
+
+import asspng.auth.dkim
+from asspng.auth.dkim import verify_dkim, verify_dkim_pooled
+from asspng.auth.dmarc import evaluate_dmarc
+from asspng.auth.psl import PublicSuffixList
+from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
+from asspng.checks.pool import CheckPool
+from asspng.net.lookup import Answer
+from tests.support.dkim_keys import rsa_key, sign
+
+SPOOF = (b"From: security@bank.example\r\nTo: victim@ours.example\r\nSubject: verify\r\n"
+         b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nClick here\r\n")
+PSL = PublicSuffixList.parse("example\n")
+ATTACKER = "slow.attacker.example"
+
+
+@lru_cache(maxsize=None)
+def key() -> tuple[bytes, bytes]:
+    return rsa_key(1024)
+
+
+def bank_aligned(domain: str) -> bool:
+    return PSL.org_domain(domain) == PSL.org_domain("bank.example")
+
+
+class Resolver:
+    """Key lookups: names under the attacker's domain hang (like dnspython, until the
+    lifetime it is given expires, or ``ignore_s`` when set), the bank's names do not exist
+    (or answer SERVFAIL), the rest answer with the test key."""
+
+    def __init__(self, *, ignore_s: float | None = None, bank_servfail: bool = False) -> None:
+        self.ignore_s = ignore_s
+        self.bank_servfail = bank_servfail
+        self.names: list[bytes] = []
+        self.timeouts: list[float] = []
+        self.lock = threading.Lock()
+
+    def __call__(self, name: bytes, timeout: float = 5) -> bytes | None:
+        with self.lock:
+            self.names.append(name)
+            self.timeouts.append(timeout)
+        if ATTACKER.encode() in name:
+            time.sleep(self.ignore_s if self.ignore_s is not None else timeout)
+            raise dns.exception.Timeout()
+        if b"bank.example" in name:
+            if self.bank_servfail:
+                raise dns.resolver.NoNameservers()
+            return None
+        return key()[1]
+
+
+def spoof(*, aligned_first_in_header: bool = False, with_aligned: bool = True,
+          slow: int = 2) -> bytes:
+    """The spoof: ``slow`` signatures by the attacker's slow domain and, unless
+    ``with_aligned`` is False, one forged signature by the bank (its key does not exist).
+    ``sign`` prepends, so what is signed last comes first in the header."""
+    priv, _ = key()
+    msg = SPOOF
+    if with_aligned and not aligned_first_in_header:
+        msg = sign(msg, "bank.example", "forged", priv)  # below the slow ones
+    for n in range(slow):
+        msg = sign(msg, ATTACKER, f"s{n}", priv)
+    if with_aligned and aligned_first_in_header:
+        msg = sign(msg, "bank.example", "forged", priv)
+    return msg
+
+
+@pytest.fixture
+def resolver(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Resolver]:
+    def make(**kwargs: object) -> Resolver:
+        found = Resolver(**kwargs)  # type: ignore[arg-type]
+        monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", found)
+        return found
+    return make
+
+
+@pytest.fixture
+def pool() -> Iterator[CheckPool]:
+    p = CheckPool(2, 2)
+    yield p
+    p.close()
+
+
+class Bank:
+    """The bank's DMARC record (p=reject); the attacker uses its own envelope domain."""
+
+    async def query(self, name: str, rdtype: str) -> Answer:
+        if (name, rdtype) == ("_dmarc.bank.example", "TXT"):
+            return Answer("ok", ("v=DMARC1; p=reject",))
+        return Answer("nxdomain")
+
+
+async def dmarc(dkim: list[DkimSignature] | None) -> DmarcResult:
+    spf = SpfResult("pass", "attacker.example", "mailfrom")
+    return await evaluate_dmarc(Bank(), PSL, "bank.example", spf, dkim)
+
+
+def test_one_deadline_for_all_signatures(resolver: Callable[..., Resolver]) -> None:
+    lookups = resolver()
+    started = time.monotonic()
+    found = verify_dkim(spoof(with_aligned=False), max_signatures=5, timeout_s=0.5)
+    took = time.monotonic() - started
+    assert took < 0.7  # one budget of 0.5 s, not 0.5 s per signature
+    assert [s.result for s in found] == ["temperror", "temperror"]  # one result each
+    assert len(lookups.names) == 1  # the second signature was not reached in time
+    assert lookups.timeouts[0] <= 0.5
+
+
+def test_aligned_signatures_are_verified_first(resolver: Callable[..., Resolver]) -> None:
+    lookups = resolver()
+    found = verify_dkim(spoof(slow=3), max_signatures=5, timeout_s=0.5,
+                        aligned=bank_aligned)
+    assert found[0] == DkimSignature("bank.example", "forged", "permerror")  # verified
+    assert [s.result for s in found[1:]] == ["temperror"] * 3
+    assert lookups.names[0] == b"forged._domainkey.bank.example."
+
+
+def test_max_signatures_counts_after_the_aligned_ones(
+        resolver: Callable[..., Resolver]) -> None:
+    resolver()
+    found = verify_dkim(spoof(slow=5), max_signatures=2, timeout_s=0.5, aligned=bank_aligned)
+    assert [s.domain for s in found] == ["bank.example", ATTACKER]
+    assert found[0].result == "permerror"
+
+
+def test_without_an_author_the_header_order_stays(resolver: Callable[..., Resolver]) -> None:
+    resolver()
+    found = verify_dkim(spoof(slow=1), max_signatures=5, timeout_s=0.3)
+    assert [s.domain for s in found] == [ATTACKER, "bank.example"]
+    assert [s.result for s in found] == ["temperror", "temperror"]  # cut: not aligned-first
+
+
+@pytest.mark.parametrize("with_aligned", [False, True])
+async def test_slow_unaligned_signatures_cannot_turn_dmarc_off(
+        resolver: Callable[..., Resolver], pool: CheckPool, with_aligned: bool) -> None:
+    """The re-review's probe: two hanging signatures by the attacker's domain made the job
+    overrun, DKIM became None and DMARC temperror for a spoofed p=reject domain."""
+    resolver()
+    started = time.monotonic()
+    found = await verify_dkim_pooled(pool, io.BytesIO(spoof(with_aligned=with_aligned)), 5,
+                                     1.0, aligned=bank_aligned)
+    assert time.monotonic() - started < 1.05  # within the check's budget
+    assert found is not None and len(found) == (3 if with_aligned else 2)
+    assert await dmarc(found) == DmarcResult("fail", "bank.example", "reject")
+
+
+async def test_an_aligned_servfail_is_still_temperror(resolver: Callable[..., Resolver],
+                                                      pool: CheckPool) -> None:
+    resolver(bank_servfail=True)
+    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 1.0, aligned=bank_aligned)
+    assert found is not None and found[0] == DkimSignature("bank.example", "forged",
+                                                           "temperror")
+    assert await dmarc(found) == DmarcResult("temperror", "bank.example", "reject")
+
+
+async def test_a_job_that_overruns_keeps_the_results_found(
+        resolver: Callable[..., Resolver], pool: CheckPool) -> None:
+    """A lookup that ignores its lifetime (or a huge body that keeps the job busy) makes the
+    job overrun its deadline: the wait ends, and the aligned result found first counts."""
+    resolver(ignore_s=1.0)
+    started = time.monotonic()
+    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 0.4, aligned=bank_aligned)
+    assert time.monotonic() - started < 0.6
+    assert found is not None
+    assert [s.result for s in found] == ["permerror", "temperror", "temperror"]
+    assert await dmarc(found) == DmarcResult("fail", "bank.example", "reject")
+
+
+async def test_a_job_that_never_got_a_thread_is_not_evaluated(
+        resolver: Callable[..., Resolver]) -> None:
+    resolver()
+    busy = CheckPool(1, 1)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)  # the blocker holds the only thread; the job waits in the queue
+    try:
+        assert await verify_dkim_pooled(busy, io.BytesIO(spoof()), 5, 0.2) is None
+    finally:
+        release.set()
+        await blocker
+        busy.close()

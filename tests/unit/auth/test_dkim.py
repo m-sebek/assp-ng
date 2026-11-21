@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 from collections.abc import Callable
 from functools import lru_cache
 from types import SimpleNamespace
@@ -152,8 +153,11 @@ def test_own_lookup_joins_the_strings_and_passes(monkeypatch: pytest.MonkeyPatch
     resolver(monkeypatch, txt_answer("sel._domainkey.example.com.", txt), calls)
     got = default_verify(sign(MSG, "example.com", "sel", priv))
     assert got == [DkimSignature("example.com", "sel", "pass")]
-    assert calls == [("sel._domainkey.example.com.", {
-        "rdtype": "TXT", "lifetime": 2.0, "search": False, "raise_on_no_answer": False})]
+    [(name, kwargs)] = calls
+    lifetime = kwargs.pop("lifetime")
+    assert (name, kwargs) == ("sel._domainkey.example.com.", {
+        "rdtype": "TXT", "search": False, "raise_on_no_answer": False})
+    assert isinstance(lifetime, float) and 1.5 < lifetime <= 2.0  # the job's time left
 
 
 @pytest.mark.parametrize("error", [
@@ -191,7 +195,7 @@ def test_unreadable_reader_is_none_and_closed() -> None:
         def read(self, size: int | None = -1) -> bytes:
             raise OSError("disk error")
     reader = Broken()
-    assert _verify_reader(reader, 5, 1.0) is None
+    assert _verify_reader(reader, 5, 1.0, None, time.monotonic() + 1, []) is None
     assert reader.closed
 
 

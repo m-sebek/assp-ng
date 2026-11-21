@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from collections.abc import Callable
 from typing import cast
 
 from asspng.auth.dkim import verify_dkim_pooled
 from asspng.auth.dmarc import evaluate_dmarc
+from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, wait_budget
@@ -91,8 +94,10 @@ class DkimCheck:
     """DKIM is verified in the pool over a private reader of the whole message. Any passing
     signature earns ``bonus_pass``; signatures but none passing score ``fail``, unless every
     one of them has a temporary error (ruling R27: neutral, logged ``temperror``); no
-    signature is neutral. A full pool, a timeout or an unreadable message leaves the result
-    unset (neutral)."""
+    signature is neutral. The job has one deadline, the check's timeout less a margin from
+    the prefetch, and verifies the signatures aligned with the ``From:`` domain first (the
+    author domain as DMARC reads it; ruling R28), so a sender's slow signatures cannot leave
+    the result unset. A full pool or an unreadable message leaves it unset (neutral)."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})
@@ -109,10 +114,18 @@ class DkimCheck:
             return
         limit = cast(int, ctx.config.get("checks.dkim.max_signatures"))
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
+        psl = ctx.services.psl
 
         async def compute() -> list[DkimSignature] | None:
+            deadline = time.monotonic() + wait_budget(timeout_s)  # the author wait counts too
+            try:
+                author = await _author_domain(ctx)
+            except Exception:  # parse failure, pool busy or timeout: header order
+                author = None
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
-            return await verify_dkim_pooled(pool, reader, limit, timeout_s)
+            return await verify_dkim_pooled(pool, reader, limit, timeout_s,
+                                            aligned=_aligned_with(psl, author),
+                                            deadline=deadline)
 
         ctx.lookups.start(f"t{ctx.txn.number}:dkim", compute)
 
@@ -247,6 +260,15 @@ class DmarcCheck:
         if msg == 0 and ip_score == 0:
             return NEUTRAL
         return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
+
+
+def _aligned_with(psl: PublicSuffixList, author: str | None) -> Callable[[str], bool] | None:
+    """Whether a signature's ``d=`` aligns (relaxed, as DMARC reads it) with the author
+    domain; None without an author domain (the signatures keep their header order)."""
+    if author is None:
+        return None
+    org = psl.org_domain(author)
+    return lambda domain: psl.org_domain(domain) == org
 
 
 async def _author_domain(ctx: CheckContext) -> str | None:

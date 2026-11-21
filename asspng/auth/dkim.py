@@ -7,7 +7,8 @@ function is wrapped to learn what happened):
 - ``pass``: the signature verifies.
 - ``fail``: the key was found and valid but the signature does not match (body hash
   mismatch, or the signed headers altered).
-- ``temperror``: the DNS function raised (timeout, SERVFAIL, resolver failure).
+- ``temperror``: the DNS function raised (timeout, SERVFAIL, resolver failure), or the job's
+  deadline passed before the signature was verified.
 - ``permerror``: no key record (NXDOMAIN or no TXT record), a key name that is not a valid
   domain name, a malformed key record (``KeyFormatError``), a key shorter than the minimum
   (``KeyFormatError``), a malformed signature (``ValidationError``, ``MessageFormatError``,
@@ -17,11 +18,21 @@ The key lookup is our own (``resolve_txt``): dkimpy's swallows SERVFAIL into "no
 would turn our resolver's trouble into a definitive ``permerror``. dkimpy logs to a logger of
 its own that writes nothing: its messages carry sender-chosen text (the ``s=`` and ``d=``
 tags), and one per message would flood the log.
+
+A job has one deadline for all its signatures (re-review N1): the sender writes the ``d=`` and
+``s=`` of every signature, so its own name servers answer the key lookups and can make them
+hang. Each lookup gets at most the time left; the signatures not reached in time are
+``temperror``; the job always returns one result per signature it considered, so a sender
+can never turn its message's DKIM into "not evaluated". The signatures aligned with the
+``From:`` domain are verified first (ruling R28): their keys live in the author domain's DNS,
+which a forger does not control, so the forger's slow signatures can only push out
+unaligned ones, whose ``temperror`` DMARC ignores.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable
 from functools import partial
 from typing import Any, BinaryIO
@@ -33,6 +44,7 @@ import dns.name
 import dns.resolver
 
 from asspng.auth.results import DkimSignature
+from asspng.checks.base import WAIT_MARGIN_S, wait_budget
 from asspng.checks.pool import CheckPool, PoolBusy
 
 _MIN_KEY_BITS = 1024
@@ -91,12 +103,16 @@ def _tags(header: bytes) -> tuple[str, str]:
     return domain, selector
 
 
-def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None]) -> str:
+def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
+                deadline: float) -> str:
     state = {"lookup": "none"}  # none, error, missing, bad, ok
 
     def probe(name: bytes, timeout: float = 5) -> bytes | None:
         state["lookup"] = "error"
-        txt = dnsfunc(name, timeout=timeout)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("the DKIM job's deadline passed")
+        txt = dnsfunc(name, timeout=min(timeout, left))
         if not txt:
             state["lookup"] = "missing"
             return None
@@ -123,29 +139,47 @@ def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None]) -> str:
 
 
 def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
-                dnsfunc: Callable[..., bytes | None] | None = None) -> list[DkimSignature]:
-    """Verify up to ``max_signatures`` DKIM-Signature fields of ``message``. Never raises; an
+                dnsfunc: Callable[..., bytes | None] | None = None,
+                aligned: Callable[[str], bool] | None = None,
+                deadline: float | None = None,
+                progress: list[DkimSignature] | None = None) -> list[DkimSignature]:
+    """Verify up to ``max_signatures`` DKIM-Signature fields of ``message``: first those
+    whose ``d=`` is ``aligned`` with the author domain, then the others, each group in header
+    order. All of them share one ``deadline`` (``time.monotonic``; default ``timeout_s`` from
+    now): a key lookup gets at most the time left, and a signature not verified when it
+    passes is ``temperror``. ``progress``, when given, holds the results as they are found
+    (``temperror`` until verified), for a caller that stops waiting. Never raises; an
     unparseable message gives an empty list."""
     lookup = dnsfunc if dnsfunc is not None else _default_dns
+    end = time.monotonic() + timeout_s if deadline is None else deadline
     try:
         d = dkim.DKIM(message, logger=_QUIET, minkey=_MIN_KEY_BITS,
                       timeout=min(timeout_s, _QUERY_TIME_S))
         sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
     except Exception:
         return []
-    out: list[DkimSignature] = []
-    for idx, header in enumerate(sigs[:max(0, max_signatures)]):
-        domain, selector = _tags(header)
+    tags = [_tags(header) for header in sigs]
+    order = list(range(len(sigs)))
+    if aligned is not None:  # a stable sort: the aligned first, each group in header order
+        order.sort(key=lambda idx: not aligned(tags[idx][0]))
+    order = order[:max(0, max_signatures)]
+    out = progress if progress is not None else []
+    # one extend of a ready list: a caller reading ``progress`` meanwhile sees all or none
+    out.extend([DkimSignature(*tags[idx], "temperror") for idx in order])
+    for pos, idx in enumerate(order):
+        if time.monotonic() >= end:
+            break  # the rest stay temperror: not verified in time
         try:
-            result = _verify_one(d, idx, lookup)
+            result = _verify_one(d, idx, lookup, end)
         except Exception:
             result = "permerror"
-        out.append(DkimSignature(domain, selector, result))
-    return out
+        out[pos] = DkimSignature(*tags[idx], result)
+    return list(out)
 
 
-def _verify_reader(reader: BinaryIO, max_signatures: int, timeout_s: float
-                   ) -> list[DkimSignature] | None:
+def _verify_reader(reader: BinaryIO, max_signatures: int, timeout_s: float,
+                   aligned: Callable[[str], bool] | None, deadline: float,
+                   progress: list[DkimSignature]) -> list[DkimSignature] | None:
     """``verify_dkim`` over the whole message of ``reader``, which it closes; ``None`` (not
     evaluated, never "no signatures") when the message cannot be read."""
     try:
@@ -154,20 +188,32 @@ def _verify_reader(reader: BinaryIO, max_signatures: int, timeout_s: float
         return None
     finally:
         reader.close()
-    return verify_dkim(message, max_signatures=max_signatures, timeout_s=timeout_s)
+    return verify_dkim(message, max_signatures=max_signatures, timeout_s=timeout_s,
+                       aligned=aligned, deadline=deadline, progress=progress)
 
 
 async def verify_dkim_pooled(pool: CheckPool, reader: BinaryIO, max_signatures: int,
-                             timeout_s: float) -> list[DkimSignature] | None:
+                             timeout_s: float, *,
+                             aligned: Callable[[str], bool] | None = None,
+                             deadline: float | None = None) -> list[DkimSignature] | None:
     """``verify_dkim`` in the pool over ``reader`` (opened on the event loop; the job reads it
-    whole and closes it). ``None`` when the pool is full, the job times out or the message
-    cannot be read."""
+    whole and closes it). The job's ``deadline`` (``time.monotonic``) is by default
+    ``timeout_s`` less a margin from now; the wait for the job ends a margin after it. When
+    the wait ends first (the job overran its deadline, for example on a huge body), the
+    results found so far count and the rest are ``temperror``. ``None`` (not evaluated) only
+    when the pool is full, the job never got far enough to see the signatures, or the
+    message cannot be read."""
+    end = time.monotonic() + wait_budget(timeout_s) if deadline is None else deadline
+    progress: list[DkimSignature] = []
     try:
-        job = partial(_verify_reader, reader, max_signatures, timeout_s)
-        return await pool.run(job, timeout_s=timeout_s)
-    except (PoolBusy, asyncio.TimeoutError):
+        job = partial(_verify_reader, reader, max_signatures, timeout_s, aligned, end, progress)
+        return await pool.run(job, timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()))
+    except PoolBusy:
         reader.close()
         return None
+    except asyncio.TimeoutError:
+        reader.close()
+        return list(progress) if progress else None
     except BaseException:
         reader.close()
         raise
