@@ -156,14 +156,16 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
 
 
 def normalize_subject(subject: str) -> str:
-    """Subject key for the SameSubject check: the first 1000 characters, reply/forward
-    prefixes removed, lower case, digit runs as ``#``, whitespace collapsed. It runs on the
-    event loop, so it is linear in a bounded input (review I5)."""
-    text = subject[:_SUBJECT_KEY_CHARS]
+    """Subject key for the SameSubject check: reply/forward prefixes removed, then the first
+    1000 characters, lower case, digit runs as ``#``, whitespace collapsed. The prefixes are
+    stripped over the whole subject (review N2: capping first let a long run of prefixes or
+    blanks push the subject out of the key); it runs on the event loop, so every step is
+    linear (review I5)."""
+    text = subject.lstrip()  # leading blanks first: they make the prefix match slower
     prefixes = _PREFIXES.match(text)
     if prefixes is not None:
-        text = text[prefixes.end():]
-    text = _DIGITS.sub("#", text.lower())
+        text = text[prefixes.end():].lstrip()
+    text = _DIGITS.sub("#", text[:_SUBJECT_KEY_CHARS].lower())
     return _SPACE.sub(" ", text).strip()
 
 

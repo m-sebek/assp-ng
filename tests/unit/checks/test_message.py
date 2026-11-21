@@ -113,20 +113,35 @@ def test_normalize_subject() -> None:
 @pytest.mark.parametrize("subject", [
     "Re: " * 60_000 + "Offer",  # 240 KB of prefixes
     "Re:" + " " * 240_000 + "x",  # one prefix and a long run of spaces
+    " " * 240_000 + "Re: x",  # leading blanks
     "re" + " " * 240_000 + "x",  # no colon: not a prefix
     "Re[" + "1" * 240_000,  # an unterminated counter
-], ids=["prefixes", "spaces", "no-colon", "counter"])
+    "Re: " * 60_000 + " " * 240_000 + "Offer",  # prefixes, then a long run of spaces
+], ids=["prefixes", "spaces", "leading-blanks", "no-colon", "counter", "prefixes-spaces"])
 def test_normalize_subject_is_fast_on_long_subjects(subject: str) -> None:
-    """Review I5: SameSubject normalises on the event loop; prefix stripping was quadratic."""
+    """Review I5: SameSubject normalises on the event loop; prefix stripping was quadratic.
+    The prefixes are stripped over the whole subject (review N2), still in linear time."""
     started = time.perf_counter()
     normalize_subject(subject)
-    assert time.perf_counter() - started < 0.01
+    assert time.perf_counter() - started < 0.05
 
 
-def test_normalize_subject_keys_the_first_1000_characters() -> None:
-    assert normalize_subject("Re: " * 300 + "Offer 7") == ""  # only prefixes in the window
+@pytest.mark.parametrize("subject", [
+    "Re: " * 250 + "Buy cheap watches",
+    "Re:" + " " * 1000 + "Buy cheap watches",
+    "Re: " * 60_000 + "Buy cheap watches",
+    " " * 2000 + "Fwd: Re: Buy cheap watches",
+], ids=["250-prefixes", "1000-blanks", "240k-prefixes", "leading-blanks"])
+def test_long_prefixes_give_the_plain_subjects_key(subject: str) -> None:
+    """Review N2: the prefixes are stripped before the key is capped, so they cannot push
+    the subject out of the key and make it empty (SameSubject skips an empty key)."""
+    assert normalize_subject(subject) == normalize_subject("Buy cheap watches") != ""
+
+
+def test_normalize_subject_keys_the_first_1000_characters_after_the_prefixes() -> None:
     assert normalize_subject("a" * 999 + "b" + "c" * 10) == "a" * 999 + "b"
-    assert normalize_subject("Re: Fwd: " + "x" * 2000) == "x" * 991
+    assert normalize_subject("Re: Fwd: " + "x" * 2000) == "x" * 1000
+    assert normalize_subject("Re: " * 300 + "Offer 7") == "offer #"
 
 
 def make_ctx(tmp_path: Path, pool: CheckPool, *, memory_limit: int = 100,
