@@ -61,9 +61,9 @@ def strip_entries(name: str, value: str) -> tuple[str, list[str]]:
         word = tokens[i].group()
         if i + 1 < len(tokens):
             arg = tokens[i + 1].group()
-            name = word.lower()  # Postfix restriction names ignore case (review M2)
-            if _ZONE_ENTRY.fullmatch(name) or (name == "check_policy_service"
-                                               and _is_postgrey(arg)):
+            keyword = word.lower()  # Postfix restriction names ignore case (review M2)
+            if _ZONE_ENTRY.fullmatch(keyword) or (keyword == "check_policy_service"
+                                                  and _is_postgrey(arg)):
                 removed.update((i, i + 1))
                 notes.append(f"{name}: {word} {arg}")
                 i += 2
