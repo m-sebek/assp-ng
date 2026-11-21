@@ -434,13 +434,18 @@ provider's forwarding hosts. For a session from such a network:
 - the **originating address** is found by walking the `Received` fields top-down along the
   trusted chain (ruling R25), never by what a field's `by` part says, since the fields below
   the origin may be forged by the sender. Start at the topmost field, the one the relay added.
-  Read the address of its `from` part: the last address literal or bare address in
-  parentheses, leaving out Exim's HELO literal inside a comment (`helo=[x]`). A loopback
-  address (a content filter on the relay) or an address in the relay networks is a hop of the
-  relay, so the walk goes on to the next field; the first other address is the origin. There
-  is none when a field has no readable address, when that address is private, link-local,
-  reserved, unspecified, documentation space or multicast (internal hops must be listed in
-  `relay-networks.txt` to be walked past), or after 20 fields;
+  Read the address of its `from` part by the layout the relay MTA writes (ruling R25c): the
+  word after `from` is the client's HELO and is skipped, the from part ends at the first `by`
+  outside every parenthesised comment, and the address is the last address literal (not one
+  that Exim writes right after `helo=` or `ident=`) or bare address filling a group
+  (`(a.b.c.d)`, qmail's `(user@a.b.c.d)`) inside those comments; without one, a literal as
+  the first word (Exim: `from [a.b.c.d] (helo=x)`). A loopback address (a content filter on
+  the relay) or an address in the relay networks is a hop of the relay, so the walk goes on
+  to the next field; the first other address is the origin. There is none when a field has no
+  readable address, when that address is private, link-local, reserved, unspecified,
+  documentation space or multicast (internal hops must be listed in `relay-networks.txt` to
+  be walked past), when the fields run out (none at all, or only hops of the relay), or after
+  20 fields;
 - `dnsbl`, `rwl`, `droplist`, `ptr` and `same_subject` use the originating address, and their IP
   score goes to the originating network;
 - `early_talker`, `helo_*` and the core's connection checks are not applied to the relay

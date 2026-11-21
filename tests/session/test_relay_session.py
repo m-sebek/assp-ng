@@ -79,6 +79,23 @@ async def test_the_origin_is_known_before_the_header_lookups(
     assert record.result == "rejected"
 
 
+async def test_a_ptr_name_ending_in_by_cannot_steer_the_origin(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    fake = FakeBackend()
+    proxy = await start(proxy_with, etc_dir, fake)
+    taps = tap_spy(proxy)
+    message = (b"Received: from [9.9.9.9] (mail.by [8.8.4.4])\r\n"
+               b"\tby backup.example.com (Postfix) with ESMTP id 4AbC;\r\n"
+               b"\tThu, 19 Nov 2026 10:00:00 +0100\r\n"
+               b"Subject: hello\r\n\r\nbody\r\n")
+    async with proxy.dialog() as c:
+        assert await send(c, message) == REJECTED  # the real address's listing was found
+    await proxy.wait_sessions()
+    assert "SES origin ip=8.8.4.4" in taps
+    dns = cast(FakeDns, proxy.deps.services.dns)
+    assert not any(name.startswith("9.9.9.9.") for name, _ in dns.calls)
+
+
 async def test_without_an_origin_the_ip_checks_are_skipped(
         proxy_with: StartProxy, etc_dir: Path) -> None:
     fake = FakeBackend()

@@ -150,13 +150,17 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
   MX or a provider's forwarding hosts. For their mail ASSP-NG reads the originating address
   from the `Received` fields, top-down from the one the relay added: hops from loopback (a
   content filter on the relay) or from the relay networks are passed over, and the first
-  other sending address is the origin. Fields below it are never read, so a sender cannot
-  forge the origin. List every internal hop of the relay, such as the inbound hosts of a
-  forwarding farm, here as well: a private address that is not listed ends the search
-  without an origin. The DNS blocklist and allowlist, Spamhaus DROP, PTR, SPF and
-  same-subject checks evaluate the origin (Spamhaus PBL answers are ignored for it), and its
-  network collects the IP score. When no originating address can be read, these checks skip
-  the message. The relay itself never
+  other sending address is the origin. It is read from a field the relay wrote, in the place
+  where the relay's mail server writes the connecting address; fields below it, which the
+  sender may have written, are never read. The sender controls only its own HELO name,
+  reverse DNS name and ident text there, and these are never taken as the address, except
+  that a bare `[address]` in place of the name is used when no other address was written (as
+  Exim does for a client without a reverse name). List every internal hop of the relay, such
+  as the inbound hosts of a forwarding farm, here as well, and only hosts that relay for you:
+  a private address that is not listed ends the search without an origin. The DNS blocklist
+  and allowlist, Spamhaus DROP, PTR, SPF and same-subject checks evaluate the origin
+  (Spamhaus PBL answers are ignored for it), and its network collects the IP score. When no
+  originating address can be read, these checks skip the message. The relay itself never
   collects IP score, is never refused by the penalty box and skips the per-network connection
   limits; greylisting, the early-talker and HELO checks do not apply to it. This does **not**
   allow relaying. A network listed in `trusted-networks.txt` as well is trusted.

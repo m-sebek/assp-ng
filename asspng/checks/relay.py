@@ -16,6 +16,11 @@ sender, so a field is never chosen by what its ``by`` part says. The walk stops 
 origin at a field without a readable address, at a private (or otherwise non-public) address
 outside the relay networks, after 20 fields, or when the fields run out.
 
+Within a field the address is read by the layout the relay MTA writes (ruling R25c), since the
+sender controls the HELO name, its PTR name and ident text, not the layout: the first word
+after ``from`` is the HELO (skipped), the address sits in the comments in parentheses that
+follow, and the from part ends at a ``by`` outside every comment.
+
 The IP-based checks (``dnsbl``, ``rwl``, ``droplist``, ``ptr``, ``same_subject``) and SPF then
 evaluate that address through ``ip_for``, and every IP score of the message goes to its network
 (``net_for``). When no originating address can be read they skip the message (neutral), and no
@@ -34,17 +39,19 @@ from asspng.net.ipnet import IPAddress, is_private, network_key, parse_ip
 
 MAX_HOPS = 20  # the walk reads at most this many Received fields
 _BY = re.compile(r"\bby\s+([^\s;()]+)", re.IGNORECASE)
-_FROM = re.compile(r"\s*from\s", re.IGNORECASE)
-# The address tokens of a from part, in text order: an address literal (``[a.b.c.d]``,
-# ``[IPv6:...]``, ``[...]``) or a bare address in parentheses (Microsoft, qmail). A token right
-# after ``helo=`` is the client's HELO (Exim ``helo=[x]``, the only format that writes the HELO
-# after the address). No other marker counts (ruling R25b): qmail's ``(HELO [x]) (ip)`` needs
-# none, since the address comes last, and ``helo `` may be a name the sender controls (its
-# EHLO, or the unverified rDNS name Sendmail writes in front of the address).
-_TOKEN = re.compile(
-    r"(?P<helo>\bhelo\s*=\s*)?"
-    r"(?:\[(?:ipv6:)?(?P<literal>[0-9a-f:.]+)\]|\(\s*(?P<bare>[0-9a-f:.]+)\s*\))",
-    re.IGNORECASE)
+# ``from`` and the first word after it: the client's HELO (Postfix, Sendmail, Microsoft, qmail)
+# or, in Exim without a reverse name, the real ``[address]``.
+_FROM = re.compile(r"\s*from\s+(\S+)", re.IGNORECASE)
+# The pieces of the rest: a parenthesis, or a run of other non-blank characters.
+_PIECE = re.compile(r"[()]|[^\s()]+")
+# An address literal: ``[a.b.c.d]``, ``[IPv6:...]`` or ``[...v6...]``; a ``:port`` may follow.
+_LITERAL = re.compile(r"\[(?:ipv6:)?([0-9a-f:.]+)\]", re.IGNORECASE)
+_FIRST_LITERAL = re.compile(r"\[(?:ipv6:)?([0-9a-f:.]+)\](?::\d+)?", re.IGNORECASE)
+# A bare address that fills a parenthesised group (Microsoft, qmail), qmail with
+# TCPREMOTEINFO writing ``user@address``.
+_BARE = re.compile(r"(?:[^@]*@)?([0-9a-f:.]+)", re.IGNORECASE)
+# Exim writes the client's own text right before a literal: ``helo=[x]``, ``ident=[x]``.
+_CLIENT_TEXT = ("helo=", "ident=")
 
 
 def received_by(value: str) -> str | None:
@@ -73,26 +80,48 @@ def received_values(header: bytes) -> list[str]:
 
 
 def _from_address(value: str) -> IPAddress | None:
-    """The address of a ``Received`` value's ``from`` part (the text before ``by``): the last
-    address token that parses and is not a HELO (marked by Exim's ``helo=`` inside a comment).
-    Postfix, Exim and Sendmail put the connecting address last; Microsoft and qmail put it
-    after the HELO, which may be a literal."""
-    found = _BY.search(value)
-    part = value[:found.start()] if found else value
-    if not _FROM.match(part):
+    """The client address of a ``Received`` value, read by the relay MTA's layout (ruling
+    R25c). The value starts with ``from``; the word after it (the client's HELO) is skipped
+    whole. The from part then ends at the first word ``by`` outside every comment (the
+    parenthesis depth never goes below 0). The candidates are the address literals inside
+    comments, except those Exim writes right after ``helo=`` or ``ident=``, and bare addresses
+    (``user@`` allowed) that fill a parenthesised group; the last one that parses wins.
+    Postfix, Sendmail and Exim write the address last, Microsoft and qmail after the HELO.
+    Without a candidate, an address literal as the first word is the address (Exim without a
+    reverse name: ``from [address] (helo=x)``)."""
+    start = _FROM.match(value)
+    if start is None:
         return None
-    tokens: list[str] = []
-    depth, pos = 0, 0  # parenthesis depth at ``pos``
-    for match in _TOKEN.finditer(part):
-        depth += part.count("(", pos, match.start()) - part.count(")", pos, match.start())
-        # A HELO marker counts only inside a comment, where Exim and qmail write it; outside
-        # one it is part of the client's own EHLO name.
-        if match["helo"] is None or depth <= 0:
-            tokens.append(match["literal"] or match["bare"])
-        depth += part.count("(", match.start(), match.end()) - part.count(
-            ")", match.start(), match.end())
-        pos = match.end()
-    for text in reversed(tokens):
+    candidates: list[str] = []
+    depth = 0
+    group: list[str] | None = None  # the runs since the latest "(", None after a ")"
+    for piece in _PIECE.finditer(value, start.end()):
+        text = piece.group()
+        if text == "(":
+            depth += 1
+            group = []
+        elif text == ")":
+            if depth and group is not None and len(group) == 1:
+                bare = _BARE.fullmatch(group[0])
+                if bare is not None:
+                    candidates.append(bare.group(1))
+            depth = max(0, depth - 1)
+            group = None
+        elif depth == 0:
+            if text.lower() == "by" and value[piece.start() - 1].isspace() and (
+                    piece.end() == len(value) or value[piece.end()].isspace()):
+                break
+        else:
+            if group is not None:
+                group.append(text)
+            for literal in _LITERAL.finditer(text):
+                if not text[:literal.start()].lower().endswith(_CLIENT_TEXT):
+                    candidates.append(literal.group(1))
+    if not candidates:
+        first = _FIRST_LITERAL.fullmatch(start.group(1))
+        if first is not None:
+            candidates.append(first.group(1))
+    for text in reversed(candidates):
         try:
             return parse_ip(text)
         except ValueError:
