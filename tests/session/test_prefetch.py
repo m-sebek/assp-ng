@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
 from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.smtp.replies import R_BYE, Reply
-from tests.session.conftest import FakeBackend, StartProxy
+from tests.session.conftest import PUBLIC_PEER, FakeBackend, StartProxy
+from tests.support.fake_dns import FakeDns
 from tests.support.smtp_client import SmtpDialog
 
 OK = Reply.of(250, "2.0.0 Ok")
@@ -168,6 +170,67 @@ async def test_transaction_lookups_cancelled_on_rset(proxy_with: StartProxy) -> 
     await proxy.wait_sessions()
     await wait_until(lambda: "s:hang" in recorder.cancelled)
     assert proxy.check_errors == []
+
+
+# --- review I6: off in the default policy, on for a domain ---------------------------------
+
+def domain_layer(etc_dir: Path, text: str) -> None:
+    (etc_dir / "domain.d").mkdir(exist_ok=True)
+    (etc_dir / "domain.d" / "example.com.toml").write_text(text, encoding="utf-8")
+
+
+async def send_message(c: SmtpDialog, sender: str = "alice@remote.example") -> Reply:
+    await greet(c)
+    assert await c.send(f"MAIL FROM:<{sender}>") == OK
+    assert await c.send("RCPT TO:<bob@example.com>") == OK
+    assert (await c.send("DATA")).code == 354
+    await c.send_raw(MESSAGE + b".\r\n")
+    return await c.reply()
+
+
+async def test_dnsbl_enabled_for_a_domain_only_rejects_a_listed_client(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    domain_layer(etc_dir, 'checks.dnsbl.mode = "block"\n')
+    dns = FakeDns({("4.3.2.1.zen.spamhaus.org", "A"): ["127.0.0.2"]})
+    fake = FakeBackend()
+    proxy = await proxy_with(fake, peer=PUBLIC_PEER, domains=local_domains(), dns=dns,
+                             default_layer={"checks.dnsbl.mode": "off"})
+    async with proxy.dialog() as c:
+        assert await send_message(c) == Reply.of(554, "5.7.1 Rejected by policy")
+    await proxy.wait_sessions()
+    assert fake.messages == [] and proxy.check_errors == []
+    assert proxy.maillog[-1].extra["dnsbl"] == "zen.spamhaus.org"
+
+
+async def test_spf_and_sender_domain_enabled_for_a_domain_only_score(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    domain_layer(etc_dir, 'checks.spf.mode = "score"\nchecks.sender_domain.mode = "score"\n')
+    sender = "alice@remote.example.org"  # a known TLD: the outcome needs the DNS answers
+    dns = FakeDns({("remote.example.org", "TXT"): ["v=spf1 -all"],
+                   ("remote.example.org", "A"): ["192.0.2.1"]})  # no MX
+    fake = FakeBackend()
+    proxy = await proxy_with(fake, peer=PUBLIC_PEER, domains=local_domains(), dns=dns)
+    async with proxy.dialog() as c:
+        assert await send_message(c, sender) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = fake.messages
+    assert b"X-ASSP-NG-Score: 40 (sender_domain=10; spf=30)" in wire  # no_mx 10, fail 30
+    assert proxy.maillog[-1].extra["spf"] == "fail" and proxy.check_errors == []
+
+
+async def test_rwl_enabled_for_a_domain_only_exempts_from_greylisting(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    domain_layer(etc_dir, 'checks.greylist.mode = "block"\nchecks.rwl.mode = "score"\n')
+    dns = FakeDns({("4.3.2.1.list.dnswl.org", "A"): ["127.0.5.3"]})  # high trust
+    proxy = await proxy_with(FakeBackend(), peer=PUBLIC_PEER, domains=local_domains(),
+                             dns=dns, default_layer={"checks.rwl.mode": "off"})
+    async with proxy.dialog() as c:
+        await greet(c)
+        assert await c.send("MAIL FROM:<alice@remote.example>") == OK
+        assert await c.send("RCPT TO:<bob@example.com>") == OK  # not 451: exempt
+        assert await c.send("QUIT") == R_BYE
+    await proxy.wait_sessions()
+    assert proxy.maillog[-1].extra["grey"] == "exempt" and proxy.check_errors == []
 
 
 async def test_all_lookups_cancelled_when_the_client_disconnects(

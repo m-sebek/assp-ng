@@ -171,8 +171,15 @@ def _key(ctx: CheckContext, prefix: str, zone: str) -> str:
 
 
 def _prefetch(ctx: CheckContext, trigger: Phase, prefix: str, zones: Sequence[Zone]) -> None:
-    start = Phase.HEADER if ctx.session.relay else Phase.CONNECT
-    if trigger is not start or ctx.services is None or ctx.lookups is None:
+    if trigger is (Phase.HEADER if ctx.session.relay else Phase.CONNECT):
+        _start(ctx, prefix, zones)
+
+
+def _start(ctx: CheckContext, prefix: str, zones: Sequence[Zone]) -> None:
+    """Start the zone queries that are not running or done already. The checks call it too:
+    a check that is off in the default policy but on for the recipient was not prefetched,
+    since the prefetch at CONNECT sees the default policy (review I6)."""
+    if ctx.services is None or ctx.lookups is None:
         return
     ip = ip_for(ctx)
     if ip is None:  # a relayed message without an originating address
@@ -238,6 +245,7 @@ class DnsblCheck:
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         zones = zones_of(ctx, "dnsbl.zones")
+        _start(ctx, "dnsbl", zones)
         answers = await _collect(ctx, "dnsbl", zones, _timeout(ctx, "dnsbl"))
         max_weight = cast(int, ctx.setting("dnsbl.max_weight"))
         max_hits = cast(int, ctx.setting("dnsbl.max_hits"))
@@ -302,7 +310,11 @@ async def rwl_trust(ctx: CheckContext, timeout_s: float | None = None) -> int | 
     """The highest RWL trust level of the client (in a relay session: of the message's
     originating address), or ``None`` (not listed, no lookups, timeout or error). The answers
     are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms``). Greylisting uses it
-    at RCPT."""
+    at RCPT, where the recipient's policy decides: when the ``rwl`` check is on for the
+    recipient, the queries start here if the prefetch did not start them; when it is off,
+    no new query is made."""
+    if ctx.setting("checks.rwl.mode") != "off":
+        _start(ctx, "rwl", zones_of(ctx, "rwl.zones"))
     found = await _trust(ctx, timeout_s)
     return None if found is None else found[0]
 
@@ -318,6 +330,7 @@ class RwlCheck:
         _prefetch(ctx, trigger, "rwl", zones_of(ctx, "rwl.zones"))
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        _start(ctx, "rwl", zones_of(ctx, "rwl.zones"))
         found = await _trust(ctx)
         if found is None or found[0] == 0:
             return NEUTRAL

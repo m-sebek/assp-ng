@@ -112,3 +112,13 @@ async def test_address_literal_skipped(etc_dir: Path, fake_clock: FakeClock) -> 
     e = env(etc_dir, fake_clock, {}, sender="a@[192.0.2.1]")
     assert await run(e) == NEUTRAL
     assert e.dns.calls == []
+
+
+async def test_run_starts_the_lookups_when_not_prefetched(etc_dir: Path,
+                                                          fake_clock: FakeClock) -> None:
+    """Review I6: off in the default policy (no prefetch at MAIL), on for the recipient."""
+    e = env(etc_dir, fake_clock, {("example.com", "A"): ["192.0.2.1"]})
+    result = await SenderDomainCheck().run(e.ctx, Phase.HEADER)
+    assert result.reason == "sender domain example.com has no MX"
+    assert sorted(e.dns.calls) == [("example.com", "A"), ("example.com", "AAAA"),
+                                   ("example.com", "MX")]

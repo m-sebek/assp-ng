@@ -35,6 +35,7 @@ from asspng.checks.relay import (
 from asspng.checks.sender import LocalSpoofCheck
 from asspng.net.dns import PtrResult
 from asspng.net.ipnet import IPAddress, NetworkSet, parse_ip
+from asspng.net.lookup import Answer
 from asspng.smtp.address import Address
 from asspng.smtp.replies import Reply
 from tests.conftest import FakeClock
@@ -365,8 +366,11 @@ async def test_dnsbl_lookups_belong_to_the_transaction(etc_dir: Path,
     e = relay_env(etc_dir, fake_clock, LISTED)
     DnsblCheck().prefetch(e.ctx, Phase.HEADER)
     assert e.ctx.lookups is not None
+    key = f"t{e.txn.number}:dnsbl:zen.spamhaus.org"
+    assert isinstance(await e.ctx.lookups.get(key), Answer)
     e.ctx.lookups.cancel(f"t{e.txn.number}:")  # the transaction ends
-    assert await DnsblCheck().run(e.ctx, Phase.HEADER) == NEUTRAL
+    with pytest.raises(KeyError):  # (since review I6 a check's run starts a missing lookup)
+        await e.ctx.lookups.get(key)
 
 
 @pytest.mark.parametrize("answer,relay_hit", [
@@ -475,7 +479,9 @@ async def test_spf_of_a_direct_client_still_starts_at_mail(
     e.session.relay = False
     check = SpfCheck()
     check.prefetch(e.ctx, Phase.HEADER)
-    assert await check.run(e.ctx, Phase.HEADER) == NEUTRAL  # nothing started at HEADER
+    assert e.ctx.lookups is not None
+    with pytest.raises(KeyError):  # nothing started at HEADER
+        await e.ctx.lookups.get(f"t{e.txn.number}:spf")
     check.prefetch(e.ctx, Phase.MAIL)
     assert not (await check.run(e.ctx, Phase.HEADER)).hit
     assert [(c["i"], c["h"]) for c in calls] == [(RELAY_IP, RELAY)]

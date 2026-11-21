@@ -146,7 +146,21 @@ async def test_timeout_is_temperror(etc_dir: Path, fake_clock: FakeClock, pool: 
         release.set()
 
 
-async def test_nothing_prefetched_is_neutral(etc_dir: Path, fake_clock: FakeClock,
-                                             pool: CheckPool) -> None:
+async def test_run_starts_the_evaluation_when_not_prefetched(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review I6: off in the default policy (no prefetch at MAIL), on for the recipient."""
+    fake_result(monkeypatch, "fail")
     e = env(etc_dir, fake_clock, pool)
+    r = await SpfCheck().run(e.ctx, Phase.HEADER)
+    assert r.hit and r.reason == "SPF fail for example.com"
+
+
+async def test_no_originating_address_is_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                                 pool: CheckPool,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_result(monkeypatch, "fail")
+    e = env(etc_dir, fake_clock, pool)
+    e.session.relay = True  # a relayed message whose origin could not be read
     assert await SpfCheck().run(e.ctx, Phase.HEADER) == NEUTRAL
+    assert e.txn.auth.spf is None

@@ -240,7 +240,33 @@ async def test_rwl_not_listed_and_no_lookups(etc_dir: Path, fake_clock: FakeCloc
     res = await check.run(env.ctx, Phase.HEADER)
     assert res.bonus == 0 and not res.hit
     assert await rwl_trust(env.ctx) is None
-    assert await rwl_trust(make(etc_dir, fake_clock).ctx) is None  # prefetch never ran
+    assert await rwl_trust(make(etc_dir, fake_clock).ctx) is None  # started late: not listed
+
+
+# --- review I6: a check off in the default policy and on for the recipient -----------------
+
+async def test_dnsbl_run_starts_the_lookups_when_not_prefetched(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make(etc_dir, fake_clock, {(f"{REV}.{ZEN}", "A"): ["127.0.0.2"]})
+    res = await DnsblCheck().run(env.ctx, Phase.HEADER)
+    assert res.hit and res.reason == f"listed in {ZEN}"
+
+
+async def test_rwl_run_and_trust_start_the_lookups_when_not_prefetched(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    records = {(f"{REV}.list.dnswl.org", "A"): ["127.0.5.2"]}
+    env = make(etc_dir, fake_clock, records)
+    assert (await RwlCheck().run(env.ctx, Phase.HEADER)).bonus == -10
+    assert await rwl_trust(make(etc_dir, fake_clock, records).ctx) == 2  # greylisting at RCPT
+
+
+async def test_rwl_trust_starts_no_lookup_when_rwl_is_off_for_the_recipient(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make(etc_dir, fake_clock, {(f"{REV}.list.dnswl.org", "A"): ["127.0.5.2"]},
+               policy={"checks.rwl.mode": "off"})
+    assert await rwl_trust(env.ctx) is None
+    await asyncio.sleep(0.01)
+    assert env.dns.calls == []
 
 
 async def test_rwl_query_limit_code_is_error(etc_dir: Path, fake_clock: FakeClock) -> None:

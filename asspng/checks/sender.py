@@ -45,7 +45,13 @@ class SenderDomainCheck:
     exempt = frozenset({"trusted", "authenticated"})
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
-        if trigger is not Phase.MAIL or ctx.services is None or ctx.lookups is None:
+        if trigger is Phase.MAIL:
+            self._start(ctx)
+
+    @staticmethod
+    def _start(ctx: CheckContext) -> None:
+        """Start the MX, A and AAAA queries, unless they are running or done already."""
+        if ctx.services is None or ctx.lookups is None:
             return
         domain = _domain(ctx)
         if domain is None or not _known_tld(ctx, domain):
@@ -60,6 +66,7 @@ class SenderDomainCheck:
             return NEUTRAL
         if not _known_tld(ctx, domain):
             return self._hit(ctx, "invalid_tld", f"sender domain {domain} has an unknown TLD")
+        self._start(ctx)  # off by default, on for this recipient: not prefetched (review I6)
         number = ctx.txn.number
         timeout_s = cast(int, ctx.setting("checks.sender_domain.timeout_ms")) / 1000
         answers = await self._collect(ctx, [f"t{number}:{k}" for k in ("mx", "a", "aaaa")],

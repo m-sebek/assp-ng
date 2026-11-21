@@ -35,9 +35,12 @@ class SpfCheck:
     exempt = frozenset({"trusted", "authenticated"})
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
-        relay = ctx.session.relay
-        if trigger is not (Phase.HEADER if relay else Phase.MAIL):
-            return
+        if trigger is (Phase.HEADER if ctx.session.relay else Phase.MAIL):
+            self._start(ctx)
+
+    @staticmethod
+    def _start(ctx: CheckContext) -> None:
+        """Start the evaluation, unless it is running or done already."""
         if ctx.services is None or ctx.lookups is None or ctx.txn is None:
             return
         origin = ip_for(ctx)
@@ -47,7 +50,7 @@ class SpfCheck:
         address = f"{sender.local}@{sender.domain}" if sender is not None else ""
         pool = ctx.services.pool
         ip = str(origin)
-        helo = "" if relay else ctx.session.helo or ""
+        helo = "" if ctx.session.relay else ctx.session.helo or ""
         timeout_s = cast(int, ctx.setting("checks.spf.timeout_ms")) / 1000
         ctx.lookups.start(
             f"t{ctx.txn.number}:spf",
@@ -56,6 +59,9 @@ class SpfCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None:
             return NEUTRAL
+        # Off in the default policy but on for this recipient: the prefetch at MAIL (which
+        # sees the default policy) did not start it (review I6).
+        self._start(ctx)
         try:
             found = await ctx.lookups.get(f"t{ctx.txn.number}:spf")
         except Exception:
