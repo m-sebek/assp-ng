@@ -289,18 +289,18 @@ async def test_slow_dns_does_not_stall_other_sessions(
     async with proxy.dialog() as a, proxy.dialog() as b:
         assert await envelope(a, helo, sender) == OK
         assert (await a.send("DATA")).code == 354
-        started = time.monotonic()
         await a.send_raw(signed(sender) + b".\r\n")
-        await asyncio.sleep(0.3)  # session A's checks are waiting for DNS
+        a_reply = asyncio.ensure_future(a.reply(timeout=30.0))  # A's checks start waiting
+        await asyncio.sleep(0.3)
+        assert not a_reply.done()
         await b.expect_banner()
         asked = time.monotonic()
         assert (await b.send("EHLO other.example", timeout=1.0)).code == 250
-        answered = time.monotonic()
-        assert answered - asked < 1.0
-        reply = await a.reply(timeout=30.0)
-        took = time.monotonic() - started
+        assert time.monotonic() - asked < 1.0
+        # Review M4: B was served while A was provably still waiting for its checks
+        assert not a_reply.done()
+        reply = await a_reply
     assert reply == QUEUED  # the DNS-based checks timed out, which is neutral
-    assert took > answered - started  # B was served while A's checks were still waiting
     await proxy.wait_sessions()
     [record] = [r for r in proxy.maillog if r.txn is not None]  # A's message
     assert record.result == "accepted"
