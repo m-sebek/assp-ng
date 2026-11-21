@@ -173,6 +173,17 @@ assp-ng config set testmode true
 assp-ng config show testmode
 ```
 
+Test mode, and the `monitor` and `test` modes of a single check, still add the check's IP
+score to the sending network, so a network can still end up in the penalty box. An IP score
+decays `penalty_box.score_ttl` (3 hours, as ASSP v1's `BlackExpiration`) after the network's
+last offence. To defuse a check completely, set its `ip_score` (and any `ip_score_<outcome>`)
+to 0 as well as its mode, for example in `default.toml`:
+
+```
+checks.same_subject.mode = "monitor"
+checks.same_subject.ip_score = 0
+```
+
 Register your local domains:
 
 ```
@@ -192,7 +203,10 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
   (concurrent connections and connections per minute) and never collect IP score. This does
   **not** allow relaying.
 - `relay-networks.txt`: mail servers that relay mail to you for others, such as your backup
-  MX or a provider's forwarding hosts. For their mail ASSP-NG reads the originating address
+  MX or a provider's forwarding hosts. List every host that forwards mail to you here: mail
+  forwarded by an unlisted host fails SPF, and each such message adds SPF's IP score to the
+  forwarder's network until the penalty box refuses it. For their mail ASSP-NG reads the
+  originating address
   from the `Received` fields, top-down from the one the relay added: hops from loopback (a
   content filter on the relay) or from the relay networks are passed over, and the first
   other sending address is the origin. It is read from a field the relay wrote, in the place

@@ -144,9 +144,10 @@ _count("penalty_box.threshold", 50,
        "IP score at which a client network is put into the penalty box.", minimum=1)
 _count("penalty_box.score_cap", 100,
        "Highest score an IP can accumulate.", minimum=1)
-_add("penalty_box.score_ttl", "duration", "24h",
-     "Time after which an IP score decays to zero without new offences; a duration such as "
-     "30m, 24h or 7d (a bare number is seconds).", minimum=1)
+_add("penalty_box.score_ttl", "duration", "3h",
+     "Time after which an IP score decays to zero without new offences (the default is ASSP "
+     "v1's BlackExpiration of 180 minutes); a duration such as 30m, 3h or 7d (a bare number "
+     "is seconds).", minimum=1)
 _add("penalty_box.ladder", "list[duration]", ["24h", "7d", "30d"],
      "Ban durations for the first, second and later offences of the same client; a list "
      "of durations such as [\"24h\", \"7d\", \"30d\"] (a bare number is seconds). The last "

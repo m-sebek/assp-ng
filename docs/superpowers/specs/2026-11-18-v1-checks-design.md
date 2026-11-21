@@ -577,7 +577,15 @@ the check is neutral.
 - **SameSubject counts as v1 did:** any six messages with the same subject within an hour, from
   any senders, mark the subject for a year. Order confirmations with identical subjects from a
   shop to several local users can hit it. Mitigations: the skip file, 2b's whitelist, and the
-  admin can lower the mode to `monitor`. Kept because the user's v1 ran with it.
+  admin can lower the mode to `monitor`. `monitor` and `test` (like test mode) still add the
+  IP score (core 5.2), so the admin also sets `checks.same_subject.ip_score` to 0 to keep the
+  shop's server out of the penalty box. Kept because the user's v1 ran with it.
+- **IP scores add up across messages.** Every check's IP score at the v1 valence goes to the
+  penalty box, also in `monitor` and `test` mode. With `penalty_box.score_ttl` at v1's
+  `BlackExpiration` of 3 hours (user, 2026-11-21) a correspondent with imperfect hygiene (a
+  generic PTR, SPF `?all`) is boxed only for a burst of messages, not over days; the
+  per-check IP scores stay as in v1. Forwarding hosts belong in `relay-networks.txt`,
+  otherwise each forwarded message's SPF failure adds IP score to the forwarder.
 - **DNSBL in block mode** rejects on a single listing in a weight-1 zone, as v1 did. A zone
   that starts listing everything (it has happened) would block all mail; the return-code checks
   and `dnsbl-error` catch the known cases, not a rogue zone.
@@ -605,3 +613,5 @@ the check is neutral.
 | DMARC fail scores 30 / 15 / 0 for reject / quarantine / none (my call) | With SPF fail a spoof reaches the limit; forwarded mail with intact DKIM still passes |
 | RWL bonuses 0 / −5 / −10 / −15, medium and high skip greylisting (my call) | v1 had no RWL score; DNSWL trust levels map naturally |
 | Postfix assistant removes postgrey and Postfix DNSBL with 2a; rspamd after 2b (my call) | Remove only what the installed ASSP-NG replaces (decisions doc 10) |
+| SPF `temperror` (also pool busy and timeout) and DKIM results that are all `temperror` are neutral; DMARC and `local_spoof` never fail without definitive evidence (ruling R27, final review) | Our own DNS trouble or a full pool must never score, penalty-box or reject (anti-goal 1) |
+| `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |

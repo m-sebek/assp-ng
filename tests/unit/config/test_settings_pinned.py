@@ -40,7 +40,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("limits.user.recipients_per_hour", 1000, U),
     ("penalty_box.threshold", 50, S),
     ("penalty_box.score_cap", 100, S),
-    ("penalty_box.score_ttl", '24h', S),
+    ("penalty_box.score_ttl", '3h', S),  # v1 BlackExpiration 180 min (user, 2026-11-21)
     ("penalty_box.ladder", ['24h', '7d', '30d'], S),
     ("penalty_box.history", '90d', S),
     ("abuse.protocol_error_ip_score", 10, S),
@@ -256,3 +256,10 @@ PINNED: list[tuple[str, object, Level]] = [
 def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     setting = REGISTRY.get(key)
     assert (setting.default, setting.level) == (default, level)
+
+
+def test_ip_scores_expire_after_three_hours_as_in_v1() -> None:
+    """Review C2, the user's ruling (2026-11-21): v1's BlackExpiration of 180 minutes, so
+    occasional imperfect correspondents do not add up to the penalty box over days."""
+    key = "penalty_box.score_ttl"
+    assert REGISTRY.coerce(key, REGISTRY.get(key).default) == 3 * 3600

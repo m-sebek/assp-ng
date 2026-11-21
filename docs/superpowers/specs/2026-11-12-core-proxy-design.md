@@ -455,7 +455,8 @@ All IP-based state is keyed by network: IPv4 `/32`, IPv6 `/64` (both configurabl
 Per network key:
 
 - **Score record** `pb:<net>`: score, last reason, hit count, first and last hit time. The record
-  expires `penalty_box.score_ttl` (24 h) after the last hit. The score is capped at
+  expires `penalty_box.score_ttl` (24 h; 3 h since subproject 2a, as v1's `BlackExpiration`)
+  after the last hit. The score is capped at
   `penalty_box.score_cap` (100).
 - When the score reaches `penalty_box.threshold` (50), a **block** `pb:block:<net>` is created and
   the score record is cleared.

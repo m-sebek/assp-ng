@@ -43,7 +43,7 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `limits.user.recipients_per_hour` | int | `1000` | sender | Maximum recipients one authenticated user may address per hour. Allowed: at least 1. |
 | `penalty_box.threshold` | int | `50` | system | IP score at which a client network is put into the penalty box. Allowed: at least 1. |
 | `penalty_box.score_cap` | int | `100` | system | Highest score an IP can accumulate. Allowed: at least 1. |
-| `penalty_box.score_ttl` | duration | `"24h"` | system | Time after which an IP score decays to zero without new offences; a duration such as 30m, 24h or 7d (a bare number is seconds). Allowed: at least 1. |
+| `penalty_box.score_ttl` | duration | `"3h"` | system | Time after which an IP score decays to zero without new offences (the default is ASSP v1's BlackExpiration of 180 minutes); a duration such as 30m, 3h or 7d (a bare number is seconds). Allowed: at least 1. |
 | `penalty_box.ladder` | list[duration] | `["24h", "7d", "30d"]` | system | Ban durations for the first, second and later offences of the same client; a list of durations such as ["24h", "7d", "30d"] (a bare number is seconds). The last one repeats for further offences. Allowed: at least 1; not empty. |
 | `penalty_box.history` | duration | `"90d"` | system | How long past offences are remembered when choosing the next ban duration; a duration such as 30d or 90d (a bare number is seconds). Allowed: at least 1. |
 | `abuse.protocol_error_ip_score` | int | `10` | system | Score added to the client IP when a session exceeds its protocol error limit; 0 adds nothing. Allowed: at least 0. |
