@@ -158,6 +158,8 @@ class Session:
         self._backend: Backend | None = None
         self._ptr: PtrResult | None = None
         self._txn: TransactionInfo | None = None
+        # The check fields of the last ended transaction, for the session record.
+        self._last_txn_log: dict[str, str] = {}
         self._txn_count = 0  # transactions opened in this session
         # Set once a per-message maillog record was written: no session record then.
         self._txn_logged = False
@@ -546,6 +548,7 @@ class Session:
         """End the current transaction, if any, and cancel its lookups."""
         if self._txn is not None:
             self._lookups.cancel(f"t{self._txn.number}:")
+            self._last_txn_log = self._txn.log
         self._txn = None
 
     # --- I/O helpers ----------------------------------------------------------------------
@@ -696,11 +699,14 @@ class Session:
                 self._abort_client()
 
     def _write_session_record(self) -> None:
+        """The record of a session without a message. It carries the check fields of its
+        last transaction, so a greylisted attempt logs ``grey=new`` or ``grey=early``."""
+        log = self._txn.log if self._txn is not None else self._last_txn_log
         try:
             self._deps.maillog(session_record(
                 self._info, self._ptr, instance=self._text("instance"),
                 result=self._final_result(), mta=self._last_mta, started=self._started,
-                now=self._deps.clock()))
+                now=self._deps.clock(), extra=log))
         except Exception as exc:
             _log.warning("s=%s cannot write the session record: %s", self.id,
                          type(exc).__name__)

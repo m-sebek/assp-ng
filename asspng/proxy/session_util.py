@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime
 
 from asspng.checks.base import SessionInfo, TransactionInfo
@@ -92,8 +92,10 @@ def session_record(
     mta: str,
     started: float,
     now: float,
+    extra: Mapping[str, str] | None = None,
 ) -> MaillogRecord:
-    """The maillog record of a session that wrote no per-message record."""
+    """The maillog record of a session that wrote no per-message record; ``extra`` are the
+    check fields of its last transaction (a greylisted attempt's ``grey=``)."""
     return MaillogRecord(
         ts=datetime.fromtimestamp(now).astimezone(),
         instance=instance,
@@ -112,6 +114,7 @@ def session_record(
         result=result,
         mta=mta,
         duration_s=max(0.0, now - started),
+        extra=dict(extra or {}),
     )
 
 

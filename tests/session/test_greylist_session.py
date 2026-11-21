@@ -93,6 +93,29 @@ async def test_retry_after_the_embargo_is_accepted(
         assert await c.send("RCPT TO:<bob@example.com>") == OK
 
 
+async def test_a_greylisted_session_logs_the_grey_field(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    # No message reached DATA, so the session record carries the transaction's grey= field;
+    # also after RSET ended the transaction.
+    proxy = await start(proxy_with, etc_dir, FakeBackend())
+    async with proxy.dialog() as c:
+        await mail(c)
+        assert await c.send("RCPT TO:<bob@example.com>") == LATER
+        assert (await c.send("QUIT")).code == 221
+    async with proxy.dialog() as c:
+        await mail(c)
+        assert await c.send("RCPT TO:<bob@example.com>") == LATER
+        assert (await c.send("RSET")).code == 250
+        assert (await c.send("QUIT")).code == 221
+    async with proxy.dialog() as c:  # no transaction: no grey= field
+        await c.expect_banner()
+        assert (await c.send("QUIT")).code == 221
+    await proxy.wait_sessions()
+    assert [(r.txn, r.result, r.extra) for r in proxy.maillog] == [
+        (None, "quit", {"grey": "new"}), (None, "quit", {"grey": "early"}),
+        (None, "quit", {})]
+
+
 async def pass_key(proxy: Proxy) -> str:
     """Make the triplet of bob's mail a passed key."""
     key = greylist_key(parse_ip(PUBLIC_PEER[0]), "alice@remote.example", "bob@example.com",
