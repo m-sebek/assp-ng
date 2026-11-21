@@ -1411,6 +1411,27 @@ def test_remove_restrictions_edits_the_value(before: str, after: str, notes: lis
     assert remove_restrictions(before) == (after, notes)
 
 
+def test_restriction_names_are_case_insensitive() -> None:
+    """Review M2 (Task 27 deferred minor): Postfix restriction names ignore case."""
+    before = ("smtpd_recipient_restrictions = permit_mynetworks, "
+              "REJECT_RBL_CLIENT zen.spamhaus.org, Reject_Rhsbl_Sender dbl.example.net, "
+              "Check_Policy_Service inet:127.0.0.1:10023, reject_unauth_destination\n")
+    assert remove_restrictions(before) == (
+        "smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination\n",
+        ["smtpd_recipient_restrictions: REJECT_RBL_CLIENT zen.spamhaus.org",
+         "smtpd_recipient_restrictions: Reject_Rhsbl_Sender dbl.example.net",
+         "smtpd_recipient_restrictions: Check_Policy_Service inet:127.0.0.1:10023"])
+
+
+def test_detect_finds_upper_case_dnsbl_and_postgrey(plain: Setup) -> None:
+    state = plain.state()
+    assert not {"dnsbl", "postgrey"} & set(kinds(detect(state, FEATURES)))
+    state.main["smtpd_recipient_restrictions"] = (
+        "permit_mynetworks, REJECT_RBL_CLIENT zen.spamhaus.org, "
+        "Check_Policy_Service inet:127.0.0.1:10023")
+    assert {"dnsbl", "postgrey"} <= set(kinds(detect(state, FEATURES)))
+
+
 def test_remove_restrictions_leaves_everything_else_untouched() -> None:
     text = ("# reject_rbl_client zen.example.net, check_policy_service inet:127.0.0.1:10023\n"
             "myhostname = mail.example.org\n"

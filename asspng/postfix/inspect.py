@@ -270,11 +270,13 @@ def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
         extra = " with DNSBL settings" if "postscreen_dnsbl_sites" in main else ""
         add("postscreen", f"postscreen{extra}", "connection limits, DNSBL", {"dnsbl"})
     restrictions = {k: main[k] for k in _RESTRICTIONS if k in main}
-    dnsbl = [k for k, v in restrictions.items() if re.search(r"reject_(rbl_client|rhsbl_)", v)]
+    # restriction names ignore case in Postfix (review M2); targets and zones keep theirs
+    dnsbl = [k for k, v in restrictions.items()
+             if re.search(r"reject_(rbl_client|rhsbl_)", v, re.IGNORECASE)]
     if dnsbl:
         add("dnsbl", "reject_rbl_client/reject_rhsbl_* in " + ", ".join(dnsbl),
             "DNSBL check", {"dnsbl"})
-    grey = [v for v in restrictions.values() if "check_policy_service" in v
+    grey = [v for v in restrictions.values() if "check_policy_service" in v.lower()
             and re.search(r"10023|postgrey", v)]
     if grey:
         add("postgrey", "postgrey policy service (port 10023 or postgrey socket) in "
