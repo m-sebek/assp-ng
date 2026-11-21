@@ -1,0 +1,342 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""End to end (spec 8): sessions with every check in its default mode, the shipped regex
+files and one fake DNS for the core resolver, pyspf and dkimpy.
+
+The harness keeps the DNS-dependent checks off (ruling R13); these tests set every
+``checks.<name>.mode`` back to its registry default in their own default policy layer (and
+the SYSTEM-level modes in their system values). Greylisting is therefore on: a test about
+something else first goes through a greylist round on the fake clock (``greylist_round``).
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+import shutil
+import time
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+
+import pytest
+
+import asspng
+from asspng.config.registry import Level, parse_duration
+from asspng.config.settings import REGISTRY
+from asspng.domains.index import DomainEntry, DomainIndex
+from asspng.net.dns import PtrResult
+from asspng.smtp.replies import Reply
+from tests.conftest import FakeClock
+from tests.session.conftest import HOSTNAME, FakeBackend, Proxy, StartProxy
+from tests.support.dkim_keys import rsa_key, sign
+from tests.support.fake_dns import FakeDns, FakePtrResolver
+from tests.support.smtp_client import SmtpDialog
+
+LOCAL = "example.com"
+BANK = "bank.example.net"  # SPF, a DKIM key and DMARC p=reject
+OTHER = "sender.example.org"  # an ordinary sender domain: an MX, nothing else
+SELECTOR = "sel"
+BANK_PEER = ("1.2.3.4", 40000)  # the bank's outgoing server, in its SPF record
+OTHER_PEER = ("5.6.7.8", 40000)  # any other client
+LISTED_PEER = ("9.8.7.6", 40000)  # listed by Spamhaus
+NAMES = {"1.2.3.4": "mail.bank.example.net", "5.6.7.8": "mx.sender.example.org",
+         "9.8.7.6": "mx.listed.example.org"}
+RCPT = "bob@example.com"
+EMBARGO_S = parse_duration(str(REGISTRY.get("greylist.embargo").default))
+
+OK = Reply.of(250, "2.0.0 Ok")
+QUEUED = Reply.of(250, "2.0.0 Ok: queued as FAKE1")
+LATER = Reply.of(451, "4.7.1 Please try again later")
+REJECTED = Reply.of(554, "5.7.1 Rejected by policy")
+
+
+def default_modes(system: bool) -> dict[str, object]:
+    """The registry's ``checks.<name>.mode`` settings at their defaults: the SYSTEM-level
+    ones, or the policy-level ones (recipient and sender)."""
+    found: dict[str, object] = {}
+    for setting in REGISTRY.all():
+        parts = setting.key.split(".")
+        if len(parts) != 3 or parts[0] != "checks" or parts[2] != "mode":
+            continue
+        if (setting.level is Level.SYSTEM) == system:
+            found[setting.key] = setting.default
+    return found
+
+
+@functools.cache
+def bank_key() -> tuple[bytes, bytes]:
+    """The bank's DKIM private key and its TXT record (generated once)."""
+    return rsa_key(1024)
+
+
+def records() -> dict[tuple[str, str], list[str]]:
+    _, txt = bank_key()
+    return {
+        (BANK, "MX"): [f"10 mail.{BANK}"],
+        (f"mail.{BANK}", "A"): [BANK_PEER[0]],
+        (BANK, "TXT"): [f"v=spf1 ip4:{BANK_PEER[0]} -all"],
+        (f"{SELECTOR}._domainkey.{BANK}", "TXT"): [txt.decode("ascii")],
+        (f"_dmarc.{BANK}", "TXT"): ["v=DMARC1; p=reject"],
+        (OTHER, "MX"): [f"10 mx.{OTHER}"],
+        (LOCAL, "MX"): [f"10 mx.{LOCAL}"],
+        ("6.7.8.9.zen.spamhaus.org", "A"): ["127.0.0.2"],  # LISTED_PEER
+    }
+
+
+def local() -> DomainIndex:
+    return DomainIndex([DomainEntry(LOCAL, False)])
+
+
+def layer(etc_dir: Path, kind: str, name: str, text: str) -> None:
+    (etc_dir / kind).mkdir(exist_ok=True)
+    (etc_dir / kind / f"{name}.toml").write_text(text, encoding="utf-8")
+
+
+Start = Callable[..., Awaitable[Proxy]]
+
+
+@pytest.fixture
+def start(proxy_with: StartProxy, etc_dir: Path, fake_clock: FakeClock) -> Start:
+    """``await start(peer, **kwargs)``: a proxy with every check in its default mode, the
+    shipped regex files, the fake clock and fake DNS (``dns`` replaces the records)."""
+    shutil.copytree(Path(asspng.__file__).parent / "data" / "regex", etc_dir / "regex")
+
+    async def run(peer: tuple[str, int], *, config: dict[str, object] | None = None,
+                  default_layer: dict[str, object] | None = None,
+                  dns: FakeDns | None = None, **kwargs: object) -> Proxy:
+        resolver = FakePtrResolver({ip: PtrResult(name, False) for ip, name in NAMES.items()})
+        proxy = await proxy_with(
+            FakeBackend(), peer=peer, domains=local, resolver=resolver,
+            clock=fake_clock.now, dns=dns or FakeDns(records()),
+            config={**default_modes(True), **(config or {})},
+            default_layer={**default_modes(False), **(default_layer or {})}, **kwargs)
+        policies = proxy.deps.policies
+        recipient, sender = policies.default_policy(), policies.for_sender("anyone")
+        for key, mode in default_modes(False).items():
+            level = REGISTRY.get(key).level
+            assert (recipient if level is Level.RECIPIENT else sender).values[key] == mode
+        for key, mode in default_modes(True).items():
+            assert proxy.deps.config.get(key) == mode
+        return proxy
+
+    return run
+
+
+async def envelope(c: SmtpDialog, helo: str, sender: str, rcpt: str = RCPT) -> Reply:
+    """Banner, EHLO and MAIL; the reply to RCPT."""
+    await c.expect_banner()
+    assert (await c.send(f"EHLO {helo}")).code == 250
+    assert await c.send(f"MAIL FROM:<{sender}>") == OK
+    return await c.send(f"RCPT TO:<{rcpt}>")
+
+
+async def greylist_round(proxy: Proxy, clock: FakeClock, helo: str, sender: str,
+                         rcpt: str = RCPT) -> None:
+    """The first attempt of the triplet is greylisted; then the embargo passes."""
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender, rcpt) == LATER
+        assert (await c.send("QUIT")).code == 221
+    clock.advance(EMBARGO_S + 1)
+
+
+async def deliver(proxy: Proxy, helo: str, sender: str, message: bytes) -> Reply:
+    """One message to ``RCPT`` after a passed greylist round; the reply to its data."""
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender) == OK
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(message + b".\r\n")
+        return await c.reply(timeout=10.0)
+
+
+def plain(sender: str, subject: str = "Your monthly statement") -> bytes:
+    return (f"From: {sender}\r\nTo: {RCPT}\r\nSubject: {subject}\r\n"
+            "Date: Thu, 19 Nov 2026 10:00:00 +0100\r\n"
+            f"Message-ID: <1@{sender.rpartition('@')[2]}>\r\n\r\n"
+            "Hello Bob,\r\n\r\nyour statement for November is ready.\r\n").encode("ascii")
+
+
+def signed(sender: str) -> bytes:
+    key, _ = bank_key()
+    return sign(plain(sender), BANK, SELECTOR, key)
+
+
+def header_of(wire: bytes) -> list[bytes]:
+    """The unfolded header fields of a delivered message."""
+    head = wire.split(b"\r\n\r\n", 1)[0]
+    return head.replace(b"\r\n\t", b" ").replace(b"\r\n ", b" ").split(b"\r\n")
+
+
+async def test_clean_signed_message_is_delivered_with_authentication_results(
+        start: Start, fake_clock: FakeClock) -> None:
+    proxy = await start(BANK_PEER)
+    helo, sender = f"mail.{BANK}", f"statements@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    assert await deliver(proxy, helo, sender, signed(sender)) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+    fields = header_of(wire)
+    assert (f"Authentication-Results: {HOSTNAME}; spf=pass smtp.mailfrom={sender}; "
+            f"dkim=pass header.d={BANK} header.s={SELECTOR}; "
+            f"dmarc=pass (p=reject) header.from={BANK}").encode() in fields
+    assert b"X-ASSP-NG-Score: -10 (spf=-5; dkim=-5)" in fields  # the bonuses only
+    assert not any(f.startswith((b"X-ASSP-NG-Warning", b"X-ASSP-NG-Test")) for f in fields)
+    record = proxy.maillog[-1]
+    assert record.result == "accepted"
+    assert record.extra == {"spf": "pass", "dkim": f"pass({BANK})", "dmarc": "pass(reject)",
+                            "grey": "passed"}
+    assert proxy.check_errors == []
+
+
+async def test_spoofed_local_sender_is_scored(start: Start, fake_clock: FakeClock) -> None:
+    proxy = await start(OTHER_PEER)
+    helo, sender = f"mx.{OTHER}", f"carol@{LOCAL}"  # example.com publishes no SPF
+    await greylist_round(proxy, fake_clock, helo, sender)
+    assert await deliver(proxy, helo, sender, plain(sender, "Lunch")) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+    assert b"X-ASSP-NG-Score: 20 (local_spoof=20)" in header_of(wire)
+    assert (await proxy.box.status("5.6.7.8/32")).score == 20  # its IP score
+    assert proxy.check_errors == []
+
+
+async def test_dnsbl_listed_client_is_rejected_after_data(
+        start: Start, fake_clock: FakeClock) -> None:
+    proxy = await start(LISTED_PEER)
+    helo, sender = f"mx.{OTHER}", f"alice@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    assert await deliver(proxy, helo, sender, plain(sender, "Offer")) == REJECTED
+    await proxy.wait_sessions()
+    assert proxy.fake.messages == []  # type: ignore[attr-defined]
+    record = proxy.maillog[-1]
+    assert record.result == "rejected" and record.extra["dnsbl"] == "zen.spamhaus.org"
+    assert (await proxy.box.status("9.8.7.6/32")).blocked_until is not None
+    assert proxy.check_errors == []
+
+
+async def test_forged_helo_is_rejected_at_mail(start: Start) -> None:
+    proxy = await start(OTHER_PEER)
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        assert (await c.send(f"EHLO {LOCAL}")).code == 250
+        assert await c.send(f"MAIL FROM:<alice@{OTHER}>") == Reply.of(
+            554, "5.7.1 Forged HELO")
+    await proxy.wait_sessions()
+    assert (await proxy.box.status("5.6.7.8/32")).blocked_until is not None  # IP score 150
+    assert proxy.check_errors == []
+
+
+async def test_first_attempt_is_greylisted_and_retry_passes(
+        start: Start, fake_clock: FakeClock) -> None:
+    proxy = await start(BANK_PEER)
+    helo, sender = f"mail.{BANK}", f"statements@{BANK}"
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender) == LATER
+        assert (await c.send("QUIT")).code == 221
+    fake_clock.advance(EMBARGO_S - 10)
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender) == LATER  # still within the embargo
+        assert (await c.send("QUIT")).code == 221
+    fake_clock.advance(11)
+    assert await deliver(proxy, helo, sender, signed(sender)) == QUEUED
+    await proxy.wait_sessions()
+    # the two sessions without a message, then the message
+    assert sorted((r.result, r.extra["grey"]) for r in proxy.maillog) == [
+        ("accepted", "passed"), ("quit", "early"), ("quit", "new")]
+    assert len(proxy.fake.messages) == 1  # type: ignore[attr-defined]
+    assert proxy.check_errors == []
+
+
+async def test_mail_loop_is_rejected(start: Start, fake_clock: FakeClock) -> None:
+    proxy = await start(OTHER_PEER)
+    helo, sender = f"mx.{OTHER}", f"alice@{OTHER}"
+    hop = (f"Received: from mx.{OTHER} (mx.{OTHER} [5.6.7.8])\r\n"
+           f"\tby {HOSTNAME} with ESMTP id LOOP; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+    await greylist_round(proxy, fake_clock, helo, sender)
+    reply = await deliver(proxy, helo, sender, hop * 10 + plain(sender, "Again"))
+    assert reply == Reply.of(554, "5.4.6 Routing loop detected")
+    await proxy.wait_sessions()
+    assert proxy.fake.messages == []  # type: ignore[attr-defined]
+    assert proxy.check_errors == []
+
+
+async def test_dmarc_policy_action_rejects_spoofed_bank(
+        start: Start, etc_dir: Path, fake_clock: FakeClock) -> None:
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    proxy = await start(OTHER_PEER)
+    helo, sender = f"mx.{OTHER}", f"service@{BANK}"  # not the bank's server, no signature
+    await greylist_round(proxy, fake_clock, helo, sender)
+    assert await deliver(proxy, helo, sender, plain(sender)) == Reply.of(
+        550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+    await proxy.wait_sessions()
+    assert proxy.fake.messages == []  # type: ignore[attr-defined]
+    assert proxy.maillog[-1].extra["dmarc"] == "fail(reject)"
+    assert proxy.maillog[-1].extra["spf"] == "fail"
+    assert proxy.check_errors == []
+
+
+async def test_slow_dns_does_not_stall_other_sessions(
+        start: Start, fake_clock: FakeClock) -> None:
+    # Every query (core resolver, pyspf, dkimpy) takes 5 s and one pool thread serves the
+    # blocking work. For the runtime the HEADER checks that wait for DNS give up after
+    # 500 ms instead of 3-5 s; rwl (3 s) and greylist (1 s) keep their defaults, so the
+    # greylist round shows that a slow allowlist does not switch greylisting off.
+    lowered = {f"checks.{name}.timeout_ms": 500
+               for name in ("sender_domain", "spf", "dkim", "dmarc", "dnsbl")}
+    proxy = await start(BANK_PEER, dns=FakeDns(records(), delay_s=5.0),
+                        config={"pool.threads": 1}, default_layer=lowered)
+    helo, sender = f"mail.{BANK}", f"statements@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    async with proxy.dialog() as a, proxy.dialog() as b:
+        assert await envelope(a, helo, sender) == OK
+        assert (await a.send("DATA")).code == 354
+        started = time.monotonic()
+        await a.send_raw(signed(sender) + b".\r\n")
+        await asyncio.sleep(0.3)  # session A's checks are waiting for DNS
+        await b.expect_banner()
+        asked = time.monotonic()
+        assert (await b.send("EHLO other.example", timeout=1.0)).code == 250
+        answered = time.monotonic()
+        assert answered - asked < 1.0
+        reply = await a.reply(timeout=30.0)
+        took = time.monotonic() - started
+    assert reply == QUEUED  # the DNS-based checks timed out, which is neutral
+    assert took > answered - started  # B was served while A's checks were still waiting
+    await proxy.wait_sessions()
+    [record] = [r for r in proxy.maillog if r.txn is not None]  # A's message
+    assert record.result == "accepted"
+    assert record.extra["spf"] == "temperror" and record.extra["grey"] == "passed"
+    assert "dmarc" not in record.extra  # its _dmarc query never came back
+    assert proxy.check_errors  # the checks that waited for DNS until the engine's timeout
+    assert all(isinstance(exc, TimeoutError) for _, exc in proxy.check_errors)
+
+
+async def test_testmode_domain_logs_would_reject_for_new_checks(
+        start: Start, etc_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # The domain is in test mode; DMARC (which has no block mode) is in its own test mode.
+    layer(etc_dir, "domain.d", LOCAL,
+          'testmode = true\ndmarc.action = "policy"\nchecks.dmarc.mode = "test"\n')
+    caplog.set_level(logging.INFO, logger="asspng.checks")
+    trap = f"trap@{LOCAL}"
+    proxy = await start(LISTED_PEER, config={"spamtrap.addresses": [trap]})
+    helo, sender = f"mx.{OTHER}", f"service@{BANK}"
+    hop = (f"Received: from mx.{OTHER} (mx.{OTHER} [9.8.7.6])\r\n"
+           f"\tby {HOSTNAME} with ESMTP id LOOP; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender) == OK  # greylisted only in the log
+        assert await c.send(f"RCPT TO:<{trap}>") == OK
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(hop * 10 + plain(sender) + b".\r\n")
+        assert await c.reply(timeout=10.0) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+    [test_field] = [f for f in header_of(wire) if f.startswith(b"X-ASSP-NG-Test: ")]
+    expected = ["greylist: greylisted", "spamtrap: spam trap", "greylist: greylisted",
+                "mail_loop: mail loop: 10 Received fields name this host",
+                f"dmarc: DMARC fail for {BANK}, policy reject, action reject",
+                "dnsbl: listed in zen.spamhaus.org"]  # one greylist note per recipient
+    assert test_field.decode() == "X-ASSP-NG-Test: would reject: " + "; ".join(expected)
+    logged = [r.getMessage().split("would reject: ", 1)[1] for r in caplog.records
+              if r.name == "asspng.checks" and "would reject: " in r.getMessage()]
+    assert logged == expected
+    record = proxy.maillog[-1]
+    assert record.result == "accepted-test" and record.extra["grey"] == "new"
+    assert proxy.check_errors == []

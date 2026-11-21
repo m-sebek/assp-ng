@@ -13,9 +13,11 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import Any, cast
 
+import dkim.dnsplug  # type: ignore[import-untyped]
 import pytest
+import spf  # type: ignore[import-untyped]
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Check, CheckContext
@@ -76,7 +78,16 @@ BASE_CONFIG: dict[str, object] = {
     "timeouts.command": 5,
     "timeouts.backend_command": 2,
     "timeouts.ptr": 1,
+    "pool.threads": 2,
+    "pool.queue": 4,
 }
+
+# Ruling R13: the checks that need DNS records (or state shared between tests) are off in the
+# harness's default policy layer; a test turns them on in its own layers.
+HARNESS_OFF: dict[str, object] = {
+    "checks.sender_domain.mode": "off", "checks.spf.mode": "off", "checks.dkim.mode": "off",
+    "checks.local_spoof.mode": "off", "checks.dmarc.mode": "off",
+    "checks.greylist.mode": "off", "checks.same_subject.mode": "off"}
 
 
 class FakeBackend(Backend):
@@ -255,20 +266,23 @@ def public_suffixes() -> PublicSuffixList:
 
 
 @pytest.fixture
-async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]:
+async def proxy_with(etc_dir: Path, tmp_path: Path,
+                     monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[StartProxy]:
     """``await proxy_with(fake_backend, **overrides)`` starts a proxy on 127.0.0.1:0.
 
     ``paths.spool`` is the empty directory ``tmp_path / "spool"``.
 
-    Keyword arguments: ``config`` (SYSTEM values over ``BASE_CONFIG``), ``peer`` (the
-    client address the session sees instead of 127.0.0.1), ``listener`` (field overrides
-    for the listener), ``checks`` (extra checks after the production list of
-    ``default_checks``), ``implicit_tls`` (a ``submissions`` listener, whatever ``listener``
+    Keyword arguments: ``config`` (SYSTEM values over ``BASE_CONFIG``), ``default_layer``
+    (default policy layer values over ``HARNESS_OFF``), ``peer`` (the client address the
+    session sees instead of 127.0.0.1), ``listener`` (field overrides for the listener),
+    ``checks`` (extra checks after the production list of ``default_checks``), ``dns`` (the
+    checks' ``FakeDns``), ``implicit_tls`` (a ``submissions`` listener, whatever ``listener``
     says: the session starts TLS with the ``tls`` store's context) and
     any ``SessionDeps`` field (``resolver``, ``tls``, ``domains``, ``backend_factory``...).
-    Without ``services`` the checks get a ``FakeDns`` without records (every name is
-    NXDOMAIN), a small check pool, the system's public suffix list, the ``domains`` and the
-    session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health events to
+    Without ``services`` the checks get ``dns`` (default: a ``FakeDns`` without records, so
+    every name is NXDOMAIN), which also answers pyspf and dkimpy, a check pool of
+    ``pool.threads`` and ``pool.queue``, the system's public suffix list, the ``domains`` and
+    the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health events to
     ``Proxy.health``.
     """
     servers: list[asyncio.Server] = []
@@ -280,9 +294,11 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         fake_backend: Backend,
         *,
         config: dict[str, object] | None = None,
+        default_layer: dict[str, object] | None = None,
         peer: tuple[str, int] | None = None,
         listener: dict[str, object] | None = None,
         checks: Sequence[Check] = (),
+        dns: FakeDns | None = None,
         implicit_tls: bool = False,
         **overrides: Any,
     ) -> Proxy:
@@ -294,11 +310,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         # Every sender domain is NXDOMAIN with the default FakeDns; keep the sender domain
         # check from scoring the session tests' senders (it has its own unit tests).
         snap = dataclasses.replace(snap, default_layer=MappingProxyType(
-            {**snap.default_layer, "checks.sender_domain.mode": "off",
-             "checks.spf.mode": "off", "checks.dkim.mode": "off",
-             "checks.local_spoof.mode": "off", "checks.dmarc.mode": "off",
-             "checks.greylist.mode": "off",
-             "checks.same_subject.mode": "off"}))
+            {**snap.default_layer, **HARNESS_OFF, **(default_layer or {})}))
         if implicit_tls:  # production: implicit TLS is the submissions listener's
             listener = {**(listener or {}), "kind": ListenerKind.SUBMISSIONS}
         listener_cfg: ListenerConfig = dataclasses.replace(
@@ -318,10 +330,16 @@ async def proxy_with(etc_dir: Path, tmp_path: Path) -> AsyncIterator[StartProxy]
         resolver = overrides.pop("resolver", None) or FakeResolver()
         services = overrides.pop("services", None)
         if services is None:
-            pool = CheckPool(2, 4, on_overflow=lambda: health.record("pool_overflow"))
+            pool = CheckPool(cast(int, snap.system["pool.threads"]),
+                             cast(int, snap.system["pool.queue"]),
+                             on_overflow=lambda: health.record("pool_overflow"))
             pools.append(pool)
+            dns = dns or FakeDns()
+            # pyspf and dkimpy resolve through their own hooks: give them the same records
+            monkeypatch.setattr(spf, "DNSLookup", dns.spf_lookup)
+            monkeypatch.setattr(dkim.dnsplug, "get_txt", dns.dkim_txt)
             services = CheckServices(
-                dns=FakeDns(), pool=pool, psl=public_suffixes(), domains=domains,
+                dns=dns, pool=pool, psl=public_suffixes(), domains=domains,
                 hostname=str(snap.system["hostname"]),
                 listener_addresses=listener_addresses(snap.listeners),
                 alert=lambda event, message: alerts.append((event, message)),
