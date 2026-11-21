@@ -93,10 +93,13 @@ def _plan(state: PostfixState, backends: list[Backend], ports: frozenset[int], d
 def _show(plan: Plan, state: PostfixState) -> None:
     for note in plan.notes:
         print(f"note: {note}")
-    diff = render_diff(state.master_text, plan.master_text_new)
-    if diff:
-        # master.cf may hold undecodable bytes (surrogates); never crash while printing them
-        sys.stdout.write(diff.encode("utf-8", "surrogateescape").decode("utf-8", "replace"))
+    diffs = [render_diff(state.master_text, plan.master_text_new)]
+    if plan.main_text_new is not None:
+        diffs.append(render_diff(state.main_text, plan.main_text_new, "main.cf"))
+    for diff in diffs:
+        if diff:
+            # the files may hold undecodable bytes (surrogates); never crash while printing
+            sys.stdout.write(diff.encode("utf-8", "surrogateescape").decode("utf-8", "replace"))
 
 
 def _mynetworks_note(args: argparse.Namespace, state: PostfixState) -> str | None:
@@ -153,7 +156,7 @@ def cmd_apply(args: argparse.Namespace, deps: Deps) -> int:
     targets, backends, ports = _backends(args, required=True)
     plan = _plan(state, backends, ports, deps, args.drop_overrides)
     _show(plan, state)
-    if plan.master_text_new == state.master_text:
+    if plan.master_text_new == state.master_text and plan.main_text_new is None:
         print("nothing to do")
         return 0
     if not args.yes:
@@ -205,10 +208,10 @@ def add_parser(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]"
     sub = postfix.add_subparsers(dest="postfix_command", required=True, metavar="COMMAND")
     p = sub.add_parser("check", help="report what assp-ng can take over (read-only)")
     p.set_defaults(func=cmd_check)
-    p = sub.add_parser("plan", help="show the master.cf changes as a diff (read-only)")
+    p = sub.add_parser("plan", help="show the master.cf and main.cf changes as a diff (read-only)")
     p.add_argument("--drop-overrides", action="store_true", help=_DROP_HELP)
     p.set_defaults(func=cmd_plan)
-    p = sub.add_parser("apply", help="back up, change master.cf, restart, verify")
+    p = sub.add_parser("apply", help="back up, change master.cf and main.cf, restart, verify")
     p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     p.add_argument("--drop-overrides", action="store_true", help=_DROP_HELP)
     p.set_defaults(func=cmd_apply)

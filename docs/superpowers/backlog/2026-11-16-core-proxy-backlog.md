@@ -223,6 +223,11 @@ Items marked ⚠ touch security or privacy.
 
 ### Postfix assistant
 
+- Done in the v1-checks branch (subproject 2a, Task 27): `assp-ng postfix plan/apply` removes
+  `postgrey` (`check_policy_service` on port 10023 or a `postgrey` socket) and the Postfix-level
+  DNSBL (`reject_rbl_client`, `reject_rhsbl_*`, `postscreen_dnsbl_sites`) from `main.cf`, with the
+  same backup, confirmation and rollback as `master.cf`. Still open: rspamd (2b), amavis and
+  clamav-milter (subproject 3), and the DKIM signer migration.
 - Backups do not keep the owner and group (`copy2`) (T34).
 - `_restore` creates missing directories with root and the default mode (T34).
 - A second Ctrl-C during an automatic rollback escapes without the backup-path message (T34).

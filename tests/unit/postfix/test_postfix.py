@@ -30,7 +30,7 @@ from asspng.postfix.env import PostfixEnv
 from asspng.postfix.inspect import (DKIM_NOTE, FEATURES, Finding, PostfixError, PostfixState,
                                     read_state)
 from asspng.postfix.inspect import detect, trusted_missing_from_mynetworks
-from asspng.postfix.plan import Plan, build_plan, render_diff
+from asspng.postfix.plan import Plan, build_plan, remove_restrictions, render_diff
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BACKENDS: list[tuple[str, int, bool]] = [("127.0.0.1", 10125, False), ("127.0.0.1", 10587, True)]
@@ -104,6 +104,8 @@ class FakeRun:
         which = "current" if directory == self.etc else "planned"
         if (which, mode) in self.override:
             return self.override[(which, mode)]
+        if mode == "-n":  # the parameters of main.cf; the planned ones come from an override
+            return (self.dir / "postconf-n.txt").read_text()
         prefix = "planned_" if which == "planned" else ""
         text = (self.dir / f"{prefix}postconf_{mode[1]}.txt").read_text()
         return "".join(line + "\n" for line in text.splitlines() if not line.startswith("#"))
@@ -204,7 +206,11 @@ def test_detect_postscreen_postgrey_rspamd_keep_for_now(rich: Setup) -> None:
                                     "dkim-signer"}
     assert len(by_kind(findings, "listener")) == 3  # 25 (postscreen), submission, smtps
     assert all(f.can_disable for f in by_kind(findings, "listener"))
-    assert all(not f.can_disable for f in findings if f.kind != "listener")
+    # ASSP-NG 2a has DNSBL and greylisting; rspamd and the DKIM signer stay until later
+    assert all(f.can_disable for f in findings
+               if f.kind in {"listener", "postscreen", "dnsbl", "postgrey"})
+    assert all(not f.can_disable for f in findings if f.kind in {"rspamd", "dkim-signer"})
+    assert {"dnsbl", "greylisting"} <= FEATURES
     assert "10023" in by_kind(findings, "postgrey")[0].description
     # once the replacements exist, everything but the DKIM signer may go
     full = detect(rich.state(), ALL_FEATURES)
@@ -1321,3 +1327,292 @@ def test_diff_of_non_utf8_master_does_not_crash_the_cli(plain: Setup, conf: Path
         (FIXTURES / "plain" / "master.cf").read_bytes().replace(b"(yes)   (yes)", b"\xe8"))
     assert cli(plain, conf, "plan") == 0
     assert "+# disabled by assp-ng" in capsys.readouterr().out
+
+
+# --- Task 27: postgrey and Postfix-level DNSBL in main.cf ----------------------------------
+
+@pytest.mark.parametrize("before, after, notes", [
+    # single line, comma separated: the removed entry takes its comma with it
+    ("smtpd_recipient_restrictions = permit_mynetworks, reject_rbl_client zen.example.net, "
+     "reject_unauth_destination\n",
+     "smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination\n",
+     ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net"]),
+    # the last entry: no dangling comma
+    ("smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination, "
+     "check_policy_service inet:127.0.0.1:10023\n",
+     "smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination\n",
+     ["smtpd_recipient_restrictions: check_policy_service inet:127.0.0.1:10023"]),
+    # the first entry
+    ("smtpd_recipient_restrictions = reject_rbl_client zen.example.net, permit_mynetworks\n",
+     "smtpd_recipient_restrictions = permit_mynetworks\n",
+     ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net"]),
+    # whitespace separated, no commas at all
+    ("smtpd_recipient_restrictions = permit_mynetworks reject_rbl_client zen.example.net "
+     "reject_unauth_destination\n",
+     "smtpd_recipient_restrictions = permit_mynetworks reject_unauth_destination\n",
+     ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net"]),
+    # commas without spaces, a zone with a return-code suffix, an rhsbl entry
+    ("smtpd_sender_restrictions=permit_mynetworks,"
+     "reject_rbl_client zen.example.net=127.0.0.[2..11],"
+     "reject_rhsbl_sender dbl.example.net=127.0.1.2,reject_non_fqdn_sender\n",
+     "smtpd_sender_restrictions=permit_mynetworks,reject_non_fqdn_sender\n",
+     ["smtpd_sender_restrictions: reject_rbl_client zen.example.net=127.0.0.[2..11]",
+      "smtpd_sender_restrictions: reject_rhsbl_sender dbl.example.net=127.0.1.2"]),
+    ("smtpd_client_restrictions = reject_rhsbl_client a.example.net, "
+     "reject_rhsbl_helo b.example.net, reject_rhsbl_recipient c.example.net, "
+     "reject_rhsbl_reverse_client d.example.net, permit\n",
+     "smtpd_client_restrictions = permit\n",
+     ["smtpd_client_restrictions: reject_rhsbl_client a.example.net",
+      "smtpd_client_restrictions: reject_rhsbl_helo b.example.net",
+      "smtpd_client_restrictions: reject_rhsbl_recipient c.example.net",
+      "smtpd_client_restrictions: reject_rhsbl_reverse_client d.example.net"]),
+    # postgrey by socket name
+    ("smtpd_recipient_restrictions = permit_mynetworks, check_policy_service "
+     "unix:private/postgrey, reject_unauth_destination\n",
+     "smtpd_recipient_restrictions = permit_mynetworks, reject_unauth_destination\n",
+     ["smtpd_recipient_restrictions: check_policy_service unix:private/postgrey"]),
+    # continued value: the layout of what stays is kept
+    ("smtpd_recipient_restrictions = permit_mynetworks,\n"
+     "    reject_unauth_destination,\n"
+     "    reject_rbl_client zen.example.net,\n"
+     "    check_policy_service inet:127.0.0.1:10023,\n"
+     "    permit\n",
+     "smtpd_recipient_restrictions = permit_mynetworks,\n"
+     "    reject_unauth_destination,\n"
+     "    permit\n",
+     ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net",
+      "smtpd_recipient_restrictions: check_policy_service inet:127.0.0.1:10023"]),
+    # continued value, the removed entry is the last line
+    ("smtpd_recipient_restrictions = permit_mynetworks,\n"
+     "    reject_unauth_destination,\n"
+     "    check_policy_service inet:127.0.0.1:10023\n"
+     "myhostname = mail.example.org\n",
+     "smtpd_recipient_restrictions = permit_mynetworks,\n"
+     "    reject_unauth_destination\n"
+     "myhostname = mail.example.org\n",
+     ["smtpd_recipient_restrictions: check_policy_service inet:127.0.0.1:10023"]),
+    # a value that becomes empty stays as an empty parameter
+    ("smtpd_client_restrictions = reject_rbl_client zen.example.net\n",
+     "smtpd_client_restrictions =\n",
+     ["smtpd_client_restrictions: reject_rbl_client zen.example.net"]),
+    ("smtpd_client_restrictions =\n"
+     "    reject_rbl_client zen.example.net,\n"
+     "    check_policy_service inet:127.0.0.1:10023\n",
+     "smtpd_client_restrictions =\n",
+     ["smtpd_client_restrictions: reject_rbl_client zen.example.net",
+      "smtpd_client_restrictions: check_policy_service inet:127.0.0.1:10023"]),
+    # CRLF line endings survive
+    ("smtpd_recipient_restrictions = permit_mynetworks,\r\n"
+     "    reject_rbl_client zen.example.net,\r\n    permit\r\n",
+     "smtpd_recipient_restrictions = permit_mynetworks,\r\n    permit\r\n",
+     ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net"]),
+])
+def test_remove_restrictions_edits_the_value(before: str, after: str, notes: list[str]) -> None:
+    assert remove_restrictions(before) == (after, notes)
+
+
+def test_remove_restrictions_leaves_everything_else_untouched() -> None:
+    text = ("# reject_rbl_client zen.example.net, check_policy_service inet:127.0.0.1:10023\n"
+            "myhostname = mail.example.org\n"
+            "smtpd_recipient_restrictions = permit_mynetworks,\n"
+            "    check_policy_service unix:private/policyd-spf,\n"
+            "    check_policy_service inet:127.0.0.1:10025,\n"
+            "    reject_unauth_destination\n"
+            "smtpd_milters = inet:localhost:11332\n"
+            "smtpd_banner = reject_rbl_client zen.example.net\n"
+            "postscreen_dnsbl_threshold = 2\n")
+    assert remove_restrictions(text) == (text, [])
+    assert remove_restrictions("") == ("", [])
+    assert remove_restrictions("# main.cf of the test\n") == ("# main.cf of the test\n", [])
+
+
+def test_remove_restrictions_a_comment_line_ends_the_parameter() -> None:
+    text = ("smtpd_recipient_restrictions = permit_mynetworks, reject_rbl_client zen.example.net,\n"
+            "# comment\n"
+            "    check_policy_service inet:127.0.0.1:10023\n")
+    new, notes = remove_restrictions(text)
+    assert new == ("smtpd_recipient_restrictions = permit_mynetworks\n"
+                   "# comment\n"
+                   "    check_policy_service inet:127.0.0.1:10023\n")
+    assert notes == ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net"]
+
+
+def test_remove_restrictions_removes_the_postscreen_dnsbl_sites_parameter() -> None:
+    """R22: the whole parameter with its continuation lines; other postscreen_* stay."""
+    text = ("myhostname = mail.example.org\n"
+            "postscreen_dnsbl_sites = zen.example.net*2\n"
+            "    bl.example.net*1,\n"
+            "    dnsbl.example.org*1\n"
+            "postscreen_dnsbl_threshold = 2\n"
+            "postscreen_dnsbl_action = enforce\n"
+            "postscreen_greet_action = enforce\n")
+    assert remove_restrictions(text) == (
+        "myhostname = mail.example.org\n"
+        "postscreen_dnsbl_threshold = 2\n"
+        "postscreen_dnsbl_action = enforce\n"
+        "postscreen_greet_action = enforce\n",
+        ["postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)"])
+
+
+MAIN_CF = (
+    "# main.cf of the test\n"
+    "myhostname = mail.example.org\n"
+    "postscreen_dnsbl_sites = zen.spamhaus.org*2 bl.spamcop.net*1\n"
+    "postscreen_dnsbl_threshold = 2\n"
+    "smtpd_recipient_restrictions = permit_mynetworks, permit_sasl_authenticated,\n"
+    "    reject_unauth_destination, reject_rbl_client zen.spamhaus.org,\n"
+    "    check_policy_service inet:127.0.0.1:10023\n")
+MAIN_CF_NEW = (
+    "# main.cf of the test\n"
+    "myhostname = mail.example.org\n"
+    "postscreen_dnsbl_threshold = 2\n"
+    "smtpd_recipient_restrictions = permit_mynetworks, permit_sasl_authenticated,\n"
+    "    reject_unauth_destination\n")
+
+
+def with_main_cf(setup: Setup, text: str = MAIN_CF) -> None:
+    """A main.cf that carries postgrey and DNSBL, and what ``postconf -n`` prints for the
+    planned one (the fake does not parse main.cf)."""
+    (setup.etc / "main.cf").write_text(text)
+    current = (FIXTURES / setup.fixture / "postconf-n.txt").read_text()
+    planned = current.replace(
+        "postscreen_dnsbl_sites = zen.spamhaus.org*2 bl.spamcop.net*1\n", "").replace(
+        ", reject_rbl_client zen.spamhaus.org, check_policy_service inet:127.0.0.1:10023", "")
+    assert planned != current
+    setup.run.override[("planned", "-n")] = planned
+
+
+def integrate_master_only(setup: Setup) -> None:
+    """Make master.cf the integrated one, as after an earlier apply."""
+    done = make_plan(setup)
+    (setup.etc / "master.cf").write_text(done.master_text_new)
+    setup.run.override[("current", "-M")] = canned("postscreen-rspamd", True, "-M")
+    setup.run.override[("current", "-P")] = canned("postscreen-rspamd", True, "-P")
+
+
+def test_plan_removes_postgrey_and_dnsbl_from_main_cf(rich: Setup) -> None:
+    with_main_cf(rich)
+    plan = make_plan(rich)
+    assert plan.main_text_new == MAIN_CF_NEW
+    assert any("smtpd_recipient_restrictions: reject_rbl_client zen.spamhaus.org" in n
+               for n in plan.notes)
+    assert any("postscreen_dnsbl_sites" in n for n in plan.notes)
+    diff = render_diff(MAIN_CF, MAIN_CF_NEW, "main.cf")
+    assert diff.startswith("--- main.cf (current)\n+++ main.cf (planned)\n")
+    assert "-postscreen_dnsbl_sites = zen.spamhaus.org*2 bl.spamcop.net*1\n" in diff
+
+
+def test_plan_leaves_main_cf_alone_without_the_features_or_without_matches(
+        rich: Setup, plain: Setup) -> None:
+    with_main_cf(rich)
+    assert make_plan(rich, frozenset({"listeners"})).main_text_new is None
+    assert make_plan(rich).master_text_new  # the master.cf part is unaffected
+    assert make_plan(plain).main_text_new is None  # nothing to remove
+
+
+def test_plan_with_only_main_cf_changes_is_not_empty(rich: Setup) -> None:
+    """An integrated host (master.cf done) still gets postgrey and DNSBL removed."""
+    with_main_cf(rich)
+    integrate_master_only(rich)
+    state = rich.state()
+    plan = build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS,
+                      today=NOW.date())
+    assert plan.master_text_new == state.master_text
+    assert plan.main_text_new == MAIN_CF_NEW
+    assert not any("nothing to change" in n for n in plan.notes)
+
+
+def test_apply_installs_main_cf_and_the_backup_covers_it(rich: Setup) -> None:
+    with_main_cf(rich)
+    (rich.etc / "main.cf").chmod(0o644)
+    plan = make_plan(rich)
+    backup = run_apply(rich, plan=plan)
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF_NEW
+    assert (rich.etc / "master.cf").read_text() == plan.master_text_new
+    assert (backup / "main.cf").read_text() == MAIN_CF
+    assert stat.S_IMODE((rich.etc / "main.cf").stat().st_mode) == 0o644
+    assert rich.seq() == [SHOW, CHECK, RESTART, ACTIVE_PF, RESTART_ASSP]
+    assert not list(rich.etc.glob("*.assp-ng-tmp"))
+
+
+def test_apply_rollback_restores_main_cf_too(rich: Setup) -> None:
+    with_main_cf(rich)
+    original = (rich.etc / "master.cf").read_text()
+    with pytest.raises(PostfixError, match="rolled back"):
+        run_apply(rich, verify=lambda: False)
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF
+    assert (rich.etc / "master.cf").read_text() == original
+
+
+def test_apply_failing_postfix_check_restores_main_cf(rich: Setup) -> None:
+    with_main_cf(rich)
+    rich.run.fail.append(CHECK)
+    with pytest.raises(PostfixError, match="rolled back"):
+        run_apply(rich)
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF
+    assert RESTART not in rich.run.calls
+
+
+def test_apply_with_only_main_cf_changes_applies(rich: Setup) -> None:
+    with_main_cf(rich)
+    integrate_master_only(rich)
+    state = rich.state()
+    plan = build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS,
+                      today=NOW.date())
+    rich.run.calls.clear()
+    apply_plan(plan, state, backup_root=rich.backup_root, run=rich.run, verify=lambda: True,
+               etc=rich.etc, now=lambda: NOW, probe=rich.probe)
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF_NEW
+
+
+def test_guard_compares_postconf_n_for_the_changed_keys(rich: Setup) -> None:
+    with_main_cf(rich)
+    run_apply(rich)  # the planned -n differs from the current one only in the changed keys
+    n_calls = [c for c in rich.run.calls if c[:2] == ["postconf", "-c"] and c[3] == "-n"]
+    assert len(n_calls) == 2 and n_calls[0][2] == str(rich.etc) and n_calls[1][2] != str(rich.etc)
+
+
+def test_guard_refuses_when_postconf_reads_another_key_differently(rich: Setup) -> None:
+    with_main_cf(rich)
+    rich.run.override[("planned", "-n")] += "smtpd_helo_required = yes\n"
+    before = (rich.etc / "main.cf").read_text()
+    with pytest.raises(PostfixRefused, match="smtpd_helo_required"):
+        run_apply(rich)
+    assert (rich.etc / "main.cf").read_text() == before
+    assert not rich.backup_root.exists()
+    assert not any(c[0] in {"postfix", "systemctl"} and c != SHOW for c in rich.run.calls)
+
+
+def test_guard_refuses_when_the_postgrey_entry_is_still_there(rich: Setup) -> None:
+    with_main_cf(rich)
+    rich.run.override[("planned", "-n")] = (FIXTURES / "postscreen-rspamd"
+                                            / "postconf-n.txt").read_text()
+    with pytest.raises(PostfixRefused, match="main.cf"):
+        run_apply(rich)
+    assert not rich.backup_root.exists()
+
+
+def test_cli_plan_shows_the_main_cf_diff_and_changes_nothing(
+        rich: Setup, conf: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with_main_cf(rich)
+    assert cli(rich, conf, "plan") == 0
+    out = capsys.readouterr().out
+    assert "--- main.cf (current)" in out and "+++ main.cf (planned)" in out
+    assert "-    reject_unauth_destination, reject_rbl_client zen.spamhaus.org,\n" in out
+    assert "--- master.cf (current)" in out
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF and not rich.backup_root.exists()
+
+
+def test_cli_apply_writes_main_cf(rich: Setup, conf: Path) -> None:
+    with_main_cf(rich)
+    assert cli(rich, conf, "apply", "--yes") == 0
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF_NEW
+    (backup,) = rich.backup_root.iterdir()
+    assert (backup / "main.cf").read_text() == MAIN_CF
+
+
+def test_cli_rollback_restores_main_cf(rich: Setup, conf: Path) -> None:
+    with_main_cf(rich)
+    assert cli(rich, conf, "apply", "--yes") == 0
+    assert cli(rich, conf, "rollback") == 0
+    assert (rich.etc / "main.cf").read_text() == MAIN_CF

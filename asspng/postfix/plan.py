@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Build the ``master.cf`` change that moves Postfix behind ASSP-NG (spec 8.10).
+"""Build the ``master.cf`` and ``main.cf`` changes that move Postfix behind ASSP-NG.
 
 The plan is pure text editing, byte-faithful (the text carries undecodable bytes as
 surrogates and keeps the file's line endings): public listeners are commented out (never
-deleted) and two internal ``smtpd`` services are appended. A ``master.cf`` that already carries
-our services yields an empty plan.
+deleted) and two internal ``smtpd`` services are appended. With the ``dnsbl`` and
+``greylisting`` features, ``main.cf`` loses the Postfix-level DNSBL and postgrey (spec 2a, 7).
+A ``master.cf`` that already carries our services and a ``main.cf`` without them yield an empty
+plan.
 """
 from __future__ import annotations
 
 import datetime as dt
 import difflib
 import ipaddress
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
@@ -18,6 +21,8 @@ from asspng.postfix.inspect import (DKIM_NOTE, MARKER_ADDED, MARKER_DISABLED, Fi
                                     MasterService, PostfixState, is_public_listener,
                                     service_port, split_lines)
 
+# Findings whose entries are removed from main.cf.
+_MAIN_KINDS = frozenset({"dnsbl", "postgrey", "postscreen"})
 # Overrides whose loss changes how mail is filtered or signed.
 _FILTER_KEYS = frozenset({"content_filter", "smtpd_milters", "non_smtpd_milters",
                           "milter_macro_daemon_name", "receive_override_options"})
@@ -29,6 +34,101 @@ class Plan:
     notes: list[str] = field(default_factory=list)
     disabled: list[tuple[str, str]] = field(default_factory=list)  # (name, type)
     added: list[tuple[str, str]] = field(default_factory=list)
+    main_text_new: str | None = None  # None: main.cf stays as it is
+    main_keys: list[str] = field(default_factory=list)  # the main.cf parameters that change
+
+
+_RESTRICTION_PARAM = re.compile(r"smtpd_[a-z_]+_restrictions")
+_PARAM_BLOCK = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)([ \t]*=)(.*)\Z", re.S)
+_ZONE_ENTRY = re.compile(r"reject_(?:rbl_client|rhsbl_(?:client|sender|helo|recipient"
+                         r"|reverse_client))")
+_ENTRY_TOKEN = re.compile(r"[^,\s]+")
+POSTSCREEN_NOTE = "postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)"
+
+
+def _is_postgrey(target: str) -> bool:
+    return "10023" in target or "postgrey" in target
+
+
+def strip_entries(name: str, value: str) -> tuple[str, list[str]]:
+    """Remove the DNSBL and postgrey entries from one restrictions value, keeping the layout
+    of what stays: an entry that stays keeps the separator that originally preceded it."""
+    tokens = list(_ENTRY_TOKEN.finditer(value))
+    removed: set[int] = set()
+    notes: list[str] = []
+    i = 0
+    while i < len(tokens):
+        word = tokens[i].group()
+        if i + 1 < len(tokens):
+            arg = tokens[i + 1].group()
+            if _ZONE_ENTRY.fullmatch(word) or (word == "check_policy_service"
+                                               and _is_postgrey(arg)):
+                removed.update((i, i + 1))
+                notes.append(f"{name}: {word} {arg}")
+                i += 2
+                continue
+        i += 1
+    if not removed:
+        return value, []
+    kept = [n for n in range(len(tokens)) if n not in removed]
+    if not kept:
+        return "", notes
+    out = value[:tokens[0].start()]
+    for pos, n in enumerate(kept):
+        if pos:
+            out += value[tokens[n - 1].end():tokens[n].start()]
+        out += tokens[n].group()
+    return out, notes
+
+
+def _remove(main_text: str) -> tuple[str, list[str], list[str]]:
+    lines = split_lines(main_text)
+    out: list[str] = []
+    notes: list[str] = []
+    keys: list[str] = []
+    i = 0
+    while i < len(lines):
+        first = lines[i]
+        if not first.strip() or first[0] in " \t#":
+            out.append(first)
+            i += 1
+            continue
+        j = i + 1  # a comment or a blank line ends the parameter; only indented lines continue
+        while j < len(lines) and lines[j][0] in " \t" and lines[j].strip():
+            j += 1
+        block = "".join(lines[i:j])
+        i = j
+        body = block.rstrip("\r\n")
+        eol = block[len(body):]
+        match = _PARAM_BLOCK.match(body)
+        name = match.group(1) if match else ""
+        if match and name == "postscreen_dnsbl_sites":
+            notes.append(POSTSCREEN_NOTE)
+            keys.append(name)
+            continue
+        if match and _RESTRICTION_PARAM.fullmatch(name):
+            value, found = strip_entries(name, match.group(3))
+            if found:
+                head = name + (match.group(2) if value else match.group(2).rstrip())
+                block = head + value + eol
+                notes.extend(found)
+                keys.append(name)
+        out.append(block)
+    return "".join(out), notes, keys
+
+
+def remove_restrictions(main_text: str) -> tuple[str, list[str]]:
+    """Remove what ASSP-NG replaces from ``main.cf``; return the new text and one note per
+    removal.
+
+    In ``smtpd_*_restrictions`` values (including continuation lines) it removes
+    ``reject_rbl_client <zone>``, ``reject_rhsbl_* <zone>`` and ``check_policy_service
+    <target>`` where the target holds ``10023`` or ``postgrey``; a value that becomes empty
+    stays as an empty parameter. A ``postscreen_dnsbl_sites`` parameter goes entirely (ruling
+    R22). Comments and every other line stay byte-identical.
+    """
+    text, notes, _keys = _remove(main_text)
+    return text, notes
 
 
 def _loopback(host: str) -> tuple[str, str]:
@@ -121,10 +221,19 @@ def build_plan(state: PostfixState, findings: Sequence[Finding],
                 + ", ".join(f"{s.name} (port {service_port(s)})" for s in uncovered))
         disable = public
     notes: list[str] = []
+    main_new: str | None = None
+    main_keys: list[str] = []
+    if any(f.kind in _MAIN_KINDS and f.can_disable for f in findings):
+        text, removals, main_keys = _remove(state.main_text)
+        if removals:
+            main_new = text
+            notes.extend(f"main.cf: remove {r}" for r in removals)
     if not todo and not disable:
-        notes.append("master.cf already has the assp-ng internal services and no public "
-                     "listener left to disable: nothing to change")
-        return Plan(state.master_text, notes)
+        if main_new is None:
+            notes.append("master.cf already has the assp-ng internal services and no public "
+                         "listener left to disable: nothing to change")
+            return Plan(state.master_text, notes)
+        return Plan(state.master_text, notes, main_text_new=main_new, main_keys=main_keys)
 
     risky = sorted({k for s in disable for k in s.options if k in _FILTER_KEYS})
     if risky and (state.rspamd_dkim or state.amavis_dkim) and not drop_overrides:
@@ -162,10 +271,10 @@ def build_plan(state: PostfixState, findings: Sequence[Finding],
         elif not f.can_disable:
             notes.append(f"keep for now: {f.description} (needs: {f.replaced_by})")
     return Plan("".join(lines), notes, [(s.name, s.type) for s in disable],
-                [(f"{h}:{p}", "inet") for h, _x, p, _a in todo])
+                [(f"{h}:{p}", "inet") for h, _x, p, _a in todo], main_new, main_keys)
 
 
-def render_diff(old: str, new: str) -> str:
-    """A unified diff of ``master.cf``; empty when nothing changes."""
+def render_diff(old: str, new: str, name: str = "master.cf") -> str:
+    """A unified diff of ``master.cf`` (or of the file ``name``); empty when nothing changes."""
     return "".join(difflib.unified_diff(split_lines(old), split_lines(new),
-                                        "master.cf (current)", "master.cf (planned)"))
+                                        f"{name} (current)", f"{name} (planned)"))

@@ -139,7 +139,21 @@ bind4 = "127.0.0.1"
 backend = "127.0.0.1:$sink_port"
 xclient = false
 TOML
-: >"$work/etc/default.toml"
+# The recipient-level policy: the network checks are off (spec 2a, 7), so the run measures the
+# proxy and not the DNS of the machine. same_subject is off because the load generator sends
+# many messages with one subject, and local_spoof because it depends on spf and dkim.
+cat >"$work/etc/default.toml" <<TOML
+"checks.dnsbl.mode" = "off"
+"checks.rwl.mode" = "off"
+"checks.spf.mode" = "off"
+"checks.dkim.mode" = "off"
+"checks.dmarc.mode" = "off"
+"checks.sender_domain.mode" = "off"
+"checks.ptr.mode" = "off"
+"checks.greylist.mode" = "off"
+"checks.same_subject.mode" = "off"
+"checks.local_spoof.mode" = "off"
+TOML
 
 (cd "$repo" && python3 - "$work/domains.sqlite" <<'PY'
 import sys

@@ -32,9 +32,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from asspng.postfix.inspect import (POSTFIX_UNIT, PostfixError, PostfixRefused, PostfixState, Run,
-                                    is_public_listener, parse_master, read_master, run_checked,
-                                    service_host, service_port)
-from asspng.postfix.plan import Plan
+                                    is_public_listener, parse_master, parse_postconf_n,
+                                    read_master, run_checked, service_host, service_port)
+from asspng.postfix.plan import Plan, strip_entries
 
 SERVICE = "assp-ng-proxy"
 ISPCONFIG_MESSAGE = (
@@ -326,24 +326,50 @@ def _postconf_lines(run: Run, directory: Path) -> set[str]:
     return lines
 
 
+def _postconf_main(run: Run, directory: Path) -> dict[str, str]:
+    return parse_postconf_n(run_checked(run, ["postconf", "-c", str(directory), "-n"]).stdout)
+
+
+def _check_main(plan: Plan, current: dict[str, str], planned: dict[str, str]) -> None:
+    """``postconf -n`` of the planned main.cf may differ from the current one only in the
+    changed parameters, and those must no longer carry what the plan removes."""
+    keys = set(plan.main_keys)
+    odd = sorted(k for k in current.keys() | planned.keys()
+                 if current.get(k) != planned.get(k) and k not in keys)
+    odd += sorted(k for k in keys if k in planned
+                  and (k == "postscreen_dnsbl_sites" or strip_entries(k, planned[k])[1]))
+    if odd:
+        raise PostfixRefused("postconf reads the planned main.cf differently from the plan: "
+                             + ", ".join(odd[:4]) + "; nothing was changed")
+
+
 def check_plan(plan: Plan, run: Run, etc: Path) -> None:
-    """Refuse unless ``postconf`` reads the planned master.cf as intended.
+    """Refuse unless ``postconf`` reads the planned master.cf and main.cf as intended.
 
     ``postfix check`` does not catch a continuation line that folded into the wrong service,
     so compare ``postconf -M`` and ``-P`` of the current and the planned configuration: they
-    may differ only in the disabled and the added services.
+    may differ only in the disabled and the added services. When main.cf changes, ``postconf
+    -n`` must differ only in the changed parameters, and they must lose the removed entries.
     """
     allowed = {*plan.disabled, *plan.added}
     current = _postconf_lines(run, etc)
+    current_main = _postconf_main(run, etc) if plan.main_text_new is not None else {}
     with tempfile.TemporaryDirectory(prefix="assp-ng-plan-") as tmp:
         directory = Path(tmp)
-        try:
-            shutil.copy(etc / "main.cf", directory / "main.cf")
-        except OSError as exc:
-            raise PostfixError(f"cannot read {etc / 'main.cf'}: {exc.strerror}") from None
+        if plan.main_text_new is None:
+            try:
+                shutil.copy(etc / "main.cf", directory / "main.cf")
+            except OSError as exc:
+                raise PostfixError(f"cannot read {etc / 'main.cf'}: {exc.strerror}") from None
+        else:
+            (directory / "main.cf").write_bytes(
+                plan.main_text_new.encode("utf-8", errors="surrogateescape"))
         (directory / "master.cf").write_bytes(
             plan.master_text_new.encode("utf-8", errors="surrogateescape"))
         planned = _postconf_lines(run, directory)
+        planned_main = _postconf_main(run, directory) if plan.main_text_new is not None else {}
+    if plan.main_text_new is not None:
+        _check_main(plan, current_main, planned_main)
     unexpected = sorted(line for line in current ^ planned if _key(line) not in allowed)
     keys = {_key(line) for line in planned}
     if (unexpected or any(k not in keys for k in plan.added)
@@ -371,7 +397,7 @@ def apply_plan(plan: Plan, state: PostfixState, *, backup_root: Path,
     """Apply ``plan``; return the backup directory. Any failure rolls back and raises."""
     if state.ispconfig:
         raise RuntimeError(ISPCONFIG_MESSAGE)
-    if plan.master_text_new == state.master_text:
+    if plan.master_text_new == state.master_text and plan.main_text_new is None:
         raise PostfixError("nothing to apply: the plan is empty")
     _require_unit_loaded(run)
     check_plan(plan, run, etc)
@@ -379,6 +405,10 @@ def apply_plan(plan: Plan, state: PostfixState, *, backup_root: Path,
     master = etc / "master.cf"
     stage = 0  # 0 nothing restarted, 1 Postfix restart attempted, 2 ASSP-NG restart attempted
     try:
+        if plan.main_text_new is not None:
+            main = etc / "main.cf"
+            _install(plan.main_text_new.encode("utf-8", errors="surrogateescape"), main,
+                     stat.S_IMODE(main.stat().st_mode))
         _install(plan.master_text_new.encode("utf-8", errors="surrogateescape"), master,
                  stat.S_IMODE(master.stat().st_mode))
         run_checked(run, ["postfix", "check"])

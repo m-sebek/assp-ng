@@ -121,6 +121,51 @@ dot; the hook refuses anything else. Make sure `hostname` and the `[[tls.certifi
 certificates, penalty box and alerts. The example created by the installer follows the design.
 Policy lives in `default.toml`, `domain.d/<domain>.toml` and `user.d/<mailbox>.toml`.
 
+### A local resolver, and `assp-ng dnsbl test`
+
+The DNS blocklist and allowlist checks need a **local recursive resolver**. Spamhaus and other
+operators refuse queries that arrive through large public resolvers and answer with an error
+code instead of a verdict, so pointing the server at a public resolver silently disables the
+checks. The ASSP-NG core resolves through `/etc/resolv.conf`, so the resolver the host uses
+must be your own. `unbound` from Debian is enough (an existing local `bind` works too):
+
+```
+apt install unbound
+```
+
+A minimal `/etc/unbound/unbound.conf.d/assp-ng.conf` that answers the host only:
+
+```
+server:
+    interface: 127.0.0.1
+    interface: ::1
+    access-control: 127.0.0.0/8 allow
+    access-control: ::1/128 allow
+    hide-identity: yes
+    hide-version: yes
+    prefetch: yes
+```
+
+```
+systemctl enable --now unbound
+```
+
+Then make `/etc/resolv.conf` use it (`nameserver 127.0.0.1`; on a host where DHCP or
+`systemd-resolved` manages the file, configure that service instead of editing the file) and
+check with `dig +short 2.0.0.127.zen.spamhaus.org @127.0.0.1`.
+
+**The first step after installation** is to let ASSP-NG check every configured DNSBL and RWL
+zone against its documented test entries (`127.0.0.2` must be listed, `127.0.0.1` must not):
+
+```
+assp-ng dnsbl test
+```
+
+It prints one line per zone and exits 0 only when every zone is `ok`. A zone that answers
+`127.255.255.254` (or another error code) refuses your resolver: fix the resolver before you
+turn the DNSBL checks on. Run it again after any change of the resolver or of `dnsbl.zones`
+and `rwl.zones`.
+
 Start in test mode, so that rejections are only logged:
 
 ```
@@ -191,6 +236,49 @@ postconf -e "mynetworks = 127.0.0.0/8 [::1]/128 192.0.2.0/24"
 systemctl reload postfix
 ```
 
+### Spamhaus DROP list
+
+The `droplist` check reads a local copy of the Spamhaus DROP lists. The installer enables
+`assp-ng-droplist.timer`, which starts `assp-ng-droplist.service` daily (with up to an hour of
+random delay) to download the lists with `assp-ng droplist update`. A failed download keeps the
+old file and sends a failure alert. Check the timer and update by hand with:
+
+```
+systemctl list-timers assp-ng-droplist.timer
+assp-ng droplist update
+```
+
+### Regex files
+
+The regex filters read their rules from `/etc/assp-ng/regex/`. The installer creates the
+shipped files (`black.txt`, `bomb.txt`, `suspicious.txt`, `charsets.txt`, `header.txt`,
+`subject.txt`, `sender.txt`, and the HELO, PTR and same-subject files `invalid-helo.txt`,
+`valid-helo.txt`, `invalid-ptr.txt`, `valid-ptr.txt`, `same-subject-skip.txt`) and never
+overwrites a file that exists. They are security policy, so only root may change them. A line
+is `regex` or `regex=>weight`; `#` starts a comment. An invalid regex makes the whole
+configuration invalid, and `assp-ng config check` names the file and the line. Reload after a
+change:
+
+```
+assp-ng config check
+systemctl reload assp-ng-proxy
+```
+
+### DMARC action
+
+`dmarc.action` decides what a DMARC failure leads to. The default `score` adds the outcome
+scores (`checks.dmarc.score_reject`, `score_quarantine` and `score_none`, by the domain's policy) to the message
+score. `policy` also rejects the message when the sender domain's policy is `reject`. It is a
+recipient-level setting, so you can choose it per installation (`default.toml`), per domain
+(`domain.d/<domain>.toml`) or per mailbox (`user.d/<mailbox>.toml`):
+
+```
+dmarc.action = "policy"
+```
+
+The relay networks that protect these checks from forwarding hosts are described above
+([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
+
 ## 6. Postfix
 
 The assistant moves Postfix behind ASSP-NG: Postfix stops listening on 25, 587 and 465, and two
@@ -203,15 +291,21 @@ assp-ng postfix check
 assp-ng postfix plan
 ```
 
-`check` reports what ASSP-NG can take over, `plan` shows the `master.cf` changes as a diff. When
-you agree, and the release-blocking items above are confirmed:
+`check` reports what ASSP-NG can take over, `plan` shows the `master.cf` and `main.cf` changes as
+a diff. Besides the public listeners, the plan removes what ASSP-NG now does itself: the
+`postgrey` policy service (a `check_policy_service` entry whose target contains `10023` or
+`postgrey`) and the Postfix-level DNSBL (`reject_rbl_client`, `reject_rhsbl_*` and the
+`postscreen_dnsbl_sites` parameter) from `main.cf`. A restrictions value that becomes empty stays
+as an empty parameter, and comments and all other lines are kept. rspamd stays in place until
+the next subproject, amavis and clamav-milter until the one after it. When you agree, and the
+release-blocking items above are confirmed:
 
 ```
 assp-ng postfix apply
 ```
 
 `apply` backs up `/etc/postfix`, comments out (never deletes) the replaced `master.cf` entries,
-runs `postfix check`, restarts Postfix, starts ASSP-NG and verifies a test dialogue to each
+writes the changed `main.cf`, runs `postfix check`, restarts Postfix, starts ASSP-NG and verifies a test dialogue to each
 backend. It rolls back automatically if the verification fails, and you can roll back by hand:
 
 ```

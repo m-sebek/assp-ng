@@ -6,6 +6,10 @@
 | Date | 2026-11-14 (updated 2026-11-16: backscatter protection 5.2, Bayes implementation and improvements 6.1) |
 | Related | [Subproject 1: Core SMTP Proxy — Design](2026-11-12-core-proxy-design.md) |
 
+> **Note (2026-11-21):** Sections 1 to 5 are now subproject 2b. Subproject 2a is the
+> [v1 checks design](2026-11-18-v1-checks-design.md) (ASSP v1's checks plus SPF, DKIM and
+> DMARC).
+
 This document records decisions made while designing subproject 1 that belong to later
 subprojects, so they are not lost. Each subproject's own design document will refine them.
 

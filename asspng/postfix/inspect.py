@@ -19,7 +19,7 @@ from asspng.net.ipnet import IPNetwork
 Run = Callable[..., "subprocess.CompletedProcess[str]"]
 
 # What the installed ASSP-NG provides in this release (spec 8.10, capability-aware).
-FEATURES = frozenset({"listeners"})
+FEATURES = frozenset({"listeners", "dnsbl", "greylisting"})
 
 MARKER_ADDED = "# added by assp-ng"
 MARKER_DISABLED = "# disabled by assp-ng"
@@ -95,6 +95,7 @@ class PostfixState:
     rspamd_dkim: bool
     amavis_dkim: bool
     ports_in_use: set[int]
+    main_text: str = ""  # the text of main.cf (what the plan edits)
 
 
 @dataclass
@@ -175,7 +176,7 @@ def is_public_listener(service: MasterService) -> bool:
             and service_port(service) in PUBLIC_PORTS)
 
 
-def _parse_postconf_n(text: str) -> dict[str, str]:
+def parse_postconf_n(text: str) -> dict[str, str]:
     main: dict[str, str] = {}
     key = ""
     for line in text.splitlines():
@@ -237,15 +238,20 @@ def read_state(run: Run = subprocess.run, etc: Path = Path("/etc/postfix"), *,
                rspamd_dir: Path = Path("/etc/rspamd"),
                amavis_dir: Path = Path("/etc/amavis")) -> PostfixState:
     """Collect the state. Services come from ``master.cf`` text (the plan edits that text)."""
-    main = _parse_postconf_n(run_checked(run, ["postconf", "-n"]).stdout)
+    main = parse_postconf_n(run_checked(run, ["postconf", "-n"]).stdout)
     ports = _parse_ss(run_checked(run, ["ss", "-Hltn"]).stdout)
     try:
         master_text = read_master(etc / "master.cf")
     except OSError as exc:
         raise PostfixError(f"cannot read {etc / 'master.cf'}: {exc.strerror}") from None
+    try:
+        main_text = read_master(etc / "main.cf")  # the same byte-faithful reading
+    except OSError:
+        main_text = ""  # nothing to edit; check_plan refuses an unreadable file when it matters
     return PostfixState(main=main, master_text=master_text, services=parse_master(master_text),
                         ispconfig=ispconfig_dir.exists(), rspamd_dkim=_rspamd_dkim(rspamd_dir),
-                        amavis_dkim=_amavis_dkim(amavis_dir), ports_in_use=ports)
+                        amavis_dkim=_amavis_dkim(amavis_dir), ports_in_use=ports,
+                        main_text=main_text)
 
 
 def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
