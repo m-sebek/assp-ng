@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import pytest
 
-from asspng.smtp.headers import format_field, split_header, strip_fields
+from asspng.smtp.headers import format_field, split_header, strip_auth_results, strip_fields
 
 # --- split_header -------------------------------------------------------------------------
 
@@ -129,3 +129,33 @@ def test_format_field_refuses_line_breaks_in_value(value):
 def test_format_field_refuses_invalid_names(name):
     with pytest.raises(ValueError):
         format_field(name, "v")
+
+
+# --- strip_auth_results -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", [
+    b"Authentication-Results: mx.example.sk; spf=pass\r\n",
+    b"authentication-results: MX.Example.SK; spf=pass\r\n",
+    b"Authentication-Results: mx.example.sk 1; spf=pass\r\n",
+    b"Authentication-Results: mx.example.sk.; none\r\n",
+    b"Authentication-Results:\r\n\tmx.example.sk;\r\n\tspf=pass\r\n",
+    b"Authentication-Results: (a; b) mx.example.sk; spf=pass\r\n",
+    b"Authentication-Results: mx.example.sk none\r\n",
+    b"Authentication-Results: mx.example.sk; dkim=pass (\xff\xfe)\r\n",
+])
+def test_strip_auth_results_removes_our_id(field):
+    assert strip_auth_results(b"A: 1\r\n" + field + b"B: 2\r\n", "mx.example.sk") \
+        == b"A: 1\r\nB: 2\r\n"
+
+
+@pytest.mark.parametrize("field", [
+    b"Authentication-Results: other.example; spf=pass\r\n",
+    b"Authentication-Results: x.mx.example.sk; spf=pass\r\n",
+    b"Authentication-Results-Original: mx.example.sk; spf=pass\r\n",
+    b"X-Authentication-Results: mx.example.sk; spf=pass\r\n",
+    b"Subject: Authentication-Results: mx.example.sk;\r\n",
+])
+def test_strip_auth_results_keeps_the_rest(field):
+    header = b"A: 1\r\n" + field + b"B: 2\r\n"
+    assert strip_auth_results(header, "mx.example.sk") == header

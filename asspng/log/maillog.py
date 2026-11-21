@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 
 MAILLOG_LOGGER = "asspng.maillog"
@@ -29,6 +29,10 @@ class MaillogRecord:
     result: str
     mta: str
     duration_s: float
+    extra: dict[str, str] = field(default_factory=dict)  # spf dkim dmarc dnsbl grey
+
+
+_EXTRA_KEYS = ("spf", "dkim", "dmarc", "dnsbl", "grey")
 
 
 def _is_control(ch: str) -> bool:
@@ -74,6 +78,7 @@ def format_maillog(rec: MaillogRecord) -> str:
         ("rcpt", rcpt),
         ("size", "-" if rec.size is None else str(rec.size)),
         ("score", "-" if rec.score is None else str(rec.score)),
+        *((key, _value(rec.extra[key])) for key in _EXTRA_KEYS if key in rec.extra),
         ("result", _value(rec.result)),
         ("mta", _value(rec.mta)),
         ("dur", f"{rec.duration_s:.2f}s"),

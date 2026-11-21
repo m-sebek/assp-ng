@@ -137,4 +137,5 @@ def message_record(
         rcpts=[str(rcpt) for rcpt in txn.recipients],
         size=size,
         score=txn.score,
+        extra=dict(txn.log),
     )

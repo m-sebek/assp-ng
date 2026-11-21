@@ -165,3 +165,23 @@ def test_filter_strips_non_standard_attributes() -> None:
     RedactionFilter().filter(rec)
     assert not hasattr(rec, "line") and not hasattr(rec, "auth")
     assert rec.getMessage() == "hello"
+
+
+def test_extra_fields_follow_the_score_in_a_fixed_order() -> None:
+    rec = make(extra={"grey": "new", "dmarc": "pass(reject)", "spf": "pass",
+                      "dkim": "pass(example.com)", "dnsbl": "a.example,b.example"})
+    line = format_maillog(rec)
+    assert ("score=0 spf=pass dkim=pass(example.com) dmarc=pass(reject) "
+            "dnsbl=a.example,b.example grey=new result=accepted") in line
+
+
+def test_absent_and_unknown_extra_keys_are_omitted() -> None:
+    line = format_maillog(make(extra={"dkim": "none", "other": "x"}))
+    assert "score=0 dkim=none result=accepted" in line
+    assert "other" not in line and "spf=" not in line
+    assert format_maillog(make()) == EXAMPLE
+
+
+def test_extra_values_are_encoded() -> None:
+    line = format_maillog(make(extra={"spf": "pass (a b)", "grey": ""}))
+    assert 'spf="pass (a b)" grey=- result=' in line

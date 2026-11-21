@@ -28,6 +28,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from asspng.auth.results import authentication_results
 from asspng.checks.base import CheckContext, Phase, TransactionInfo
 from asspng.checks.engine import R_REJECT, Decision, Outcome
 from asspng.checks.greylist import expire_on_spam
@@ -39,7 +40,7 @@ from asspng.proxy.buffer import MessageBuffer
 from asspng.proxy.session_util import message_record, sanitized_text
 from asspng.smtp.commands import Command
 from asspng.smtp.datacodec import DataReceiver
-from asspng.smtp.headers import format_field, split_header, strip_fields
+from asspng.smtp.headers import format_field, split_header, strip_auth_results, strip_fields
 from asspng.smtp.replies import (
     R_BAD_ARG,
     R_BAD_SEQUENCE,
@@ -258,11 +259,13 @@ def _outgoing_head(session: Session, txn: TransactionInfo, header: bytes) -> byt
     """ASSP-NG's fields, then the client's header without X-ASSP-NG-* fields and, in the
     warning band, with the Subject tagged."""
     ctx = session._check_context()
-    header = _without_leading_continuations(strip_fields(header, _OWN_PREFIX))
+    header = strip_fields(header, _OWN_PREFIX)
+    header = _without_leading_continuations(
+        strip_auth_results(header, session._text("hostname")))
     tag = sanitized_text(str(ctx.setting("scoring.warn_subject_tag"))).strip()
     if txn.warn and tag:
         header = _tag_subject(header, tag)
-    return _own_fields(session, txn, ctx) + header
+    return _own_fields(session, txn, ctx) + _auth_results_field(session, txn) + header
 
 
 def _without_leading_continuations(header: bytes) -> bytes:
@@ -288,6 +291,18 @@ def _own_fields(session: Session, txn: TransactionInfo, ctx: CheckContext) -> by
     if txn.would_reject:
         fields.append(_field("X-ASSP-NG-Test", "would reject: " + "; ".join(txn.would_reject)))
     return b"".join(fields)
+
+
+def _auth_results_field(session: Session, txn: TransactionInfo) -> bytes:
+    """The Authentication-Results field (RFC 8601) of a session that is neither authenticated
+    nor trusted (a relay session gets it); empty when the checks left no result."""
+    info = session._info
+    if info.trusted or info.auth_user:
+        return b""
+    sender = txn.mail_from
+    value = authentication_results(
+        session._text("hostname"), txn.auth, "" if sender is None else str(sender))
+    return b"" if value is None else _field("Authentication-Results", value)
 
 
 def _field(name: str, value: str) -> bytes:
