@@ -14,11 +14,14 @@ function is wrapped to learn what happened):
   ``ParameterError``), an unknown key type, or any other ``DKIMException``.
 
 The key lookup is our own (``resolve_txt``): dkimpy's swallows SERVFAIL into "no key", which
-would turn our resolver's trouble into a definitive ``permerror``.
+would turn our resolver's trouble into a definitive ``permerror``. dkimpy logs to a logger of
+its own that writes nothing: its messages carry sender-chosen text (the ``s=`` and ``d=``
+tags), and one per message would flood the log.
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable
 from functools import partial
 from typing import Any, BinaryIO
@@ -34,6 +37,19 @@ from asspng.checks.pool import CheckPool, PoolBusy
 
 _MIN_KEY_BITS = 1024
 _QUERY_TIME_S = 5.0
+
+
+def _quiet_logger() -> logging.Logger:
+    """A logger for dkimpy that writes nothing anywhere, whatever the root logger does."""
+    logger = logging.getLogger("asspng.auth.dkim.dkimpy")
+    logger.propagate = False
+    logger.setLevel(logging.CRITICAL + 1)
+    if not logger.handlers:
+        logger.addHandler(logging.NullHandler())
+    return logger
+
+
+_QUIET = _quiet_logger()
 
 
 def resolve_txt(name: bytes, timeout: float = 5) -> bytes | None:
@@ -112,7 +128,8 @@ def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
     unparseable message gives an empty list."""
     lookup = dnsfunc if dnsfunc is not None else _default_dns
     try:
-        d = dkim.DKIM(message, minkey=_MIN_KEY_BITS, timeout=min(timeout_s, _QUERY_TIME_S))
+        d = dkim.DKIM(message, logger=_QUIET, minkey=_MIN_KEY_BITS,
+                      timeout=min(timeout_s, _QUERY_TIME_S))
         sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
     except Exception:
         return []

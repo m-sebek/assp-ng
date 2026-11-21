@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from collections.abc import Callable
 from functools import lru_cache
 from types import SimpleNamespace
@@ -192,3 +193,19 @@ def test_unreadable_reader_is_none_and_closed() -> None:
     reader = Broken()
     assert _verify_reader(reader, 5, 1.0) is None
     assert reader.closed
+
+
+# --- review I4: dkimpy's messages carry sender text; none reaches the log ------------------
+
+def test_dkimpy_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG)
+    priv, _ = rsa2048()
+    signed = sign(MSG, "example.com", "sel-SENDER-TEXT", priv)
+
+    def timeout(name: bytes, timeout: float = 5) -> bytes:
+        raise dkim.DnsTimeoutError("no answer")
+    assert verify(signed, dns_for(None))[0].result == "permerror"  # missing key
+    assert verify(signed, timeout)[0].result == "temperror"
+    assert verify(signed, dns_for(b"v=DKIM1; k=rsa; p=@@@"))[0].result == "permerror"
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "SENDER-TEXT" not in caplog.text
