@@ -2,7 +2,10 @@
 """The regex content checks: weights, caps, modes, files, reasons and timeouts."""
 from __future__ import annotations
 
+import asyncio
 import logging
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -229,10 +232,65 @@ async def test_timeout_in_one_file_keeps_the_other_hits(
     assert "aaaa" not in line[0]
 
 
-async def test_pool_timeout_propagates(
-        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool) -> None:
-    e = env(etc_dir, fake_clock, pool, library(black=f"{SLOW}\n"),
-            policy={"checks.regex_black.timeout_ms": 100}, **{"regex.search_timeout_ms": 1500})
+async def test_pool_timeout_of_a_queued_job_propagates(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """A job that never gets a thread within the check's budget: the engine counts the
+    TimeoutError as a timeout."""
+    busy = CheckPool(1, 1)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e = env(etc_dir, fake_clock, busy, library(black="x\n"),
+                policy={"checks.regex_black.timeout_ms": 200})
+        message(e, body="x")
+        with pytest.raises(TimeoutError):
+            await RegexBlackCheck().run(e.ctx, Phase.BODY)
+    finally:
+        release.set()
+        await blocker
+        busy.close()
+
+
+async def test_a_search_longer_than_the_check_returns_its_hits_in_time(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+        caplog: pytest.LogCaptureFixture) -> None:
+    """Review I8: the job ends a margin before the check's budget with the hits found so far
+    (they were all lost to the pool timeout before)."""
+    e = env(etc_dir, fake_clock, pool, library(black=f"aaaaab\n{SLOW}\n"),
+            policy={"checks.regex_black.timeout_ms": 300}, **{"regex.search_timeout_ms": 1500})
     message(e, body=SLOW_BODY)
-    with pytest.raises(TimeoutError):
-        await RegexBlackCheck().run(e.ctx, Phase.BODY)
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="asspng.checks.regexchecks"):
+        res = await RegexBlackCheck().run(e.ctx, Phase.BODY)
+    assert time.monotonic() - started < 0.3
+    assert res.hit and res.reason == "black.txt:1" and res.msg_score == 40
+    assert e.health == ["regex_timeout"]
+    assert any("regex timeout in black.txt line 2" in m for m in caplog.messages)
+
+
+async def test_one_budget_per_file_over_all_its_texts(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+        caplog: pytest.LogCaptureFixture) -> None:
+    """Review I8 (spec 4.10, "250 ms per file and message"): the From: addresses share
+    sender.txt's one 250 ms budget. Each address here takes 0.1-0.2 s, under the budget of
+    one search, so with a budget per text the six took over 0.6 s."""
+    rules = library(sender=f"^bad@\n{SLOW}\n")
+    slow = rules.get("sender")
+    run = 20
+    while True:  # the shortest run of "a" whose search takes at least 0.1 s here
+        started = time.monotonic()
+        slow.search("a" * run + "b", timeout_s=5, max_hits=1)
+        if time.monotonic() - started >= 0.1:
+            break
+        run += 1
+    e = env(etc_dir, fake_clock, pool, rules)
+    addresses = ("bad@example.org", *(f"{'a' * run}{n}b@example.org" for n in range(5)))
+    message(e, from_addresses=addresses)
+    started = time.monotonic()
+    with caplog.at_level(logging.WARNING, logger="asspng.checks.regexchecks"):
+        res = await RegexHeaderCheck().run(e.ctx, Phase.HEADER)
+    took = time.monotonic() - started
+    assert took < 0.45  # one budget of 250 ms
+    assert res.hit and res.reason == "sender.txt:1"  # the hit found before the deadline
+    assert e.health == ["regex_timeout"]

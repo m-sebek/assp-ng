@@ -83,10 +83,16 @@ class RegexFile:
             return cls(name), [f"{name}.txt: cannot read: {exc.strerror or type(exc).__name__}"]
         return cls.parse(name, text)
 
-    def search(self, text: str, *, timeout_s: float, max_hits: int) -> RegexHits:
+    def search(self, text: str, *, max_hits: int, timeout_s: float | None = None,
+               deadline: float | None = None) -> RegexHits:
         """Rules matching ``text`` (each at most once, up to ``max_hits``); one deadline
-        covers the whole file and an expired one ends the search with ``timed_out``."""
-        deadline = time.monotonic() + timeout_s
+        covers the whole file and an expired one ends the search with ``timed_out``. The
+        deadline is ``timeout_s`` from now, or the absolute ``deadline`` (``time.monotonic``)
+        that a caller shares between several texts."""
+        if deadline is None:
+            if timeout_s is None:
+                raise TypeError("search needs timeout_s or deadline")
+            deadline = time.monotonic() + timeout_s
         hits: list[Rule] = []
         for rule in self.rules:
             if len(hits) >= max_hits:
@@ -95,8 +101,8 @@ class RegexFile:
             if remaining <= 0:
                 return RegexHits(tuple(hits), True)
             try:
-                # concurrent=True releases the GIL during the search, so a slow pattern in a
-                # pool thread cannot stall the event loop (the text is an immutable str)
+                # concurrent=True lets the search release the GIL, so a slow pattern in a
+                # pool thread need not stall the event loop (the text is an immutable str)
                 if rule.pattern.search(text, timeout=remaining, concurrent=True):
                     hits.append(rule)
             except TimeoutError:

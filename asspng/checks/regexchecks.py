@@ -2,15 +2,25 @@
 """Weighted regular-expression content checks (spec 4.10): black, bomb and header rules.
 
 Each check runs all its file searches in one job of the check pool, so a slow pattern never
-stalls the event loop (``RegexFile.search`` has a deadline and releases the GIL). Matched text
-and patterns never reach a reason or a log line; reasons name the file and the rule lines.
+stalls the event loop (``RegexFile.search`` has a deadline and may release the GIL). Matched
+text and patterns never reach a reason or a log line; reasons name the file and the rule
+lines.
 """
 from __future__ import annotations
 
 import logging
+import time
 from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Mode, Phase, check_budget
+from asspng.checks.base import (
+    NEUTRAL,
+    WAIT_MARGIN_S,
+    CheckContext,
+    CheckResult,
+    Mode,
+    Phase,
+    check_budget,
+)
 from asspng.checks.message import ParsedMessage, parsed
 from asspng.checks.regexfile import RegexFile, RegexHits, Rule
 
@@ -20,16 +30,21 @@ Job = tuple[RegexFile, tuple[str, ...]]  # a rule file and the texts it is searc
 Plan = list[tuple[str, tuple[str, ...]]]  # a rule file name and the texts it is searched in
 
 
-def _search_files(jobs: tuple[Job, ...], timeout_s: float, max_hits: int) -> list[RegexHits]:
+def _search_files(jobs: tuple[Job, ...], timeout_s: float, max_hits: int,
+                  job_deadline: float) -> list[RegexHits]:
     """Pool job: per file, the distinct rules hit in any of its texts (at most ``max_hits``).
-    A timeout ends that file's search; its hits so far count."""
+    Each file has one deadline for all its texts (spec 4.10: ``timeout_s`` per file and
+    message), and none goes past ``job_deadline`` (``time.monotonic``), so the job returns
+    before its caller stops waiting. A timeout ends that file's search; its hits so far
+    count."""
     found: list[RegexHits] = []
     for rule_file, texts in jobs:
         rules: dict[int, Rule] = {}
         timed_out = False
         timeout_line: int | None = None
+        deadline = min(time.monotonic() + timeout_s, job_deadline)
         for text in texts:
-            hits = rule_file.search(text, timeout_s=timeout_s, max_hits=max_hits)
+            hits = rule_file.search(text, deadline=deadline, max_hits=max_hits)
             for rule in hits.rules:
                 rules.setdefault(rule.line, rule)
             if hits.timed_out:
@@ -52,16 +67,22 @@ class _RegexCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         assert ctx.services is not None
         services = ctx.services
-        message = await parsed(ctx, check_budget(ctx, self.name))
+        started = time.monotonic()
+        check_s = check_budget(ctx, self.name)
+        message = await parsed(ctx, check_s)
         plan = [(name, texts) for name, texts in self._plan(ctx, message) if texts]
         jobs = tuple((services.regex.get(name), texts) for name, texts in plan)
         if not any(rule_file.rules for rule_file, _ in jobs):
             return NEUTRAL
         timeout_s = int(cast(int, ctx.setting("regex.search_timeout_ms"))) / 1000
         max_hits = int(cast(int, ctx.setting("regex.max_hits")))
-        check_s = int(cast(int, ctx.setting(f"checks.{self.name}.timeout_ms"))) / 1000
-        results = await services.pool.run(_search_files, jobs, timeout_s, max_hits,
-                                          timeout_s=check_s)
+        # Review I8: the job ends with its partial hits two margins before the engine would
+        # end the check, and the wait for it ends one margin before; only a job that never
+        # got a thread still times out.
+        engine_end = started + check_s
+        results = await services.pool.run(
+            _search_files, jobs, timeout_s, max_hits, engine_end - 2 * WAIT_MARGIN_S,
+            timeout_s=max(0.0, engine_end - WAIT_MARGIN_S - time.monotonic()))
         found = [(name, hits) for (name, _), hits in zip(plan, results)]
         for name, hits in found:
             if hits.timed_out:

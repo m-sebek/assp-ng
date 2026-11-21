@@ -98,3 +98,14 @@ def test_expired_deadline_skips_the_remaining_rules(monkeypatch: pytest.MonkeyPa
 def test_dot_matches_a_newline_as_in_v1() -> None:
     rf = parse("foo.bar")
     assert rf.matches_any("foo\nbar", timeout_s=1)
+
+
+def test_search_with_an_absolute_deadline() -> None:
+    """Review I8: callers share one absolute deadline between several texts."""
+    rf = parse("one\ntwo")
+    found = rf.search("one two", deadline=time.monotonic() + 1, max_hits=5)
+    assert [r.line for r in found.rules] == [1, 2]
+    expired = rf.search("one two", deadline=time.monotonic() - 1, max_hits=5)
+    assert expired.rules == () and expired.timed_out and expired.timeout_line is None
+    with pytest.raises(TypeError):
+        rf.search("one", max_hits=1)
