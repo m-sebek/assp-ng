@@ -310,6 +310,11 @@ the result is `temperror`, which adds no score and never rejects. The same holds
 `local_spoof`: a local sender domain counts as forged only when DKIM was evaluated without a
 valid signature for it and, for the envelope domain, SPF was evaluated and did not pass.
 
+DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one deadline,
+`checks.dkim.timeout_ms`: first the signatures of your local domains, then those of the
+`From:` domain, then the others. A signature that cannot be verified in time counts as a
+temporary error, so a sender with slow name servers cannot switch DMARC or `local_spoof` off.
+
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
 

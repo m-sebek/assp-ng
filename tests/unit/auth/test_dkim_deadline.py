@@ -36,8 +36,24 @@ def key() -> tuple[bytes, bytes]:
     return rsa_key(1024)
 
 
-def bank_aligned(domain: str) -> bool:
-    return PSL.org_domain(domain) == PSL.org_domain("bank.example")
+def bank_first(domain: str) -> int:
+    """The bank's signatures (aligned with From:) first, the others after them."""
+    return 0 if PSL.org_domain(domain) == PSL.org_domain("bank.example") else 1
+
+
+def test_signatures_are_verified_by_rank(resolver: Callable[..., Resolver]) -> None:
+    """Ruling R28b: the ranks the caller gives (local domains, then From:-aligned, then the
+    rest) decide the order, each rank in header order, before max_signatures applies."""
+    resolver()
+    priv, _ = key()
+    msg = SPOOF
+    for domain in ("ours.example", "bank.example", ATTACKER, "mail.ours.example"):
+        msg = sign(msg, domain, "sel", priv)  # the last signed is the topmost
+
+    def rank(domain: str) -> int:
+        return {"ours.example": 0, "mail.ours.example": 0, "bank.example": 1}.get(domain, 2)
+    found = verify_dkim(msg, max_signatures=3, timeout_s=0.3, priority=rank)
+    assert [s.domain for s in found] == ["mail.ours.example", "ours.example", "bank.example"]
 
 
 class Resolver:
@@ -126,7 +142,7 @@ def test_one_deadline_for_all_signatures(resolver: Callable[..., Resolver]) -> N
 def test_aligned_signatures_are_verified_first(resolver: Callable[..., Resolver]) -> None:
     lookups = resolver()
     found = verify_dkim(spoof(slow=3), max_signatures=5, timeout_s=0.5,
-                        aligned=bank_aligned)
+                        priority=bank_first)
     assert found[0] == DkimSignature("bank.example", "forged", "permerror")  # verified
     assert [s.result for s in found[1:]] == ["temperror"] * 3
     assert lookups.names[0] == b"forged._domainkey.bank.example."
@@ -135,7 +151,7 @@ def test_aligned_signatures_are_verified_first(resolver: Callable[..., Resolver]
 def test_max_signatures_counts_after_the_aligned_ones(
         resolver: Callable[..., Resolver]) -> None:
     resolver()
-    found = verify_dkim(spoof(slow=5), max_signatures=2, timeout_s=0.5, aligned=bank_aligned)
+    found = verify_dkim(spoof(slow=5), max_signatures=2, timeout_s=0.5, priority=bank_first)
     assert [s.domain for s in found] == ["bank.example", ATTACKER]
     assert found[0].result == "permerror"
 
@@ -155,7 +171,7 @@ async def test_slow_unaligned_signatures_cannot_turn_dmarc_off(
     resolver()
     started = time.monotonic()
     found = await verify_dkim_pooled(pool, io.BytesIO(spoof(with_aligned=with_aligned)), 5,
-                                     1.0, aligned=bank_aligned)
+                                     1.0, priority=bank_first)
     assert time.monotonic() - started < 1.05  # within the check's budget
     assert found is not None and len(found) == (3 if with_aligned else 2)
     assert await dmarc(found) == DmarcResult("fail", "bank.example", "reject")
@@ -164,7 +180,7 @@ async def test_slow_unaligned_signatures_cannot_turn_dmarc_off(
 async def test_an_aligned_servfail_is_still_temperror(resolver: Callable[..., Resolver],
                                                       pool: CheckPool) -> None:
     resolver(bank_servfail=True)
-    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 1.0, aligned=bank_aligned)
+    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 1.0, priority=bank_first)
     assert found is not None and found[0] == DkimSignature("bank.example", "forged",
                                                            "temperror")
     assert await dmarc(found) == DmarcResult("temperror", "bank.example", "reject")
@@ -176,7 +192,7 @@ async def test_a_job_that_overruns_keeps_the_results_found(
     job overrun its deadline: the wait ends, and the aligned result found first counts."""
     resolver(ignore_s=1.0)
     started = time.monotonic()
-    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 0.4, aligned=bank_aligned)
+    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 0.4, priority=bank_first)
     assert time.monotonic() - started < 0.6
     assert found is not None
     assert [s.result for s in found] == ["permerror", "temperror", "temperror"]

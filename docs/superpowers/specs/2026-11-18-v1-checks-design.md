@@ -224,7 +224,13 @@ which is neutral like every `temperror` (ruling R27: our DNS trouble never score
 (system, default 5), in the check thread pool, with a minimum RSA key of 1024 bits and Ed25519
 support. Outcome: `pass` if at least one signature verifies, `fail` if there are signatures and
 none verifies, `none` without signatures. The per-signature results (domain, selector, result)
-are kept for DMARC, `Authentication-Results` and 2b.
+are kept for DMARC, `Authentication-Results` and 2b. All signatures of a message share one
+deadline, the check timeout less a margin: a key lookup gets at most the time left, and a
+signature not verified in time is `temperror`, so a sender's slow name servers can never make
+DKIM "not evaluated" (re-review N1). They are verified in this order (ruling R28b): those whose
+`d=` covers a local domain, then those aligned with the `From:` domain, then the others; the
+keys of the first two groups live in our DNS and the author domain's, which a forger cannot
+slow down.
 
 ### 4.6 DMARC
 

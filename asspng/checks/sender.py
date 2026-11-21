@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from typing import cast
 
+from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
 from asspng.checks.base import (
     NEUTRAL,
@@ -120,14 +122,34 @@ class SenderDomainCheck:
             reason=reason)
 
 
-def _dkim_covers(services: CheckServices, sig: DkimSignature, domain: str) -> bool:
-    """The signature's domain is ``domain`` or a parent of it in the same organisational
-    domain (``d=com`` never covers example.com)."""
-    d = sig.domain.lower().rstrip(".")
+def signer_covers(psl: PublicSuffixList, signer: str, domain: str) -> bool:
+    """A DKIM signature's ``d=`` (``signer``) is ``domain`` or a parent of it in the same
+    organisational domain (``d=com`` never covers example.com)."""
+    d = signer.lower().rstrip(".")
     if d == domain:
         return True
-    return (domain.endswith("." + d)
-            and services.psl.org_domain(d) == services.psl.org_domain(domain))
+    return domain.endswith("." + d) and psl.org_domain(d) == psl.org_domain(domain)
+
+
+def _dkim_covers(services: CheckServices, sig: DkimSignature, domain: str) -> bool:
+    return signer_covers(services.psl, sig.domain, domain)
+
+
+def sender_domains(ctx: CheckContext, from_addresses: Sequence[str]) -> list[str]:
+    """The normalised envelope sender domain (first) and ``From:`` domains, each once."""
+    envelope = _domain(ctx)
+    domains: list[str] = [] if envelope is None else [envelope]
+    for address in from_addresses:
+        _, at, raw = address.rpartition("@")
+        if not at or not raw:
+            continue
+        try:
+            domain = normalize_domain(raw)
+        except AddressError:
+            continue
+        if domain and not domain.startswith("[") and domain not in domains:
+            domains.append(domain)
+    return domains
 
 
 class LocalSpoofCheck:
@@ -148,23 +170,12 @@ class LocalSpoofCheck:
         if services is None or txn is None:
             return NEUTRAL
         envelope = _domain(ctx)
-        domains: list[str] = [] if envelope is None else [envelope]
         try:
             addresses = (await parsed(ctx, check_budget(ctx, self.name))).from_addresses
         except Exception:  # parse failure, pool overflow or timeout: From: is absent
             addresses = ()
-        for address in addresses:
-            _, at, raw = address.rpartition("@")
-            if not at or not raw:
-                continue
-            try:
-                domain = normalize_domain(raw)
-            except AddressError:
-                continue
-            if domain and not domain.startswith("[") and domain not in domains:
-                domains.append(domain)
         index = services.domains()
-        for domain in domains:
+        for domain in sender_domains(ctx, addresses):
             if not index.is_local(domain):
                 continue
             if self._not_disproved(ctx, services, domain, domain == envelope):

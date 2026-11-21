@@ -23,10 +23,11 @@ A job has one deadline for all its signatures (re-review N1): the sender writes 
 ``s=`` of every signature, so its own name servers answer the key lookups and can make them
 hang. Each lookup gets at most the time left; the signatures not reached in time are
 ``temperror``; the job always returns one result per signature it considered, so a sender
-can never turn its message's DKIM into "not evaluated". The signatures aligned with the
-``From:`` domain are verified first (ruling R28): their keys live in the author domain's DNS,
-which a forger does not control, so the forger's slow signatures can only push out
-unaligned ones, whose ``temperror`` DMARC ignores.
+can never turn its message's DKIM into "not evaluated". The caller ranks the signatures
+(ruling R28b): those of our local domains first (their keys live in our own DNS), then those
+aligned with the ``From:`` domain (in the author domain's DNS), then the rest. A forger
+controls neither of the first two groups' name servers, so its slow signatures can only push
+out signatures of the third group, which neither DMARC nor ``local_spoof`` reads.
 """
 from __future__ import annotations
 
@@ -140,16 +141,17 @@ def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
 
 def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
                 dnsfunc: Callable[..., bytes | None] | None = None,
-                aligned: Callable[[str], bool] | None = None,
+                priority: Callable[[str], int] | None = None,
                 deadline: float | None = None,
                 progress: list[DkimSignature] | None = None) -> list[DkimSignature]:
-    """Verify up to ``max_signatures`` DKIM-Signature fields of ``message``: first those
-    whose ``d=`` is ``aligned`` with the author domain, then the others, each group in header
-    order. All of them share one ``deadline`` (``time.monotonic``; default ``timeout_s`` from
-    now): a key lookup gets at most the time left, and a signature not verified when it
-    passes is ``temperror``. ``progress``, when given, holds the results as they are found
-    (``temperror`` until verified), for a caller that stops waiting. Never raises; an
-    unparseable message gives an empty list."""
+    """Verify up to ``max_signatures`` DKIM-Signature fields of ``message`` in the order of
+    the ``priority`` of their ``d=`` (lowest first), each rank in header order; without
+    ``priority`` in header order. ``max_signatures`` applies after the ordering. All share
+    one ``deadline`` (``time.monotonic``; default ``timeout_s`` from now): a key lookup gets
+    at most the time left, and a signature not verified when it passes is ``temperror``.
+    ``progress``, when given, holds the results as they are found (``temperror`` until
+    verified), for a caller that stops waiting. Never raises; an unparseable message gives
+    an empty list."""
     lookup = dnsfunc if dnsfunc is not None else _default_dns
     end = time.monotonic() + timeout_s if deadline is None else deadline
     try:
@@ -160,8 +162,8 @@ def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
         return []
     tags = [_tags(header) for header in sigs]
     order = list(range(len(sigs)))
-    if aligned is not None:  # a stable sort: the aligned first, each group in header order
-        order.sort(key=lambda idx: not aligned(tags[idx][0]))
+    if priority is not None:  # a stable sort: each rank keeps the header order
+        order.sort(key=lambda idx: priority(tags[idx][0]))
     order = order[:max(0, max_signatures)]
     out = progress if progress is not None else []
     # one extend of a ready list: a caller reading ``progress`` meanwhile sees all or none
@@ -178,7 +180,7 @@ def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
 
 
 def _verify_reader(reader: BinaryIO, max_signatures: int, timeout_s: float,
-                   aligned: Callable[[str], bool] | None, deadline: float,
+                   priority: Callable[[str], int] | None, deadline: float,
                    progress: list[DkimSignature]) -> list[DkimSignature] | None:
     """``verify_dkim`` over the whole message of ``reader``, which it closes; ``None`` (not
     evaluated, never "no signatures") when the message cannot be read."""
@@ -189,12 +191,12 @@ def _verify_reader(reader: BinaryIO, max_signatures: int, timeout_s: float,
     finally:
         reader.close()
     return verify_dkim(message, max_signatures=max_signatures, timeout_s=timeout_s,
-                       aligned=aligned, deadline=deadline, progress=progress)
+                       priority=priority, deadline=deadline, progress=progress)
 
 
 async def verify_dkim_pooled(pool: CheckPool, reader: BinaryIO, max_signatures: int,
                              timeout_s: float, *,
-                             aligned: Callable[[str], bool] | None = None,
+                             priority: Callable[[str], int] | None = None,
                              deadline: float | None = None) -> list[DkimSignature] | None:
     """``verify_dkim`` in the pool over ``reader`` (opened on the event loop; the job reads it
     whole and closes it). The job's ``deadline`` (``time.monotonic``) is by default
@@ -206,7 +208,8 @@ async def verify_dkim_pooled(pool: CheckPool, reader: BinaryIO, max_signatures: 
     end = time.monotonic() + wait_budget(timeout_s) if deadline is None else deadline
     progress: list[DkimSignature] = []
     try:
-        job = partial(_verify_reader, reader, max_signatures, timeout_s, aligned, end, progress)
+        job = partial(_verify_reader, reader, max_signatures, timeout_s, priority, end,
+                      progress)
         return await pool.run(job, timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()))
     except PoolBusy:
         reader.close()

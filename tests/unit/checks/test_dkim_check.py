@@ -15,10 +15,13 @@ import pytest
 import asspng.auth.dkim
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
-from asspng.checks.authchecks import DkimCheck
+from asspng.checks.authchecks import DkimCheck, _signature_priority
 from asspng.checks.base import NEUTRAL, CheckResult, Phase
 from asspng.checks.pool import CheckPool
+from asspng.checks.sender import sender_domains
+from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
+from asspng.smtp.address import Address
 from tests.conftest import FakeClock
 from tests.support.dkim_keys import rsa_key, sign
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
@@ -223,3 +226,21 @@ async def test_unreadable_message_is_not_evaluated(
     assert await run(e) == NEUTRAL
     assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
     assert readers and readers[0].closed
+
+
+def test_signature_priority_local_then_aligned_then_others(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """Ruling R28b: signatures covering a local domain first (as local_spoof reads it), then
+    those aligned with From:, then the rest."""
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG)
+    assert e.ctx.services is not None
+    index = DomainIndex([DomainEntry("example.com", False), DomainEntry("mail.ours.org", False)])
+    e.ctx.services = dataclasses.replace(e.ctx.services, domains=lambda: index)
+    e.txn.mail_from = Address("ceo", "mail.ours.org")
+    rank = _signature_priority(e.ctx.services, "attacker.org",
+                               sender_domains(e.ctx, ["boss@attacker.org"]))
+    assert [rank(d) for d in ("example.com", "ours.org", "mail.ours.org")] == [0, 0, 0]
+    assert [rank(d) for d in ("attacker.org", "slow.attacker.org")] == [1, 1]
+    assert [rank(d) for d in ("sub.example.com", "other.net", "org", "")] == [2, 2, 2, 2]
+    no_author = _signature_priority(e.ctx.services, None, [])
+    assert [no_author(d) for d in ("example.com", "attacker.org")] == [0, 2]

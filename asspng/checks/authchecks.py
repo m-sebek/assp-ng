@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import cast
 
 from asspng.auth.dkim import verify_dkim_pooled
 from asspng.auth.dmarc import evaluate_dmarc
-from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, wait_budget
 from asspng.checks.lookups import Lookups
-from asspng.checks.message import parsed
+from asspng.checks.message import ParsedMessage, parsed
 from asspng.checks.relay import ip_for
+from asspng.checks.sender import sender_domains, signer_covers
+from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer, Dns
 from asspng.smtp.address import AddressError, normalize_domain
 from asspng.smtp.replies import Reply
@@ -114,18 +115,20 @@ class DkimCheck:
             return
         limit = cast(int, ctx.config.get("checks.dkim.max_signatures"))
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
-        psl = ctx.services.psl
+        services = ctx.services
 
         async def compute() -> list[DkimSignature] | None:
-            deadline = time.monotonic() + wait_budget(timeout_s)  # the author wait counts too
+            deadline = time.monotonic() + wait_budget(timeout_s)  # the parse wait counts too
             try:
-                author = await _author_domain(ctx)
-            except Exception:  # parse failure, pool busy or timeout: header order
-                author = None
+                message: ParsedMessage | None = await parsed(ctx)
+            except Exception:  # parse failure, pool busy or timeout: From: is unknown
+                message = None
+            priority = _signature_priority(
+                services, _author_of(message) if message is not None else None,
+                sender_domains(ctx, message.from_addresses if message is not None else ()))
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
             return await verify_dkim_pooled(pool, reader, limit, timeout_s,
-                                            aligned=_aligned_with(psl, author),
-                                            deadline=deadline)
+                                            priority=priority, deadline=deadline)
 
         ctx.lookups.start(f"t{ctx.txn.number}:dkim", compute)
 
@@ -262,18 +265,36 @@ class DmarcCheck:
         return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
 
 
-def _aligned_with(psl: PublicSuffixList, author: str | None) -> Callable[[str], bool] | None:
-    """Whether a signature's ``d=`` aligns (relaxed, as DMARC reads it) with the author
-    domain; None without an author domain (the signatures keep their header order)."""
-    if author is None:
-        return None
-    org = psl.org_domain(author)
-    return lambda domain: psl.org_domain(domain) == org
+def _signature_priority(services: CheckServices, author: str | None,
+                        domains: Sequence[str]) -> Callable[[str], int]:
+    """The order in which DKIM verifies the signatures within its one deadline (ruling
+    R28b), by ``d=``: 0 when it covers a local domain (a local domain itself, or a parent
+    of one of the message's local sender ``domains`` in the same organisational domain, as
+    ``local_spoof`` reads it), 1 when it aligns (relaxed, as DMARC reads it) with the
+    ``author`` domain, 2 otherwise. The first two groups' keys live in our own DNS and in
+    the author domain's, which a forger does not control."""
+    psl = services.psl
+    index = services.domains()
+    local = [domain for domain in domains if index.is_local(domain)]
+    org = psl.org_domain(author) if author is not None else None
+
+    def rank(signer: str) -> int:
+        if signer and (index.is_local(signer)
+                       or any(signer_covers(psl, signer, domain) for domain in local)):
+            return 0
+        if org is not None and psl.org_domain(signer) == org:
+            return 1
+        return 2
+    return rank
 
 
 async def _author_domain(ctx: CheckContext) -> str | None:
     """The normalised domain of the single ``From:`` address, or None."""
-    message = await parsed(ctx)
+    return _author_of(await parsed(ctx))
+
+
+def _author_of(message: ParsedMessage) -> str | None:
+    """The normalised domain of the message's single ``From:`` address, or None."""
     if message.from_fields != 1 or len(message.from_addresses) != 1:
         return None
     _, at, raw = message.from_addresses[0].rpartition("@")

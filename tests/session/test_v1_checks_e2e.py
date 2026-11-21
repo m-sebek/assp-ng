@@ -340,6 +340,28 @@ async def test_slow_signatures_cannot_save_a_forged_local_sender(
     assert proxy.maillog[-1].extra["dkim"] == "temperror"
 
 
+async def test_slow_aligned_signatures_cannot_push_out_a_local_signature(
+        start: Start, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R28b: the attacker's own From: domain with slow signatures (aligned with
+    From:, so first under R28) used up the deadline, and a forged d=<local domain>
+    signature placed last was cut to temperror, which kept local_spoof from scoring a forged
+    local envelope sender. Local-domain signatures are now verified first."""
+    proxy = await start(OTHER_PEER, default_layer={"checks.dkim.timeout_ms": 1000})
+    slow_signatures(monkeypatch, proxy)
+    helo, sender = f"mx.{OTHER}", f"carol@{LOCAL}"  # the forged local envelope sender
+    await greylist_round(proxy, fake_clock, helo, sender)
+    key, _ = bank_key()
+    message = sign(plain(f"boss@{SLOW}", "Invoice"), LOCAL, "forged", key)  # the last one
+    for selector in ("a", "b"):
+        message = sign(message, SLOW, selector, key)
+    assert await deliver(proxy, helo, sender, message) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+    [score] = [f for f in header_of(wire) if f.startswith(b"X-ASSP-NG-Score: ")]
+    assert b"local_spoof=20" in score
+    assert proxy.maillog[-1].extra["dkim"] == "fail"  # the forged signature: no key
+
+
 async def test_slow_dns_does_not_stall_other_sessions(
         start: Start, fake_clock: FakeClock) -> None:
     # Every query (core resolver, pyspf, dkimpy) takes 5 s and one pool thread serves the
