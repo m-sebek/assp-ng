@@ -10,7 +10,7 @@ from __future__ import annotations
 import logging
 from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Mode, Phase
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Mode, Phase, check_budget
 from asspng.checks.message import ParsedMessage, parsed
 from asspng.checks.regexfile import RegexFile, RegexHits, Rule
 
@@ -52,7 +52,7 @@ class _RegexCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         assert ctx.services is not None
         services = ctx.services
-        message = await parsed(ctx)
+        message = await parsed(ctx, check_budget(ctx, self.name))
         plan = [(name, texts) for name, texts in self._plan(ctx, message) if texts]
         jobs = tuple((services.regex.get(name), texts) for name, texts in plan)
         if not any(rule_file.rules for rule_file, _ in jobs):

@@ -16,6 +16,7 @@ from asspng.checks.base import (
     TransactionInfo,
 )
 from asspng.checks.engine import R_REJECT, R_TEMPFAIL, CheckEngine, Decision, Outcome
+from asspng.checks.pool import PoolBusy
 from asspng.config.loader import load_config
 from asspng.config.policy import PolicyResolver
 from asspng.net.ipnet import parse_ip
@@ -74,13 +75,15 @@ class Env:
         self.sink_calls: list[tuple[int, str]] = []
         self.sink_nets: list[str] = []
         self.errors: list[tuple[str, BaseException]] = []
+        self.timeouts: list[tuple[str, BaseException]] = []
 
     async def _sink(self, ctx: CheckContext, score: int, reason: str, net: str) -> None:
         self.sink_calls.append((score, reason))
         self.sink_nets.append(net)
 
     def engine(self, *checks: Stub) -> CheckEngine:
-        return CheckEngine(checks, self._sink, lambda n, e: self.errors.append((n, e)))
+        return CheckEngine(checks, self._sink, lambda n, e: self.errors.append((n, e)),
+                           lambda n, e: self.timeouts.append((n, e)))
 
     async def run(self, *checks: Stub, phase: Phase = Phase.RCPT) -> Decision:
         return await self.engine(*checks).run_phase(phase, self.ctx)
@@ -228,11 +231,39 @@ async def test_exception_is_neutral_and_reported(etc_dir: Path) -> None:
     assert env.errors == [("penalty_box", boom)]
 
 
-async def test_timeout_is_neutral(etc_dir: Path) -> None:
+async def test_timeout_is_neutral(etc_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """Review I7: a timeout is reported as a timeout (INFO, on_timeout), not as a failure."""
+    caplog.set_level(logging.DEBUG)
     env = Env(etc_dir, mode("penalty_box", "block", timeout_ms=10))
     d = await env.run(Stub("penalty_box", HIT, delay=1.0))
     assert d.outcome is Outcome.CONTINUE
-    assert len(env.errors) == 1 and isinstance(env.errors[0][1], TimeoutError)
+    assert env.errors == []
+    assert len(env.timeouts) == 1 and isinstance(env.timeouts[0][1], TimeoutError)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert "s=s1 check penalty_box timed out after 10 ms" in caplog.messages
+
+
+@pytest.mark.parametrize("exc,line", [
+    (PoolBusy("check pool is full"), "s=s1 check penalty_box: check pool busy"),
+    (TimeoutError(), "s=s1 check penalty_box timed out after 1000 ms"),  # the check's own wait
+])
+async def test_pool_busy_and_inner_timeouts_are_timeouts(
+        etc_dir: Path, caplog: pytest.LogCaptureFixture, exc: Exception, line: str) -> None:
+    caplog.set_level(logging.DEBUG)
+    env = Env(etc_dir, mode("penalty_box", "block"))
+    d = await env.run(Stub("penalty_box", raises=exc))
+    assert d.outcome is Outcome.CONTINUE
+    assert env.errors == [] and env.timeouts == [("penalty_box", exc)]
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+    assert line in caplog.messages
+
+
+async def test_without_on_timeout_a_timeout_is_still_neutral(etc_dir: Path) -> None:
+    env = Env(etc_dir, mode("penalty_box", "block", timeout_ms=10))
+    engine = CheckEngine([Stub("penalty_box", HIT, delay=1.0)], env._sink,
+                         lambda n, e: env.errors.append((n, e)))
+    assert (await engine.run_phase(Phase.RCPT, env.ctx)).outcome is Outcome.CONTINUE
+    assert env.errors == []
 
 
 async def test_cancellation_propagates(etc_dir: Path) -> None:

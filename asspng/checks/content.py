@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, check_budget
 from asspng.checks.message import normalize_subject, parsed
 from asspng.checks.regexfile import LOOP_SEARCH_S
 from asspng.checks.relay import net_for, received_by
@@ -33,7 +33,7 @@ class SameSubjectCheck:
     exempt = frozenset({"trusted", "authenticated"})
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
-        message = await parsed(ctx)
+        message = await parsed(ctx, check_budget(ctx, self.name))
         key = normalize_subject(message.subject)
         if not key:
             return NEUTRAL
@@ -76,7 +76,7 @@ class MailLoopCheck:
     exempt: frozenset[str] = frozenset()
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
-        message = await parsed(ctx)
+        message = await parsed(ctx, check_budget(ctx, self.name))
         assert ctx.services is not None
         own_name = ctx.services.hostname.lower().rstrip(".")
         own = sum(1 for value in message.received if received_by(value) == own_name)

@@ -33,6 +33,7 @@ from asspng.checks.base import (
     SessionInfo,
     spared_from_ip_score,
 )
+from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import net_for
 from asspng.log.debug import CHK
 from asspng.smtp.replies import R_SCORE, Reply
@@ -63,15 +64,21 @@ class Decision:
 
 
 class CheckEngine:
+    """``on_error(name, exc)`` hears of a check that failed (and of broken settings);
+    ``on_timeout(name, exc)`` of one that ran out of time or found the check pool full, which
+    is a busy or slow environment, not a failure (review I7). Both outcomes are neutral."""
+
     def __init__(
         self,
         checks: Sequence[Check],
         ip_score_sink: Callable[[CheckContext, int, str, str], Awaitable[None]],
         on_error: Callable[[str, BaseException], None],
+        on_timeout: Callable[[str, BaseException], None] | None = None,
     ) -> None:
         self._checks = tuple(checks)
         self._sink = ip_score_sink
         self._on_error = on_error
+        self._on_timeout = on_timeout or _ignore
 
     async def run_phase(self, phase: Phase, ctx: CheckContext) -> Decision:
         notes: list[str] = []
@@ -150,10 +157,19 @@ class CheckEngine:
 
     async def _run_check(self, check: Check, ctx: CheckContext, phase: Phase,
                          timeout_s: float) -> CheckResult | None:
-        """The check's result; None when it failed (it counts as no hit)."""
+        """The check's result; None when it failed or timed out (it counts as no hit)."""
         try:
             return await asyncio.wait_for(check.run(ctx, phase), timeout_s)
-        except Exception as exc:  # includes TimeoutError; CancelledError propagates
+        except (TimeoutError, PoolBusy) as exc:  # the engine's or the check's own wait
+            session_id = ctx.session.session_id
+            if isinstance(exc, PoolBusy):
+                _log.info("s=%s check %s: check pool busy", session_id, check.name)
+            else:
+                _log.info("s=%s check %s timed out after %d ms", session_id, check.name,
+                          round(timeout_s * 1000))
+            self._on_timeout(check.name, exc)
+            return None
+        except Exception as exc:  # CancelledError propagates
             self._on_error(check.name, exc)
             return None
 
@@ -238,6 +254,10 @@ class CheckEngine:
         for note in notes:
             if note not in kept:  # a repeated phase (a second EHLO) notes nothing new
                 kept.append(note)
+
+
+def _ignore(name: str, exc: BaseException) -> None:
+    return None
 
 
 def _spared(session: SessionInfo) -> bool:

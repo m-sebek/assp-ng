@@ -2,13 +2,14 @@
 """Email authentication checks: SPF, DKIM and DMARC."""
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 
 from asspng.auth.dkim import verify_dkim_pooled
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, wait_budget
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import parsed
 from asspng.checks.relay import ip_for
@@ -163,7 +164,10 @@ class DmarcCheck:
     """DMARC (RFC 7489) for the ``From:`` domain, after SPF and DKIM. The ``_dmarc`` query
     starts at HEADER, while the other checks run. ``dmarc.action`` says what a failure
     leads to: ``score`` adds the score of the published policy; ``policy`` follows it
-    (``reject`` refuses the message, ``quarantine`` marks it)."""
+    (``reject`` refuses the message, ``quarantine`` marks it). It fails only on evidence:
+    with ``spf`` or ``dkim`` not evaluated (off, exempt, busy, timed out) the result is
+    ``temperror``, which is neutral, as it is when the ``_dmarc`` queries do not answer
+    within the check's timeout."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
@@ -192,17 +196,28 @@ class DmarcCheck:
         if ctx.lookups is None or ctx.txn is None or ctx.services is None:
             return NEUTRAL
         txn = ctx.txn
+        # The check ends itself a margin before the engine would (review I7): the author
+        # domain may wait for the parse, the evaluation for two sequential TXT queries.
+        budget_s = wait_budget(cast(int, ctx.setting("checks.dmarc.timeout_ms")) / 1000)
+        deadline = asyncio.get_running_loop().time() + budget_s
         try:
-            domain = await ctx.lookups.get(f"t{txn.number}:dmarc")
-            if domain is None:
-                outcome = DmarcResult("permerror", "", "")
-            else:
-                assert isinstance(domain, str)
-                outcome = await evaluate_dmarc(
-                    _LookupsDns(ctx.lookups, ctx.services.dns, txn.number), ctx.services.psl,
-                    domain, txn.auth.spf, txn.auth.dkim)
-        except Exception:  # pool busy, parse timeout, resolver failure
+            async with asyncio.timeout_at(deadline):
+                domain = await ctx.lookups.get(f"t{txn.number}:dmarc")
+        except Exception:  # pool busy, parse timeout, out of time
             return NEUTRAL
+        if domain is None:
+            outcome = DmarcResult("permerror", "", "")
+        else:
+            assert isinstance(domain, str)
+            try:
+                async with asyncio.timeout_at(deadline):
+                    outcome = await evaluate_dmarc(
+                        _LookupsDns(ctx.lookups, ctx.services.dns, txn.number),
+                        ctx.services.psl, domain, txn.auth.spf, txn.auth.dkim)
+            except TimeoutError:  # the _dmarc queries did not answer in time
+                outcome = DmarcResult("temperror", domain, "")
+            except Exception:  # a lookup that failed
+                return NEUTRAL
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
         return self._decide(ctx, outcome)

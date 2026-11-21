@@ -63,6 +63,20 @@ class CheckResult:
 
 NEUTRAL = CheckResult(False)
 
+WAIT_MARGIN_S = 0.05
+
+
+def wait_budget(timeout_s: float, margin_s: float = WAIT_MARGIN_S) -> float:
+    """How long a check waits for its lookups within its engine budget ``timeout_s``: a margin
+    less, so that it ends with its own neutral or partial result before the engine ends it
+    (review I7). ``margin_s`` also covers the work the check still does after the wait."""
+    return max(0.0, timeout_s - margin_s)
+
+
+def check_budget(ctx: CheckContext, name: str) -> float:
+    """The engine budget of check ``name`` in seconds: its ``timeout_ms`` for this policy."""
+    return int(str(ctx.setting(f"checks.{name}.timeout_ms"))) / 1000
+
 
 @dataclass(frozen=True)
 class CheckSettings:

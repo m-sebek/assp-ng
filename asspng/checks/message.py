@@ -17,6 +17,8 @@ from email.message import Message
 from typing import TYPE_CHECKING, BinaryIO
 
 
+from asspng.checks.base import wait_budget
+
 if TYPE_CHECKING:
     from asspng.checks.base import CheckContext
 
@@ -165,9 +167,12 @@ def normalize_subject(subject: str) -> str:
     return _SPACE.sub(" ", text).strip()
 
 
-async def parsed(ctx: CheckContext) -> ParsedMessage:
+async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:
     """The transaction's parse result, computed once in the check pool and kept on the
-    transaction. A pool overflow or timeout raises; callers treat that as a check error."""
+    transaction. A pool overflow or timeout raises; the engine counts that as a timeout.
+    ``budget_s`` is the calling check's own timeout: the caller that starts the parse gives
+    the pool job at most ``PARSE_TIMEOUT_S`` and a margin less than its budget, so the parse
+    ends before the engine would end the check (review I7)."""
     txn = ctx.txn
     assert txn is not None and txn.message is not None
     assert ctx.lookups is not None and ctx.services is not None
@@ -177,11 +182,12 @@ async def parsed(ctx: CheckContext) -> ParsedMessage:
     lookups = ctx.lookups
     pool = ctx.services.pool
     limit = int(str(ctx.config.get("regex.max_body_bytes")))
+    timeout_s = wait_budget(min(PARSE_TIMEOUT_S, budget_s))
 
     async def compute() -> ParsedMessage:
         reader = buffer.open_reader()  # on the event loop: the pool thread never touches
         try:                           # the buffer
-            return await pool.run(_parse_and_close, reader, limit, timeout_s=PARSE_TIMEOUT_S)
+            return await pool.run(_parse_and_close, reader, limit, timeout_s=timeout_s)
         except BaseException:  # busy, timeout, cancellation: the job may never run
             reader.close()     # (closing under a running job just fails that job)
             raise

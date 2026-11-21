@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 import asspng
+from asspng.checks.pool import PoolBusy
 from asspng.config.registry import Level, parse_duration
 from asspng.config.settings import REGISTRY
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -304,9 +305,15 @@ async def test_slow_dns_does_not_stall_other_sessions(
     [record] = [r for r in proxy.maillog if r.txn is not None]  # A's message
     assert record.result == "accepted"
     assert record.extra["spf"] == "temperror" and record.extra["grey"] == "passed"
-    assert "dmarc" not in record.extra  # its _dmarc query never came back
-    assert proxy.check_errors  # the checks that waited for DNS until the engine's timeout
-    assert all(isinstance(exc, TimeoutError) for _, exc in proxy.check_errors)
+    # its _dmarc query never came back: the check ended itself before the engine's timeout
+    assert record.extra["dmarc"] == "temperror()"
+    # Review I7: slow DNS and a busy pool are not check failures (any timeout is reported as
+    # one), and the checks that wait for DNS return their own neutral result instead of
+    # losing to the engine's timeout.
+    assert proxy.check_errors == []
+    assert all(isinstance(exc, (TimeoutError, PoolBusy)) for _, exc in proxy.check_timeouts)
+    dns_checks = {"sender_domain", "spf", "dnsbl", "rwl", "dmarc", "ptr"}
+    assert not dns_checks & {name for name, _ in proxy.check_timeouts}
 
 
 async def test_testmode_domain_logs_would_reject_for_new_checks(

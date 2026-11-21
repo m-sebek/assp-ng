@@ -6,7 +6,14 @@ import asyncio
 from typing import cast
 
 from asspng.auth.results import DkimSignature
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.base import (
+    NEUTRAL,
+    CheckContext,
+    CheckResult,
+    Phase,
+    check_budget,
+    wait_budget,
+)
 from asspng.checks.message import parsed
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer
@@ -68,7 +75,7 @@ class SenderDomainCheck:
             return self._hit(ctx, "invalid_tld", f"sender domain {domain} has an unknown TLD")
         self._start(ctx)  # off by default, on for this recipient: not prefetched (review I6)
         number = ctx.txn.number
-        timeout_s = cast(int, ctx.setting("checks.sender_domain.timeout_ms")) / 1000
+        timeout_s = wait_budget(cast(int, ctx.setting("checks.sender_domain.timeout_ms")) / 1000)
         answers = await self._collect(ctx, [f"t{number}:{k}" for k in ("mx", "a", "aaaa")],
                                       timeout_s)
         mx, a, aaaa = answers
@@ -143,7 +150,7 @@ class LocalSpoofCheck:
         envelope = _domain(ctx)
         domains: list[str] = [] if envelope is None else [envelope]
         try:
-            addresses = (await parsed(ctx)).from_addresses
+            addresses = (await parsed(ctx, check_budget(ctx, self.name))).from_addresses
         except Exception:  # parse failure, pool overflow or timeout: From: is absent
             addresses = ()
         for address in addresses:

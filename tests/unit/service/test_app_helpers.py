@@ -425,6 +425,34 @@ async def test_built_engine_scores_the_penalty_box(etc_dir: Path,
     assert runtime.policies.default_policy().values["scoring.limit"] == 50
 
 
+async def test_built_engine_reports_timeouts_apart_from_errors(
+        etc_dir: Path, check_pool: CheckPool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review I7: a check that times out reaches on_check_timeout, not on_check_error."""
+    from asspng.checks.limits import ConnLimitsCheck
+
+    async def slow(self: object, ctx: CheckContext, phase: Phase) -> object:
+        raise TimeoutError
+    monkeypatch.setattr(ConnLimitsCheck, "run", slow)
+    config = load_config(etc_dir)
+    state = StateController(MemoryStore(100, time.time), MemoryStore(100, time.time),
+                            clock=time.time, on_change=lambda old, new, reason: None)
+    errors: list[str] = []
+    timeouts: list[str] = []
+    runtime = build_runtime(config, state, time.time, lambda name, exc: errors.append(name),
+                            check_services(config, check_pool),
+                            lambda name, exc: timeouts.append(name))
+    info = SessionInfo(
+        session_id="s", client_ip=ipaddress.ip_address("1.2.3.4"), net_key="1.2.3.4/32",
+        listener=config.listeners[0], tls_version=None, auth_user=None, helo=None,
+        trusted=False, exempt=False, messages=0, protocol_errors=0, invalid_recipients=0)
+    ctx = CheckContext(session=info, txn=None, config=config,
+                       default_policy=PolicyResolver(config).default_policy(),
+                       sender_policy=None, state=state, clock=time.time,
+                       connections=ConnectionTracker())
+    await runtime.engine.run_phase(Phase.CONNECT, ctx)
+    assert (errors, timeouts) == ([], ["conn_limits"])
+
+
 def test_alerts_log_state_changes(caplog: pytest.LogCaptureFixture) -> None:
     sent: list[object] = []
 

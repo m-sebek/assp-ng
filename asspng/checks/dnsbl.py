@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from ipaddress import IPv4Address
 from typing import Literal, cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, wait_budget
 from asspng.checks.relay import ip_for, net_for
 from asspng.net.ipnet import IPAddress, is_private
 from asspng.net.lookup import Answer
@@ -246,7 +246,7 @@ class DnsblCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         zones = zones_of(ctx, "dnsbl.zones")
         _start(ctx, "dnsbl", zones)
-        answers = await _collect(ctx, "dnsbl", zones, _timeout(ctx, "dnsbl"))
+        answers = await _collect(ctx, "dnsbl", zones, wait_budget(_timeout(ctx, "dnsbl")))
         max_weight = cast(int, ctx.setting("dnsbl.max_weight"))
         max_hits = cast(int, ctx.setting("dnsbl.max_hits"))
         listing: list[str] = []
@@ -282,9 +282,10 @@ class DnsblCheck:
 
 async def _trust(ctx: CheckContext, timeout_s: float | None = None) -> tuple[int, str] | None:
     """The highest trust level (0-3) and its zone over the RWL zones, or None; the answers
-    are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms``)."""
+    are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms`` less a margin, so that
+    the rwl check keeps the answers that arrived before the engine ends it)."""
     zones = zones_of(ctx, "rwl.zones")
-    wait_s = _timeout(ctx, "rwl") if timeout_s is None else timeout_s
+    wait_s = wait_budget(_timeout(ctx, "rwl")) if timeout_s is None else timeout_s
     answers = await _collect(ctx, "rwl", zones, wait_s)
     best: tuple[int, str] | None = None
     for zone in zones:

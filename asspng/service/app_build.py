@@ -60,9 +60,13 @@ class Runtime:
 
 def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callable[[], float],
                   on_check_error: Callable[[str, BaseException], None],
-                  services: CheckServices) -> Runtime:
+                  services: CheckServices,
+                  on_check_timeout: Callable[[str, BaseException], None] | None = None
+                  ) -> Runtime:
     """Policies, penalty box and check engine of ``config``; ``services`` are the check
-    services built for it (``build_services``)."""
+    services built for it (``build_services``). The engine reports failed checks to
+    ``on_check_error`` and checks that timed out or found the pool full to
+    ``on_check_timeout``."""
     number = partial(config_int, config)
     box = PenaltyBox(
         state, threshold=number("penalty_box.threshold"),
@@ -75,7 +79,8 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
         await box.add_score(net, points, reason)
 
     return Runtime(config, PolicyResolver(config), box,
-                   CheckEngine(default_checks(box, services), add_ip_score, on_check_error),
+                   CheckEngine(default_checks(box, services), add_ip_score, on_check_error,
+                               on_check_timeout),
                    services)
 
 

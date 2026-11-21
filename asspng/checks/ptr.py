@@ -5,7 +5,14 @@ from __future__ import annotations
 import asyncio
 from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.base import (
+    NEUTRAL,
+    WAIT_MARGIN_S,
+    CheckContext,
+    CheckResult,
+    Phase,
+    wait_budget,
+)
 from asspng.checks.regexfile import LOOP_SEARCH_S
 from asspng.checks.relay import net_for
 from asspng.net.dns import PtrResult
@@ -48,14 +55,16 @@ class PtrCheck:
     @staticmethod
     async def _origin_ptr(ctx: CheckContext) -> PtrResult | None:
         """The PTR of the originating address, if its lookup finished within the check's
-        timeout; None when there is no lookup or it failed."""
+        timeout less a margin for the rule searches that follow (so the check, not the
+        engine, decides); None when there is no lookup or it failed."""
         lookups, txn = ctx.lookups, ctx.txn
         if lookups is None or txn is None or txn.origin_ip is None:
             return None
         task = asyncio.ensure_future(lookups.get(f"t{txn.number}:ptr"))
+        timeout_s = cast(int, ctx.setting("checks.ptr.timeout_ms")) / 1000
         try:
-            await asyncio.wait({task}, timeout=cast(int, ctx.setting("checks.ptr.timeout_ms"))
-                               / 1000)
+            await asyncio.wait({task}, timeout=wait_budget(
+                timeout_s, WAIT_MARGIN_S + 2 * LOOP_SEARCH_S))
         finally:
             if not task.done():
                 task.cancel()

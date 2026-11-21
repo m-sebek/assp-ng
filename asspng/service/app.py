@@ -232,7 +232,7 @@ class Application:
                     raise ConfigError(f"{new.etc_dir / 'assp-ng.toml'}: removing every "
                                       "[[tls.certificate]] needs a restart")
                 runtime = build_runtime(new, self._state, self._clock, self._on_check_error,
-                                        self._check_services(new))
+                                        self._check_services(new), self._on_check_timeout)
                 self._tls.reload(new.certificates)
             except ConfigError as exc:
                 self._reload_failed(exc.errors)
@@ -295,7 +295,7 @@ class Application:
         self._build_state(config)
         self._build_check_support(config)
         self._runtime = build_runtime(config, self._state, self._clock, self._on_check_error,
-                                      self._check_services(config))
+                                      self._check_services(config), self._on_check_timeout)
         await self._start_domains(config)
         await self._start_serving(config)
         self._start_loops(config)
@@ -445,6 +445,9 @@ class Application:
     def _on_check_error(self, name: str, exc: BaseException) -> None:
         _log.warning("check %s failed: %s", name, type(exc).__name__)
         self._health.record("check_error")
+
+    def _on_check_timeout(self, name: str, exc: BaseException) -> None:
+        self._health.record("check_timeout")  # the engine logs it at INFO (review I7)
 
     def _debug_log_full(self) -> None:
         removed = self._debug_rules.clear()

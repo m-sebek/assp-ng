@@ -243,6 +243,8 @@ class Proxy:
     maillog: list[MaillogRecord]
     check_errors: list[tuple[str, BaseException]]
     alerts: list[tuple[str, str]] = field(default_factory=list)  # (event, message)
+    # checks that timed out or found the pool full (the engine's on_timeout)
+    check_timeouts: list[tuple[str, BaseException]] = field(default_factory=list)
     tasks: list[asyncio.Task[None]] = field(default_factory=list)
     sessions: list[Session] = field(default_factory=list)
     client_ssl: ssl.SSLContext | None = None  # set for an implicit-TLS listener
@@ -351,9 +353,11 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
             await box.add_score(net, score, reason)
 
+        check_timeouts: list[tuple[str, BaseException]] = []
         engine = CheckEngine(
             [*default_checks(box, services), *checks],  # the production list and order (R63)
-            ip_score_sink, lambda name, exc: check_errors.append((name, exc)))
+            ip_score_sink, lambda name, exc: check_errors.append((name, exc)),
+            lambda name, exc: check_timeouts.append((name, exc)))
         debug_dir = tmp_path / f"debug{len(logs)}"
         debug_dir.mkdir()
         debug_log = DebugLog(debug_dir / "debug.log", 10_000_000, lambda: None)
@@ -402,7 +406,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         servers.append(server)
         host, port = server.sockets[0].getsockname()[:2]
         proxy = Proxy(host, port, deps, fake_backend, health, resolver, box, records,
-                      check_errors, alerts,
+                      check_errors, alerts, check_timeouts=check_timeouts,
                       client_ssl=client_tls_context() if implicit_tls else None)
         proxies.append(proxy)
         return proxy
