@@ -14,6 +14,9 @@ import regex  # type: ignore[import-untyped]
 
 REGEX_FILES = ("black", "bomb", "suspicious", "charsets", "header", "subject", "sender",
                "invalid-helo", "valid-helo", "invalid-ptr", "valid-ptr", "same-subject-skip")
+# The deadline of one search that runs on the event loop over a short text (a HELO or PTR
+# name, a subject, the header field names): a pathological rule stalls the loop this long.
+LOOP_SEARCH_S = 0.05
 _FLAGS = regex.IGNORECASE | regex.DOTALL | regex.VERSION0
 
 

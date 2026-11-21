@@ -5,12 +5,12 @@ from __future__ import annotations
 import re
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.regexfile import LOOP_SEARCH_S
 from asspng.checks.services import CheckServices
 from asspng.net.ipnet import IPAddress, parse_ip
 from asspng.smtp.replies import Reply
 
 R_FORGED_HELO = Reply.of(554, "5.7.1 Forged HELO")
-_REGEX_TIMEOUT_S = 0.05
 _FLAG = "helo_forged"
 _LABEL = re.compile(r"(?!-)[a-z0-9-]{1,63}(?<!-)")
 _MAX_NAME = 253
@@ -103,8 +103,8 @@ class HeloFormatCheck:
             return CheckResult(True, reason="address literal HELO")
         if not _valid_syntax(name):
             return CheckResult(True, reason="invalid HELO syntax")
-        if (services.regex.get("invalid-helo").matches_any(name, timeout_s=_REGEX_TIMEOUT_S)
+        if (services.regex.get("invalid-helo").matches_any(name, timeout_s=LOOP_SEARCH_S)
                 and not services.regex.get("valid-helo").matches_any(
-                    name, timeout_s=_REGEX_TIMEOUT_S)):
+                    name, timeout_s=LOOP_SEARCH_S)):
             return CheckResult(True, reason=f"invalid HELO {_shown(name)}")
         return NEUTRAL

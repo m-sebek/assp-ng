@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import base64
 import io
 from pathlib import Path
@@ -107,6 +108,25 @@ def test_normalize_subject() -> None:
     assert normalize_subject("  Wg : x ") == "x"
     assert normalize_subject("Reply to me") == "reply to me"
     assert normalize_subject("") == ""
+
+
+@pytest.mark.parametrize("subject", [
+    "Re: " * 60_000 + "Offer",  # 240 KB of prefixes
+    "Re:" + " " * 240_000 + "x",  # one prefix and a long run of spaces
+    "re" + " " * 240_000 + "x",  # no colon: not a prefix
+    "Re[" + "1" * 240_000,  # an unterminated counter
+], ids=["prefixes", "spaces", "no-colon", "counter"])
+def test_normalize_subject_is_fast_on_long_subjects(subject: str) -> None:
+    """Review I5: SameSubject normalises on the event loop; prefix stripping was quadratic."""
+    started = time.perf_counter()
+    normalize_subject(subject)
+    assert time.perf_counter() - started < 0.01
+
+
+def test_normalize_subject_keys_the_first_1000_characters() -> None:
+    assert normalize_subject("Re: " * 300 + "Offer 7") == ""  # only prefixes in the window
+    assert normalize_subject("a" * 999 + "b" + "c" * 10) == "a" * 999 + "b"
+    assert normalize_subject("Re: Fwd: " + "x" * 2000) == "x" * 991
 
 
 def make_ctx(tmp_path: Path, pool: CheckPool, *, memory_limit: int = 100,

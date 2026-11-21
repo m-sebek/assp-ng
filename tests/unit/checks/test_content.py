@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import time
 from pathlib import Path
 from typing import Any, cast
+
+import pytest
 
 from asspng.checks.base import Phase
 from asspng.checks.content import MailLoopCheck, SameSubjectCheck
 from asspng.checks.message import ParsedMessage, normalize_subject
 from asspng.checks.penalty_box import PenaltyBox
-from asspng.checks.regexfile import RegexLibrary
+from asspng.checks.regexfile import RegexFile, RegexLibrary
 from asspng.checks.registry import default_checks
 from asspng.smtp.replies import Reply
 from tests.conftest import FakeClock
@@ -115,6 +118,35 @@ async def test_skip_by_subject_and_field_name(etc_dir: Path, fake_clock: FakeClo
         assert not (await run_ss(e, "Weekly digest", ("Subject", "List-Unsubscribe"))).hit
     digest = hashlib.sha256(b"weekly digest").hexdigest()
     assert await e.store.get(f"ss:{digest}") is None
+
+
+SLOW_SKIP = "(a|aa)+$\n"  # exponential on a run of "a" that does not end the text
+SLOW_TEXT = "a" * 40 + "b"
+
+
+@pytest.mark.parametrize("count", [40, 26_000])
+async def test_skip_file_is_searched_twice_whatever_the_field_count(
+        etc_dir: Path, fake_clock: FakeClock, count: int) -> None:
+    """Review I5 (Task 23): one search over the subject and one over the distinct field names,
+    each with its own 50 ms deadline, instead of one search (and deadline) per field name."""
+    e = env(etc_dir, fake_clock)
+    assert e.ctx.services is not None
+    skip, errors = RegexFile.parse("same-subject-skip", SLOW_SKIP)
+    assert not errors
+    assert skip.search(SLOW_TEXT, timeout_s=0.05, max_hits=1).timed_out  # slow enough
+    e.ctx.services.regex = RegexLibrary({"same-subject-skip": skip})
+    names = tuple(f"{SLOW_TEXT}{n}" for n in range(count))
+    started = time.perf_counter()
+    assert not (await run_ss(e, SLOW_TEXT, ("Subject", *names))).hit
+    assert time.perf_counter() - started < 0.2  # about 2 x 50 ms
+
+
+async def test_skip_rule_matches_one_field_name_among_many(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    names = ("Received", "From", "To", "List-Unsubscribe", "Subject", "Date")
+    for _ in range(8):
+        assert not (await run_ss(e, "Weekly news", names)).hit
 
 
 async def test_empty_subject_skipped(etc_dir: Path, fake_clock: FakeClock) -> None:

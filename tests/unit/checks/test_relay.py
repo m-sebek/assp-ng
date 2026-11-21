@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from collections.abc import Iterator
 from ipaddress import ip_network
 from pathlib import Path
@@ -654,6 +655,21 @@ async def test_the_connection_limits_skip_a_relay(etc_dir: Path,
     assert (await CheckEngine([check], sink, _raise).run_phase(
         Phase.CONNECT, e.ctx)).outcome is Outcome.TEMPFAIL
     assert nets == [RELAY_NET]  # a direct client from that network is limited and scored
+
+
+@pytest.mark.parametrize("run", ["[8.8.4.4]", "helo=[9.9.9.9]", "x[1.1.1.1]"])
+def test_a_long_run_of_literals_parses_in_linear_time(run: str) -> None:
+    """Review I5 (NB1): the helo=/ident= test once sliced the run before every literal, which
+    is quadratic on the event loop (about 1 s for a 256 KB run)."""
+    count = 256 * 1024 // len(run)
+    value = (f"from host ([8.8.4.4] {run * count}) by relay.example.org with esmtp; "
+             "Thu, 19 Nov 2026 10:00:00 +0100")
+    started = time.perf_counter()
+    found = originating_ip([value], is_relay)
+    took = time.perf_counter() - started
+    expected = {"[8.8.4.4]": ORIGIN, "helo=[9.9.9.9]": ORIGIN, "x[1.1.1.1]": "1.1.1.1"}[run]
+    assert found is not None and str(found) == expected
+    assert took < 0.1
 
 
 async def _no_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:

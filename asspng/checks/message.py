@@ -22,7 +22,11 @@ if TYPE_CHECKING:
 
 PARSE_TIMEOUT_S = 1.0
 _UNFOLD = re.compile(r"\r?\n[ \t]+")
-_PREFIX = re.compile(r"^\s*(?:re|fwd|fw|aw|wg|sv|odp)\s*(?:\[\d*\])?\s*:\s*", re.IGNORECASE)
+# Every reply and forward prefix at the start, in one pass. The optional counter carries its
+# own trailing blanks, so no two blank runs meet and a failed match backtracks linearly.
+_PREFIXES = re.compile(r"(?:\s*(?:re|fwd|fw|aw|wg|sv|odp)\s*(?:\[\d*\]\s*)?:\s*)+",
+                       re.IGNORECASE)
+_SUBJECT_KEY_CHARS = 1000  # the subject is only hashed: its start is key enough
 _DIGITS = re.compile(r"\d+")
 _SPACE = re.compile(r"\s+")
 _HEADER_END = re.compile(rb"\r?\n\r?\n")
@@ -150,14 +154,13 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
 
 
 def normalize_subject(subject: str) -> str:
-    """Subject key for the SameSubject check: reply/forward prefixes removed, lower case,
-    digit runs as ``#``, whitespace collapsed."""
-    text = subject
-    while True:
-        stripped = _PREFIX.sub("", text, count=1)
-        if stripped == text:
-            break
-        text = stripped
+    """Subject key for the SameSubject check: the first 1000 characters, reply/forward
+    prefixes removed, lower case, digit runs as ``#``, whitespace collapsed. It runs on the
+    event loop, so it is linear in a bounded input (review I5)."""
+    text = subject[:_SUBJECT_KEY_CHARS]
+    prefixes = _PREFIXES.match(text)
+    if prefixes is not None:
+        text = text[prefixes.end():]
     text = _DIGITS.sub("#", text.lower())
     return _SPACE.sub(" ", text).strip()
 

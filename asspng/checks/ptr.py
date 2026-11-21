@@ -6,10 +6,9 @@ import asyncio
 from typing import cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.checks.regexfile import LOOP_SEARCH_S
 from asspng.checks.relay import net_for
 from asspng.net.dns import PtrResult
-
-_REGEX_TIMEOUT_S = 0.05
 
 
 class PtrCheck:
@@ -41,8 +40,8 @@ class PtrCheck:
         if ptr.name is None:
             return self._hit(ctx, "generic", f"unconfirmed PTR {ptr.unconfirmed}")
         regex = ctx.services.regex
-        if (regex.get("invalid-ptr").matches_any(ptr.name, timeout_s=_REGEX_TIMEOUT_S)
-                and not regex.get("valid-ptr").matches_any(ptr.name, timeout_s=_REGEX_TIMEOUT_S)):
+        if (regex.get("invalid-ptr").matches_any(ptr.name, timeout_s=LOOP_SEARCH_S)
+                and not regex.get("valid-ptr").matches_any(ptr.name, timeout_s=LOOP_SEARCH_S)):
             return self._hit(ctx, "generic", f"generic PTR {ptr.name}")
         return NEUTRAL
 

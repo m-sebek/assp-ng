@@ -52,6 +52,7 @@ _FIRST_LITERAL = re.compile(r"\[(?:ipv6:)?([0-9a-f:.]+)\](?::\d+)?", re.IGNORECA
 _BARE = re.compile(r"(?:[^@]*@)?([0-9a-f:.]+)", re.IGNORECASE)
 # Exim writes the client's own text right before a literal: ``helo=[x]``, ``ident=[x]``.
 _CLIENT_TEXT = ("helo=", "ident=")
+_CLIENT_TEXT_MAX = max(map(len, _CLIENT_TEXT))
 
 
 def received_by(value: str) -> str | None:
@@ -115,7 +116,10 @@ def _from_address(value: str) -> IPAddress | None:
             if group is not None:
                 group.append(text)
             for literal in _LITERAL.finditer(text):
-                if not text[:literal.start()].lower().endswith(_CLIENT_TEXT):
+                # only the few characters before the literal: slicing the whole prefix of a
+                # long run for every literal is quadratic (review I5, NB1)
+                at = literal.start()
+                if not text[max(0, at - _CLIENT_TEXT_MAX):at].lower().endswith(_CLIENT_TEXT):
                     candidates.append(literal.group(1))
     if not candidates:
         first = _FIRST_LITERAL.fullmatch(start.group(1))

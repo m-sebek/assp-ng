@@ -9,8 +9,8 @@ import hashlib
 from typing import cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
-from asspng.checks.helo import _REGEX_TIMEOUT_S
 from asspng.checks.message import normalize_subject, parsed
+from asspng.checks.regexfile import LOOP_SEARCH_S
 from asspng.checks.relay import net_for, received_by
 from asspng.smtp.replies import Reply
 
@@ -39,9 +39,12 @@ class SameSubjectCheck:
             return NEUTRAL
         assert ctx.services is not None
         skip = ctx.services.regex.get("same-subject-skip")
-        if skip.matches_any(message.subject, timeout_s=_REGEX_TIMEOUT_S) or any(
-                skip.matches_any(name, timeout_s=_REGEX_TIMEOUT_S)
-                for name, _ in message.fields):
+        # Two searches, one deadline each, whatever the number of fields (review I5): the
+        # subject, and the distinct field names one per line (the shipped rules are
+        # unanchored, so a rule matches a name within the joined text as it matches alone).
+        names = "\n".join(dict.fromkeys(name for name, _ in message.fields))
+        if (skip.matches_any(message.subject, timeout_s=LOOP_SEARCH_S)
+                or skip.matches_any(names, timeout_s=LOOP_SEARCH_S)):
             return NEUTRAL
         digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
         mark_key = f"ssmark:{digest}"
