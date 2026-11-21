@@ -93,6 +93,10 @@ def is_relay(address: IPAddress) -> bool:
     ("from [9.9.9.9]helo= (8.8.4.4) by relay.example.org with Microsoft SMTP Server",
      ORIGIN),
     ("from helo= [8.8.4.4] by relay.example.org", ORIGIN),
+    # only Exim's helo= marks a HELO (ruling R25b): Sendmail's unverified rDNS name "helo"
+    # in front of the real address does not hide it
+    ("from [9.9.9.9] (helo [8.8.4.4] (may be forged)) by relay.example.org (8.17.1/8.17.1)",
+     ORIGIN),
     # IPv6 literals
     ("from h.example (h.example [IPv6:2a00:1450:4001:80b::200e]) by relay.example.org", V6),
     ("from h.example ([2a00:1450:4001:80b::200e]) by relay.example.org", V6),

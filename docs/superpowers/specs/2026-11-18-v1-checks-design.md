@@ -435,7 +435,7 @@ provider's forwarding hosts. For a session from such a network:
   trusted chain (ruling R25), never by what a field's `by` part says, since the fields below
   the origin may be forged by the sender. Start at the topmost field, the one the relay added.
   Read the address of its `from` part: the last address literal or bare address in
-  parentheses, leaving out a HELO inside a comment (`helo=[x]`, `(HELO [x])`). A loopback
+  parentheses, leaving out Exim's HELO literal inside a comment (`helo=[x]`). A loopback
   address (a content filter on the relay) or an address in the relay networks is a hop of the
   relay, so the walk goes on to the next field; the first other address is the origin. There
   is none when a field has no readable address, when that address is private, link-local,

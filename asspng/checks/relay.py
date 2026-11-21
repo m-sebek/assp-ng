@@ -37,9 +37,12 @@ _BY = re.compile(r"\bby\s+([^\s;()]+)", re.IGNORECASE)
 _FROM = re.compile(r"\s*from\s", re.IGNORECASE)
 # The address tokens of a from part, in text order: an address literal (``[a.b.c.d]``,
 # ``[IPv6:...]``, ``[...]``) or a bare address in parentheses (Microsoft, qmail). A token right
-# after ``helo=`` or ``helo `` is the client's HELO (Exim ``helo=[x]``, qmail ``(HELO [x])``).
+# after ``helo=`` is the client's HELO (Exim ``helo=[x]``, the only format that writes the HELO
+# after the address). No other marker counts (ruling R25b): qmail's ``(HELO [x]) (ip)`` needs
+# none, since the address comes last, and ``helo `` may be a name the sender controls (its
+# EHLO, or the unverified rDNS name Sendmail writes in front of the address).
 _TOKEN = re.compile(
-    r"(?P<helo>\bhelo(?:\s*=\s*|\s+))?"
+    r"(?P<helo>\bhelo\s*=\s*)?"
     r"(?:\[(?:ipv6:)?(?P<literal>[0-9a-f:.]+)\]|\(\s*(?P<bare>[0-9a-f:.]+)\s*\))",
     re.IGNORECASE)
 
@@ -71,9 +74,9 @@ def received_values(header: bytes) -> list[str]:
 
 def _from_address(value: str) -> IPAddress | None:
     """The address of a ``Received`` value's ``from`` part (the text before ``by``): the last
-    address token that parses and is not a HELO (marked by ``helo=`` or ``helo `` inside a
-    comment). Postfix, Exim and Sendmail put the connecting address last; Microsoft and qmail
-    put it after the HELO, which may be a literal."""
+    address token that parses and is not a HELO (marked by Exim's ``helo=`` inside a comment).
+    Postfix, Exim and Sendmail put the connecting address last; Microsoft and qmail put it
+    after the HELO, which may be a literal."""
     found = _BY.search(value)
     part = value[:found.start()] if found else value
     if not _FROM.match(part):
