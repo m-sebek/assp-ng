@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
-from asspng.checks.regexfile import LOOP_SEARCH_S
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, weighted_hit
+from asspng.checks.regexfile import name_weight
 from asspng.checks.services import CheckServices
 from asspng.net.ipnet import IPAddress, parse_ip
 from asspng.smtp.replies import Reply
@@ -84,7 +85,8 @@ class HeloForgedCheck:
 
 
 class HeloFormatCheck:
-    """The HELO name matches ``invalid-helo`` and not ``valid-helo``."""
+    """The HELO name matches ``invalid-helo`` and not ``valid-helo``. The matching rules'
+    weights add up; below 1 the check's scores are scaled (``weighted_hit``)."""
 
     name = "helo_format"
     phases = frozenset({Phase.HEADER})
@@ -103,8 +105,13 @@ class HeloFormatCheck:
             return CheckResult(True, reason="address literal HELO")
         if not _valid_syntax(name):
             return CheckResult(True, reason="invalid HELO syntax")
-        if (services.regex.get("invalid-helo").matches_any(name, timeout_s=LOOP_SEARCH_S)
-                and not services.regex.get("valid-helo").matches_any(
-                    name, timeout_s=LOOP_SEARCH_S)):
-            return CheckResult(True, reason=f"invalid HELO {_shown(name)}")
-        return NEUTRAL
+        regex = services.regex
+        weight = name_weight(regex.get("invalid-helo"), regex.get("valid-helo"), name)
+        if weight <= 0:
+            return NEUTRAL
+        reason = f"invalid HELO {_shown(name)}"
+        if weight >= 1:  # the full hit: the engine applies checks.helo_format.*
+            return CheckResult(True, reason=reason)
+        return weighted_hit(weight, cast(int, ctx.setting("checks.helo_format.msg_score")),
+                            cast(int, ctx.setting("checks.helo_format.ip_score")),
+                            reason=reason)

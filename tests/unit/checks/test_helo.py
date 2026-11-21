@@ -12,7 +12,7 @@ from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList
 from asspng.checks.helo import HeloForgedCheck, HeloFormatCheck
 from asspng.checks.pool import CheckPool
-from asspng.checks.regexfile import RegexLibrary
+from asspng.checks.regexfile import RegexFile, RegexLibrary
 from asspng.checks.services import CheckServices
 from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.net.ipnet import parse_ip
@@ -90,6 +90,26 @@ async def test_format_invalid_names(etc_dir: Path, fake_clock: FakeClock) -> Non
         res = await check.run(env.ctx, Phase.HEADER)
         assert res.hit, name
         assert res.reason == f"invalid HELO {name}"
+
+
+async def test_format_weak_rule_scores_half(etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Review I9: invalid-helo.txt's ``\\.user=>0.5`` alone gives half the score."""
+    env = make_helo_env(etc_dir, fake_clock, "dsl.user.example")
+    res = await HeloFormatCheck().run(env.ctx, Phase.HEADER)
+    assert res.hit and (res.msg_score, res.ip_score) == (5, 5) and res.score_only
+    assert res.reason == "invalid HELO dsl.user.example"
+
+
+async def test_format_weights_add_up_and_round(etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make_helo_env(etc_dir, fake_clock, "dsl.user.example")
+    assert env.ctx.services is not None
+    env.ctx.services.regex = RegexLibrary({
+        "invalid-helo": RegexFile.parse("invalid-helo", "dsl=>0.5\nuser=>0.5\n")[0]})
+    res = await HeloFormatCheck().run(env.ctx, Phase.HEADER)
+    assert res.hit and (res.msg_score, res.ip_score) == (0, 0)  # full: the engine's settings
+    env.ctx.services.regex = RegexLibrary({
+        "invalid-helo": RegexFile.parse("invalid-helo", "dsl=>0.04\n")[0]})
+    assert not (await HeloFormatCheck().run(env.ctx, Phase.HEADER)).hit  # rounds to 0
 
 
 async def test_format_client_literal_and_good_name_pass(

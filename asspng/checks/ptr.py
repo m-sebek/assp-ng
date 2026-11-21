@@ -12,15 +12,18 @@ from asspng.checks.base import (
     CheckResult,
     Phase,
     wait_budget,
+    weighted_hit,
 )
-from asspng.checks.regexfile import LOOP_SEARCH_S
+from asspng.checks.regexfile import LOOP_SEARCH_S, name_weight
 from asspng.checks.relay import net_for
 from asspng.net.dns import PtrResult
 
 
 class PtrCheck:
     """Outcomes ``missing`` (no PTR record) and ``generic`` (a name that does not confirm or
-    looks generated). A temporary DNS failure is neutral. The client's PTR comes from the
+    looks generated). A generated name scores the summed weight of the ``invalid-ptr`` rules
+    it matches, at most once the outcome's scores (``weighted_hit``); a ``valid-ptr`` match
+    exempts it. A temporary DNS failure is neutral. The client's PTR comes from the
     session (looked up at connect); for a relay session (spec 5.4) the PTR of each message's
     originating address is looked up at HEADER with the core's resolver (``services.ptr``),
     and the check is neutral when that address is unknown."""
@@ -47,10 +50,10 @@ class PtrCheck:
         if ptr.name is None:
             return self._hit(ctx, "generic", f"unconfirmed PTR {ptr.unconfirmed}")
         regex = ctx.services.regex
-        if (regex.get("invalid-ptr").matches_any(ptr.name, timeout_s=LOOP_SEARCH_S)
-                and not regex.get("valid-ptr").matches_any(ptr.name, timeout_s=LOOP_SEARCH_S)):
-            return self._hit(ctx, "generic", f"generic PTR {ptr.name}")
-        return NEUTRAL
+        weight = name_weight(regex.get("invalid-ptr"), regex.get("valid-ptr"), ptr.name)
+        if weight <= 0:
+            return NEUTRAL
+        return self._hit(ctx, "generic", f"generic PTR {ptr.name}", weight)
 
     @staticmethod
     async def _origin_ptr(ctx: CheckContext) -> PtrResult | None:
@@ -74,8 +77,9 @@ class PtrCheck:
         return found if isinstance(found, PtrResult) else None
 
     @staticmethod
-    def _hit(ctx: CheckContext, outcome: str, reason: str) -> CheckResult:
-        return CheckResult(
-            True, msg_score=cast(int, ctx.setting(f"checks.ptr.score_{outcome}")),
-            ip_score=cast(int, ctx.setting(f"checks.ptr.ip_score_{outcome}")), reason=reason,
+    def _hit(ctx: CheckContext, outcome: str, reason: str, weight: float = 1.0
+             ) -> CheckResult:
+        return weighted_hit(
+            weight, cast(int, ctx.setting(f"checks.ptr.score_{outcome}")),
+            cast(int, ctx.setting(f"checks.ptr.ip_score_{outcome}")), reason=reason,
             ip_net=net_for(ctx))

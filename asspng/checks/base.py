@@ -73,6 +73,23 @@ def wait_budget(timeout_s: float, margin_s: float = WAIT_MARGIN_S) -> float:
     return max(0.0, timeout_s - margin_s)
 
 
+def weighted_hit(weight: float, msg_score: int, ip_score: int, *, reason: str,
+                 ip_net: str = "") -> CheckResult:
+    """A hit of a check whose rules carry weights (v1's weighted regexes, review I9): at a
+    summed weight of 1 or more the full ``msg_score`` and ``ip_score`` (0 meaning "the
+    check's setting", as for any hit). Below 1 the scores are scaled and rounded and the hit
+    only scores, never blocks; a scaled IP score of 0 adds none, and a message score that
+    rounds to 0 is no hit (the engine would read 0 as "use the setting")."""
+    if weight >= 1:
+        return CheckResult(True, msg_score=msg_score, ip_score=ip_score, reason=reason,
+                           ip_net=ip_net)
+    msg, ip = round(msg_score * weight), round(ip_score * weight)
+    if msg <= 0:
+        return NEUTRAL
+    return CheckResult(True, msg_score=msg, ip_score=ip, skip_ip_score=ip <= 0,
+                       score_only=True, reason=reason, ip_net=ip_net)
+
+
 def check_budget(ctx: CheckContext, name: str) -> float:
     """The engine budget of check ``name`` in seconds: its ``timeout_ms`` for this policy."""
     return int(str(ctx.setting(f"checks.{name}.timeout_ms"))) / 1000

@@ -114,6 +114,17 @@ class RegexFile:
         return bool(self.search(text, timeout_s=timeout_s, max_hits=1).rules)
 
 
+def name_weight(invalid: RegexFile, valid: RegexFile, name: str) -> float:
+    """The summed weight of the ``invalid`` rules that a HELO or PTR ``name`` matches, as v1
+    weighs its regexes (review I9: a "weaker" rule of 0.5 alone is half a hit); 0 when a
+    ``valid`` rule matches the name. Each file is searched once within ``LOOP_SEARCH_S``,
+    and the rules found before a timeout count."""
+    found = invalid.search(name, timeout_s=LOOP_SEARCH_S, max_hits=len(invalid.rules))
+    if found.weight <= 0 or valid.matches_any(name, timeout_s=LOOP_SEARCH_S):
+        return 0.0
+    return found.weight
+
+
 class RegexLibrary:
     def __init__(self, files: dict[str, RegexFile]) -> None:
         self._files = files
