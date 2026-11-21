@@ -272,10 +272,12 @@ class DnsblCheck:
             score_only=True, reason=f"partially listed in {names}", ip_net=net_for(ctx))
 
 
-async def _trust(ctx: CheckContext) -> tuple[int, str] | None:
-    """The highest trust level (0-3) and its zone over the RWL zones, or None."""
+async def _trust(ctx: CheckContext, timeout_s: float | None = None) -> tuple[int, str] | None:
+    """The highest trust level (0-3) and its zone over the RWL zones, or None; the answers
+    are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms``)."""
     zones = zones_of(ctx, "rwl.zones")
-    answers = await _collect(ctx, "rwl", zones, _timeout(ctx, "rwl"))
+    wait_s = _timeout(ctx, "rwl") if timeout_s is None else timeout_s
+    answers = await _collect(ctx, "rwl", zones, wait_s)
     best: tuple[int, str] | None = None
     for zone in zones:
         answer = answers.get(zone.name)
@@ -296,11 +298,12 @@ async def _trust(ctx: CheckContext) -> tuple[int, str] | None:
     return best
 
 
-async def rwl_trust(ctx: CheckContext) -> int | None:
+async def rwl_trust(ctx: CheckContext, timeout_s: float | None = None) -> int | None:
     """The highest RWL trust level of the client (in a relay session: of the message's
-    originating address), or ``None`` (not listed, no lookups, timeout or error). Greylisting
-    uses it at RCPT."""
-    found = await _trust(ctx)
+    originating address), or ``None`` (not listed, no lookups, timeout or error). The answers
+    are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms``). Greylisting uses it
+    at RCPT."""
+    found = await _trust(ctx, timeout_s)
     return None if found is None else found[0]
 
 

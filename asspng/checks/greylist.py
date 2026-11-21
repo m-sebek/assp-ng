@@ -68,7 +68,7 @@ class GreylistCheck:
         txn = ctx.txn
         if txn is None or txn.current_rcpt is None:
             return NEUTRAL
-        trust = await rwl_trust(ctx)
+        trust = await rwl_trust(ctx, _rwl_wait_s(ctx))
         if trust is not None and trust >= _RWL_EXEMPT:
             txn.log["grey"] = "exempt"
             return NEUTRAL
@@ -91,6 +91,15 @@ class GreylistCheck:
                                     ttl_s=expiry)
         txn.log["grey"] = "passed"
         return NEUTRAL
+
+
+def _rwl_wait_s(ctx: CheckContext) -> float:
+    """How long greylisting waits for the RWL answers: at most ``checks.rwl.timeout_ms`` and
+    half of its own ``checks.greylist.timeout_ms``. A slow allowlist then only loses its
+    exemption; a longer wait would let the engine end the check, which skips greylisting."""
+    rwl_s = cast(int, ctx.setting("checks.rwl.timeout_ms")) / 1000
+    own_s = cast(int, ctx.setting("checks.greylist.timeout_ms")) / 1000
+    return min(rwl_s, own_s / 2)
 
 
 def _first(known: dict[str, str]) -> float | None:

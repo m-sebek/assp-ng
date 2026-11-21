@@ -8,8 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
 from asspng.checks.dnsbl import RwlCheck
+from asspng.checks.engine import CheckEngine, Outcome
 from asspng.checks.greylist import GreylistCheck, expire_on_spam, greylist_key, normalize_sender
 from asspng.net.ipnet import parse_ip
 from asspng.smtp.address import Address
@@ -197,6 +198,29 @@ async def test_rwl_trust_medium_and_high_are_exempt(
         assert await e.store.keys("grey:*") == []
     else:
         assert r.hit and e.txn.log["grey"] == "new"
+
+
+async def test_a_slow_allowlist_does_not_stop_greylisting(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    # By default the RWL check may take 3 s and greylisting 1 s: greylisting waits for the
+    # RWL answers half its time and then decides without them, before the engine's timeout.
+    e = env(etc_dir, fake_clock, records={(f"{REV}.list.dnswl.org", "A"): ["127.0.5.3"]})
+    e.dns.delay_s = 5.0
+    errors: list[tuple[str, BaseException]] = []
+
+    async def sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
+        pass
+
+    engine = CheckEngine([RwlCheck(), GreylistCheck()], sink,
+                         lambda name, exc: errors.append((name, exc)))
+    engine.prefetch(Phase.CONNECT, e.ctx)
+    assert e.ctx.lookups is not None
+    try:
+        decision = await engine.run_phase(Phase.RCPT, e.ctx)
+    finally:
+        e.ctx.lookups.cancel_all()
+    assert decision.outcome is Outcome.TEMPFAIL and decision.reply == LATER
+    assert errors == [] and e.txn.log["grey"] == "new"
 
 
 async def test_store_error_propagates(etc_dir: Path, fake_clock: FakeClock) -> None:
