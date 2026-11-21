@@ -43,13 +43,32 @@ def strip_fields(header: bytes, prefix: str) -> bytes:
 _COMMENT = re.compile(r"\([^()]*\)")
 
 
-def _authserv_id(value: str) -> str:
-    """The authserv-id of an Authentication-Results value (a version number is ignored)."""
+_QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _names_us(value: str, wanted: str) -> bool:
+    """Whether an Authentication-Results value names ``wanted`` as its authserv-id.
+
+    A comment is dropped, a quoted-string id is unquoted and a version number is ignored.
+    A value that cannot be parsed cleanly (an unterminated comment or quoted-string) counts
+    as ours when the name appears in it at all: a forged field must not escape on a
+    technicality.
+    """
     previous = None
     while previous != value:  # nested comments: peel the innermost first
         previous, value = value, _COMMENT.sub(" ", value)
-    tokens = value.split(";", 1)[0].split()
-    return tokens[0].rstrip(".").lower() if tokens else ""
+    if "(" in value:  # an unterminated comment swallows the rest of the value
+        return wanted in value.lower()
+    head = value.split(";", 1)[0].strip()
+    if head.startswith('"'):
+        quoted = _QUOTED.match(head)
+        if quoted is None:
+            return wanted in head.lower()
+        token = quoted.group(1).replace("\\", "")
+    else:
+        tokens = head.split()
+        token = tokens[0] if tokens else ""
+    return token.rstrip(".").lower() == wanted
 
 
 def strip_auth_results(header: bytes, authserv_id: str) -> bytes:
@@ -68,9 +87,9 @@ def strip_auth_results(header: bytes, authserv_id: str) -> bytes:
     kept: list[bytes] = []
     for lines in fields:
         name, colon, rest = lines[0].partition(b":")
-        if colon and name.lower() == b"authentication-results":
+        if colon and name.rstrip(b" \t").lower() == b"authentication-results":
             value = b"".join([rest, *lines[1:]]).decode("latin-1")
-            if _authserv_id(" ".join(value.split())) == wanted:
+            if _names_us(" ".join(value.split()), wanted):
                 continue
         kept.extend(lines)
     return b"".join(kept)

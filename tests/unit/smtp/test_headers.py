@@ -159,3 +159,22 @@ def test_strip_auth_results_removes_our_id(field):
 def test_strip_auth_results_keeps_the_rest(field):
     header = b"A: 1\r\n" + field + b"B: 2\r\n"
     assert strip_auth_results(header, "mx.example.sk") == header
+
+
+@pytest.mark.parametrize("field", [
+    b"Authentication-Results : mx.example.sk; spf=pass\r\n",
+    b"Authentication-Results\t: mx.example.sk; spf=pass\r\n",
+    b'Authentication-Results: "mx.example.sk"; spf=pass\r\n',
+    b'Authentication-Results: "MX.example.sk." 1; spf=pass\r\n',
+    b"Authentication-Results: (unterminated mx.example.sk; spf=pass\r\n",
+    b'Authentication-Results: "mx.example.sk; spf=pass\r\n',
+])
+def test_strip_auth_results_removes_forged_variants(field):
+    assert strip_auth_results(b"A: 1\r\n" + field + b"B: 2\r\n", "mx.example.sk") \
+        == b"A: 1\r\nB: 2\r\n"
+
+
+def test_strip_auth_results_keeps_a_foreign_field_mentioning_our_host_after_the_semicolon():
+    header = (b"Authentication-Results: other.example; spf=pass "
+              b"(mx.example.sk said so) smtp.mailfrom=mx.example.sk\r\n")
+    assert strip_auth_results(header, "mx.example.sk") == header
