@@ -258,6 +258,29 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     assert (setting.default, setting.level) == (default, level)
 
 
+@pytest.mark.parametrize("key,present,absent", [
+    ("checks.dmarc.mode", ["dmarc.action"], ["block"]),
+    ("dmarc.action", ["quarantine", "marks"], []),
+    ("regex.max_score", ["each regular-expression check"], ["one message"]),
+    ("regex.max_hits", ["rule file"], ["for a message"]),
+    ("mail_loop.max_own", ["100"], []),
+    ("checks.droplist.mode", ["Spamhaus DROP"], ["local drop list"]),
+    ("checks.droplist.ip_score", ["Spamhaus DROP"], ["local drop list"]),
+    ("same_subject.limit", ["more than"], ["that triggers"]),
+    ("regex.search_timeout_ms", ["one rule file", "per message"], ["one regular-expression "
+                                                                   "search"]),
+    ("checks.spf.score_error", ["permerror"], ["temperror"]),
+    ("checks.spf.ip_score_error", ["permerror"], ["temperror"]),
+])
+def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
+    """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""
+    text = REGISTRY.get(key).description
+    for part in present:
+        assert part in text, (key, part)
+    for part in absent:
+        assert part not in text, (key, part)
+
+
 def test_ip_scores_expire_after_three_hours_as_in_v1() -> None:
     """Review C2, the user's ruling (2026-11-21): v1's BlackExpiration of 180 minutes, so
     occasional imperfect correspondents do not add up to the penalty box over days."""

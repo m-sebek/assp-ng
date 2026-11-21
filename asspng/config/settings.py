@@ -31,12 +31,13 @@ def _count(key: str, default: int, desc: str, level: Level = S, minimum: int = 0
 
 def _check(name: str, ip_score: int, desc: str, level: Level = S, *, mode: str = "block",
            msg_score: int = 0, timeout_ms: int = 1000,
-           modes: tuple[str, ...] = MODES, fingerprint: bool = True) -> None:
+           modes: tuple[str, ...] = MODES, fingerprint: bool = True,
+           mode_desc: str | None = None) -> None:
     p = f"checks.{name}"
     _add(f"{p}.mode", "str", mode,
-         f"Mode of the {desc} check: off disables it, block rejects when it fails, "
-         "monitor only logs, score adds msg_score to the message score, test logs what "
-         "block would do. ip_score applies in every mode except off.",
+         mode_desc or f"Mode of the {desc} check: off disables it, block rejects when it "
+         "fails, monitor only logs, score adds msg_score to the message score, test logs "
+         "what block would do. ip_score applies in every mode except off.",
          level, choices=modes, fingerprint=fingerprint)
     _add(f"{p}.ip_score", "int", ip_score,
          f"Penalty-box score added to the client IP when the {desc} check fails, in every "
@@ -183,7 +184,7 @@ _add("checks.early_talker.wait_ms", "int", 0,
      "Milliseconds the greeting is held back to see whether the client speaks first "
      "(ASSP v1 early talker detection); 0 sends the greeting at once and waits for nothing.",
      S, minimum=0)
-_check("droplist", 40, "drop list (client IP on the local drop list)", msg_score=40)
+_check("droplist", 40, "Spamhaus DROP (client IP on the Spamhaus DROP list)", msg_score=40)
 _check("helo_forged", 150, "forged HELO (the client claims one of our own names)",
        R, msg_score=150)
 _check("spamtrap", 50, "spam trap (recipient is a configured trap address)", R, msg_score=50,
@@ -214,13 +215,19 @@ _add("checks.dkim.max_signatures", "int", 5,
      "Maximum number of DKIM signatures verified in one message; further signatures are "
      "ignored.", S, minimum=1)
 _check("dmarc", 0, "DMARC", R, mode="score", timeout_ms=3000,
-       modes=("off", "monitor", "score", "test"))
+       modes=("off", "monitor", "score", "test"),
+       mode_desc="Mode of the DMARC check: off disables it, monitor only logs, score applies "
+       "dmarc.action (which decides whether a failure only scores or follows the domain's "
+       "policy), test logs what dmarc.action would do; a rejection is chosen with "
+       "dmarc.action, not with the mode. ip_score applies in every mode except off.")
 _outcome("dmarc", "reject", 30, 0, "DMARC fails and the domain policy is reject")
 _outcome("dmarc", "quarantine", 15, 0, "DMARC fails and the domain policy is quarantine")
 _outcome("dmarc", "none", 0, 0, "DMARC fails and the domain policy is none")
 _add("dmarc.action", "str", "score",
-     "What a DMARC failure leads to: score adds the outcome scores above, policy also "
-     "rejects the message when the domain policy is reject.",
+     "What a DMARC failure leads to: score adds the outcome score of the domain's policy "
+     "above; policy follows the domain's policy: reject rejects the message (550), "
+     "quarantine adds the score and marks the message as suspicious (X-ASSP-NG-Warning and "
+     "the subject tag), none adds the score.",
      R, choices=("score", "policy"))
 _check("local_spoof", 20, "local sender spoofing (a local sender address from an "
        "unauthenticated outside client)", R, mode="score", msg_score=20)
@@ -276,27 +283,33 @@ _add("greylist.ipv6_prefix", "int", 64,
      "Prefix length in bits of an IPv6 client address used in a greylist triplet.",
      S, minimum=0, maximum=128)
 _add("same_subject.limit", "int", 5,
-     "Number of messages with the same subject within the interval that triggers the check.",
+     "Number of messages with the same subject within the interval that is still accepted; "
+     "more than this marks the subject as repeated.",
      S, minimum=1)
 _add("same_subject.interval", "duration", "1h",
      "Time window in which messages with the same subject are counted.")
 _add("same_subject.expiry", "duration", "360d",
      "How long a remembered subject is kept before it is forgotten.")
 _add("mail_loop.max_own", "int", 10,
-     "Number of Received headers added by this host at which a message counts as a loop.",
+     "Number of Received headers added by this host at which a message counts as a loop; "
+     "a message with more than 100 Received headers in total is a loop as well "
+     "(RFC 5321 6.3).",
      S, minimum=1)
 _add("spamtrap.addresses", "list[str]", [],
      "Recipient addresses that are spam traps; a message to one of them fails the check.")
 _add("regex.max_score", "int", 70,
-     "Largest total score that regular-expression rules can add to one message.")
+     "Largest score that each regular-expression check (regex_black, regex_bomb, "
+     "regex_header) can add to a message; each check is capped on its own.")
 _add("regex.max_hits", "int", 3,
-     "Number of rule matches after which the regular-expression rules stop for a message.",
+     "Number of matching rules after which the search of one rule file stops; each rule "
+     "file of a regular-expression check counts on its own.",
      S, minimum=1)
 _add("regex.max_body_bytes", "int", 65536,
      "Number of bytes of the message body that the regular-expression rules look at.",
      S, minimum=1024)
 _add("regex.search_timeout_ms", "int", 250,
-     "Milliseconds one regular-expression search may take before it is abandoned.",
+     "Milliseconds the searches of one rule file may take per message, over all the texts "
+     "it is searched in; then that file's search is abandoned and its matches so far count.",
      S, minimum=1)
 
 # --- worker pool ------------------------------------------------------------------

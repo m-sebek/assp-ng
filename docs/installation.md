@@ -206,24 +206,36 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
   MX or a provider's forwarding hosts. List every host that forwards mail to you here: mail
   forwarded by an unlisted host fails SPF, and each such message adds SPF's IP score to the
   forwarder's network until the penalty box refuses it. For their mail ASSP-NG reads the
-  originating address
-  from the `Received` fields, top-down from the one the relay added: hops from loopback (a
-  content filter on the relay) or from the relay networks are passed over, and the first
-  other sending address is the origin. It is read from a field the relay wrote, in the place
-  where the relay's mail server writes the connecting address; fields below it, which the
-  sender may have written, are never read. The sender controls only its own HELO name,
-  reverse DNS name and ident text there, and these are never taken as the address, except
-  that a bare `[address]` in place of the name is used when no other address was written (as
-  Exim does for a client without a reverse name). List every internal hop of the relay, such
-  as the inbound hosts of a forwarding farm, here as well, and only hosts that relay for you:
-  a private address that is not listed ends the search without an origin. The DNS blocklist
-  and allowlist, Spamhaus DROP, PTR, SPF and same-subject checks evaluate the origin
-  (Spamhaus PBL answers are ignored for it), and its network collects the IP score. When no
-  originating address can be read, these checks skip the message. The relay itself never
+  originating address from the `Received` fields, top-down from the one the relay added: hops
+  from loopback (a content filter on the relay) or from the relay networks are passed over,
+  and the first other sending address is the origin. It is read from a field the relay
+  wrote, in the place where the relay's mail server writes the connecting address; the walk
+  stops at the origin, so the fields below it, which the sender may have written, never
+  choose it. List every internal hop of the relay, such as the inbound hosts of a forwarding
+  farm, here as well, and only hosts that relay for you: a private address that is not listed
+  ends the search without an origin. The DNS blocklist and allowlist, Spamhaus DROP, PTR, SPF
+  and same-subject checks evaluate the origin (Spamhaus PBL answers are ignored for it), and
+  its network collects the IP score. When no originating address can be read, these checks
+  skip the message, and so does `local_spoof` for the envelope domain. The relay itself never
   collects IP score, is never refused by the penalty box and skips the per-network connection
   limits; greylisting, the early-talker and HELO checks do not apply to it. This does **not**
   allow relaying. A network listed in `trusted-networks.txt` as well is trusted.
   `assp-ng config init` creates this file with comments only.
+
+  **Which relays are supported.** The address is read by the layout of the `Received` fields
+  that Postfix, Sendmail, Exim and Microsoft Exchange write with their default settings. There
+  the sender controls only its HELO name, its reverse DNS name and ident text, and ASSP-NG
+  does not take the address from them, except that a bare `[address]` in place of the name is
+  used when no other address was written (as Exim does for a client without a reverse name).
+  A qmail relay yields no origin, so its messages skip the IP-based checks. On a CommuniGate
+  relay an address literal in the client's HELO name can decide the origin. Some relay
+  settings write more sender-controlled text after the real address, which can then be taken
+  instead: in Postfix `smtpd_tls_received_header = yes` together with
+  `smtpd_tls_ask_ccert = yes` (the client certificate's name) and
+  `smtpd_sasl_authenticated_header = yes`, in Exim ident lookups and `helo_accept_junk_hosts`,
+  in Sendmail the `AllowBogusHELO` option. Keep these off on the relays you list. A debug rule
+  for the relay shows the address read from each message as a `SES origin ip=<address>` line
+  (`origin ip=-` when none was read; see [Start and verify](#7-start-and-verify)).
 
 All three hold one network per line in CIDR notation, IPv4 or IPv6, for example `192.0.2.0/24`
 or `2001:db8:1::/48`. A bare address is a single host. Host bits must be zero (`192.0.2.0/24`,
@@ -281,14 +293,22 @@ systemctl reload assp-ng-proxy
 ### DMARC action
 
 `dmarc.action` decides what a DMARC failure leads to. The default `score` adds the outcome
-scores (`checks.dmarc.score_reject`, `score_quarantine` and `score_none`, by the domain's policy) to the message
-score. `policy` also rejects the message when the sender domain's policy is `reject`. It is a
-recipient-level setting, so you can choose it per installation (`default.toml`), per domain
-(`domain.d/<domain>.toml`) or per mailbox (`user.d/<mailbox>.toml`):
+scores (`checks.dmarc.score_reject`, `score_quarantine` and `score_none`, by the domain's
+policy) to the message score. `policy` follows the sender domain's policy: `reject` rejects
+the message, `quarantine` adds the score and marks the message as suspicious, `none` adds the
+score. It is a recipient-level setting, so you can choose it per installation
+(`default.toml`), per domain (`domain.d/<domain>.toml`) or per mailbox
+(`user.d/<mailbox>.toml`):
 
 ```
 dmarc.action = "policy"
 ```
+
+DMARC fails only on evidence, so it needs the `spf` and `dkim` checks on: when either is off
+or exempt for the recipient, or could not finish (a full check pool, a timeout, a DNS error),
+the result is `temperror`, which adds no score and never rejects. The same holds for
+`local_spoof`: a local sender domain counts as forged only when DKIM was evaluated without a
+valid signature for it and, for the envelope domain, SPF was evaluated and did not pass.
 
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
@@ -319,8 +339,9 @@ assp-ng postfix apply
 ```
 
 `apply` backs up `/etc/postfix`, comments out (never deletes) the replaced `master.cf` entries,
-writes the changed `main.cf`, runs `postfix check`, restarts Postfix, starts ASSP-NG and verifies a test dialogue to each
-backend. It rolls back automatically if the verification fails, and you can roll back by hand:
+writes the changed `main.cf`, runs `postfix check`, restarts Postfix, starts ASSP-NG and
+verifies a test dialogue to each backend. It rolls back automatically if the verification
+fails, and you can roll back by hand:
 
 ```
 assp-ng postfix rollback
@@ -354,9 +375,11 @@ assp-ng debug off --all
 
 Each `debug.log` line carries the time, the session id and a direction: the SMTP dialogue
 (`C>P` client to ASSP-NG, `P>C`, `P>M` ASSP-NG to the MTA, `M>P`), `SES` for the session's
-`connect ip=… ptr=… listener=…` and `TLS <version>` lines, `CHK` for each check decision (phase,
-check, outcome, scores and duration in ms), `DNS` for the PTR lookup and `STATE` for the state
-mode at connect and on each change. AUTH payloads and message bodies are never written.
+`connect ip=… ptr=… listener=…` and `TLS <version>` lines (and in a relay session one
+`origin ip=…` line per message, `-` when no originating address was read), `CHK` for each
+check decision (phase, check, outcome, scores and duration in ms), `DNS` for the PTR lookup
+and the checks' DNS queries, and `STATE` for the state mode at connect and on each change.
+AUTH payloads and message bodies are never written.
 
 Warnings and errors of the libraries ASSP-NG uses (Redis, SQLAlchemy, asyncio) also go to
 `assp-ng.log`, with the same redaction. If the disk stalls, at most 10 000 log records and
@@ -379,8 +402,9 @@ assp-ng notify --event test --message "alert test" --force
 `assp-ng.toml`, and ignores what it cannot use there, so a broken configuration never stops a
 failure alert. Each event is sent at most once per `alerts.min_interval` (default 30 minutes),
 also across runs: the time of the last attempt is kept in `/run/assp-ng-notify/` (root only;
-the `assp-ng-notify@.service` unit, or else the first run, creates it). Within the interval the command prints
-`suppressed (rate limit)` and exits 0; `--force` sends anyway. `assp-ng status` and
+the `assp-ng-notify@.service` unit, or else the first run, creates it). Within the interval
+the command prints `suppressed (rate limit)` and exits 0; `--force` sends anyway.
+`assp-ng status` and
 `assp-ng debug` likewise need only `paths.run` and keep working while another configuration
 file is broken.
 

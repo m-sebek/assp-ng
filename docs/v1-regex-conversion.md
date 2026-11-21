@@ -36,7 +36,15 @@ per line.
   once per text (`RegexFile.search`).
 - Rules with an alternation at the top level (`a|b|c`) are split into one rule per alternative
   so each gets its own hit.
-- The search time limit is an ASSP-NG setting; v1 used `maxBombSearchTime`.
+- The search time limit is an ASSP-NG setting; v1 used `maxBombSearchTime`. It is one budget
+  per rule file and message, shared by all the texts the file is searched in (for example
+  every `From:` address for `sender.txt`); the matches found before it runs out count.
+- The HELO and PTR files are weighted as in v1: the weights of the `invalid-*` rules a name
+  matches add up, and a sum below 1 scales the check's score (the `=>0.5` rules of
+  `invalid-ptr.txt` and `\.user=>0.5` in `invalid-helo.txt` alone give half the score).
+- `same-subject-skip.txt` is searched once in the subject and once in the header field names,
+  which are joined one per line. A rule anchored with `^` or `$` therefore matches only the
+  first or last field name (no `MULTILINE` flag); the shipped rules are unanchored.
 
 ## Changes made during the conversion
 

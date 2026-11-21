@@ -126,8 +126,8 @@ in the user's production none was disabled (marked †).
 | `helo_format` | DoInvalidFormatHelo | HEADER | score | 10 / 10 |
 | `ptr` † | DoReversed, DoInvalidPTR | HEADER | score | missing 10 / 10, generic 15 / 15 |
 | `sender_domain` | DoDomainCheck, invalid TLD | HEADER | score | no MX 10 / 10, no MX and no A 15 / 15, invalid TLD 15 / 15 |
-| `spf` | ValidateSPF | HEADER | score | pass −5 / 0, neutral 5 / 5, softfail 20 / 20, fail 30 / 30, temperror and permerror 10 / 10, none 0 / 0 |
-| `dkim` | (new) | HEADER | score | pass −5 / 0, fail 5 / 0, none 0 / 0 |
+| `spf` | ValidateSPF | HEADER | score | pass −5 / 0, neutral 5 / 5, softfail 20 / 20, fail 30 / 30, permerror 10 / 10, temperror neutral (ruling R27), none 0 / 0 |
+| `dkim` | (new) | HEADER | score | pass −5 / 0, fail 5 / 0 (only temperror signatures: neutral, R27), none 0 / 0 |
 | `dmarc` | (new) | HEADER | score, see 4.6 | fail with `p=reject` 30 / 0, `p=quarantine` 15 / 0, `p=none` 0 / 0 |
 | `local_spoof` | DoNoSpoofing, DoNoValidLocalSender | HEADER | score | 20 / 20 |
 | `dnsbl` | ValidateRBL | HEADER | block | listed 100 / 100, partial 50 / 50 |
@@ -206,7 +206,10 @@ timeouts are neutral.
 **`local_spoof`.** An unauthenticated message from outside the trusted networks uses a local
 domain in its envelope sender or in `From:`, and that domain is not authenticated: neither SPF
 pass for the envelope domain nor a valid DKIM signature for the local domain. This covers v1's
-NoSpoofing and NoValidLocalSender. Forwarding services and web forms that send as a local
+NoSpoofing and NoValidLocalSender. It hits only on definitive evidence (final review): DKIM was
+evaluated without a covering pass and, for the envelope domain, SPF was evaluated and did not
+pass. DKIM or SPF not evaluated (off, exempt, pool busy, timeout, a relayed message without an
+originating address) or a temporary error is neutral, so the check needs `spf` and `dkim` on. Forwarding services and web forms that send as a local
 domain keep working if the domain's SPF or DKIM covers them.
 
 ### 4.5 SPF and DKIM
@@ -214,7 +217,8 @@ domain keep working if the domain's SPF or DKIM covers them.
 **`spf`.** `check_host()` (RFC 7208) for the envelope sender's domain; for a null sender, for
 the HELO name (RFC 7208 2.3). It runs in the check thread pool (5.2) and starts right after
 `MAIL FROM` is accepted. The result is one of `pass, fail, softfail, neutral, none, temperror,
-permerror`, each with its own score. A thread pool overflow or timeout counts as `temperror`.
+permerror`, each with its own score. A thread pool overflow or timeout counts as `temperror`,
+which is neutral like every `temperror` (ruling R27: our DNS trouble never scores).
 
 **`dkim`.** Every `DKIM-Signature` field is verified, up to `checks.dkim.max_signatures`
 (system, default 5), in the check thread pool, with a minimum RSA key of 1024 bits and Ed25519
@@ -235,7 +239,10 @@ In-house, following RFC 7489:
 - **Alignment:** relaxed or strict per `aspf` and `adkim`, against the SPF-authenticated
   envelope domain and the domains of verified DKIM signatures.
 - **Result:** `pass` (aligned SPF or DKIM pass), `fail` (neither) with the published policy,
-  `none` (no record), `temperror`.
+  `none` (no record), `temperror`. Without an aligned pass the result is `temperror`, not
+  `fail`, when SPF or DKIM was not evaluated (off, exempt, pool busy, timeout) or an aligned
+  SPF or DKIM result is `temperror` (final review C1): DMARC never fails, and `policy` never
+  rejects, on missing or temporary evidence. Late `_dmarc` answers are `temperror` too.
 - `pct` below 100 and `t=y` (DMARCbis testing mode) lower the applied policy by one step
   (`reject` → `quarantine` → `none`).
 
