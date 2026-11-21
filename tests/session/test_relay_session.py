@@ -19,9 +19,15 @@ LISTING = ("4.4.8.8.bl.spamcop.net", "A")
 OK = Reply.of(250, "2.0.0 Ok")
 QUEUED = Reply.of(250, "2.0.0 Ok: queued as FAKE1")
 REJECTED = Reply.of(554, "5.7.1 Rejected by policy")
-RELAYED = (b"Received: from mail.sender.example (mail.sender.example [8.8.4.4])\r\n"
-           b"\tby backup.example.com (Postfix) with ESMTPS id 4AbC;\r\n"
+# The relay's own hop (inside the relay networks) on top, then the origin's field, then a
+# field the sender forged to name a clean address (ruling R25: never read).
+RELAYED = (b"Received: from backup-in.example.com (backup-in.example.com [1.2.3.9])\r\n"
+           b"\tby backup.example.com (Postfix) with ESMTP id 5DeF;\r\n"
+           b"\tThu, 19 Nov 2026 10:00:01 +0100\r\n"
+           b"Received: from mail.sender.example (mail.sender.example [8.8.4.4])\r\n"
+           b"\tby backup-in.example.com (Postfix) with ESMTPS id 4AbC;\r\n"
            b"\tThu, 19 Nov 2026 10:00:00 +0100\r\n"
+           b"Received: from good ([9.9.9.9]) by [1.2.3.4]\r\n"
            b"From: alice@remote.example\r\nSubject: hello\r\n\r\nbody\r\n")
 
 
@@ -61,7 +67,8 @@ async def test_the_origin_is_known_before_the_header_lookups(
     assert session._info.relay and not session._info.trusted
     dns = cast(FakeDns, proxy.deps.services.dns)
     assert LISTING in dns.calls
-    assert not any(name.startswith("4.3.2.1.") for name, _ in dns.calls)  # not the relay
+    assert not any(name.startswith(("4.3.2.1.", "9.3.2.1.", "9.9.9.9."))
+                   for name, _ in dns.calls)  # not the relay's hops, not the forged field
     assert proxy.resolver.lookups[-1].exploded == "8.8.4.4"  # the origin's PTR
     assert "SES origin ip=8.8.4.4" in taps
     assert (await proxy.box.status(ORIGIN_NET)).blocked_until is not None  # 100 IP score

@@ -4,9 +4,17 @@
 A client in ``/etc/assp-ng/relay-networks.txt`` (and not in the trusted networks: trusted wins)
 is a relay, for example a backup MX or a provider's forwarding host. Its own address says
 nothing about the mail, so for each message the session reads the **originating address** from
-the buffered header, right before the HEADER lookups start (ruling R21): the first ``Received``
-field whose ``by`` part names the relay (its confirmed PTR name or its address), else the
-topmost one, and in it the address of the ``from`` part.
+the buffered header, right before the HEADER lookups start (ruling R21).
+
+The ``Received`` fields are read top-down along the trusted chain (ruling R25, the walk that
+SpamAssassin does over its trusted networks): the topmost field was added by the relay that
+handed the message to us; the address in its ``from`` part is the host that relay received the
+message from. A loopback address (a content filter on the relay) or an address in the relay
+networks is a hop of the relay itself, so the walk goes on to the next field down; the first
+other address is the origin. Nothing below it is read: those fields may be written by the
+sender, so a field is never chosen by what its ``by`` part says. The walk stops without an
+origin at a field without a readable address, at a private (or otherwise non-public) address
+outside the relay networks, after 20 fields, or when the fields run out.
 
 The IP-based checks (``dnsbl``, ``rwl``, ``droplist``, ``ptr``, ``same_subject``) and SPF then
 evaluate that address through ``ip_for``, and every IP score of the message goes to its network
@@ -19,17 +27,21 @@ next to the client address it already shows.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
-from asspng.checks.base import CheckContext, SessionInfo, TransactionInfo
+from asspng.checks.base import CheckContext, TransactionInfo
 from asspng.net.ipnet import IPAddress, is_private, network_key, parse_ip
 
+MAX_HOPS = 20  # the walk reads at most this many Received fields
 _BY = re.compile(r"\bby\s+([^\s;()]+)", re.IGNORECASE)
 _FROM = re.compile(r"\s*from\s", re.IGNORECASE)
-# An address literal; Exim's ``helo=[...]`` is the client's HELO name, not its address.
-_LITERAL = re.compile(r"(?<!helo=)\[(?:ipv6:)?([0-9a-f:.]+)\]", re.IGNORECASE)
-# Microsoft (and qmail) write the address in parentheses, without brackets.
-_BARE = re.compile(r"\(\s*([0-9a-f:.]+)\s*\)", re.IGNORECASE)
+# The address tokens of a from part, in text order: an address literal (``[a.b.c.d]``,
+# ``[IPv6:...]``, ``[...]``) or a bare address in parentheses (Microsoft, qmail). A token right
+# after ``helo=`` or ``helo `` is the client's HELO (Exim ``helo=[x]``, qmail ``(HELO [x])``).
+_TOKEN = re.compile(
+    r"(?P<helo>\bhelo(?:\s*=\s*|\s+))?"
+    r"(?:\[(?:ipv6:)?(?P<literal>[0-9a-f:.]+)\]|\(\s*(?P<bare>[0-9a-f:.]+)\s*\))",
+    re.IGNORECASE)
 
 
 def received_by(value: str) -> str | None:
@@ -57,22 +69,27 @@ def received_values(header: bytes) -> list[str]:
             for parts in fields]
 
 
-def _name(text: str) -> str:
-    """A host name or address for comparison: an address in canonical form (brackets and an
-    ``IPv6:`` tag removed), a name in lower case without a trailing dot."""
-    name = text.strip().lower().rstrip(".")
-    literal = name[1:-1] if name.startswith("[") and name.endswith("]") else name
-    if literal.startswith("ipv6:"):
-        literal = literal[5:]
-    try:
-        return str(parse_ip(literal))
-    except ValueError:
-        return name
-
-
-def _address(texts: Sequence[str]) -> IPAddress | None:
-    """The last of ``texts`` that is an address."""
-    for text in reversed(texts):
+def _from_address(value: str) -> IPAddress | None:
+    """The address of a ``Received`` value's ``from`` part (the text before ``by``): the last
+    address token that parses and is not a HELO (marked by ``helo=`` or ``helo `` inside a
+    comment). Postfix, Exim and Sendmail put the connecting address last; Microsoft and qmail
+    put it after the HELO, which may be a literal."""
+    found = _BY.search(value)
+    part = value[:found.start()] if found else value
+    if not _FROM.match(part):
+        return None
+    tokens: list[str] = []
+    depth, pos = 0, 0  # parenthesis depth at ``pos``
+    for match in _TOKEN.finditer(part):
+        depth += part.count("(", pos, match.start()) - part.count(")", pos, match.start())
+        # A HELO marker counts only inside a comment, where Exim and qmail write it; outside
+        # one it is part of the client's own EHLO name.
+        if match["helo"] is None or depth <= 0:
+            tokens.append(match["literal"] or match["bare"])
+        depth += part.count("(", match.start(), match.end()) - part.count(
+            ")", match.start(), match.end())
+        pos = match.end()
+    for text in reversed(tokens):
         try:
             return parse_ip(text)
         except ValueError:
@@ -80,44 +97,33 @@ def _address(texts: Sequence[str]) -> IPAddress | None:
     return None
 
 
-def _from_address(value: str) -> IPAddress | None:
-    """The address of a ``Received`` value's ``from`` part (the text before ``by``): its last
-    address literal, else (Microsoft) the last address in parentheses."""
-    found = _BY.search(value)
-    part = value[:found.start()] if found else value
-    if not _FROM.match(part):
-        return None
-    literal = _address(_LITERAL.findall(part))
-    return literal if literal is not None else _address(_BARE.findall(part))
+def originating_ip(received: Sequence[str], is_relay: Callable[[IPAddress], bool]
+                   ) -> IPAddress | None:
+    """The originating address of relayed mail, walking the ``received`` values top-down
+    (ruling R25): a loopback ``from`` address or one for which ``is_relay`` is true is a hop of
+    the relay, so the walk goes on; the first other address is the origin. None when a field
+    has no readable ``from`` address, the origin is private, link-local, unspecified,
+    reserved, documentation space or multicast, or no origin is found within ``MAX_HOPS``
+    fields."""
+    for value in received[:MAX_HOPS]:
+        address = _from_address(value)
+        if address is None:
+            return None
+        if address.is_loopback or is_relay(address):
+            continue
+        if is_private(address) or address.is_multicast:
+            return None
+        return address
+    return None
 
 
-def originating_ip(received: Sequence[str], relay_names: Sequence[str]) -> IPAddress | None:
-    """The originating address of relayed mail: from the first ``received`` value (topmost
-    first) whose ``by`` host is one of ``relay_names`` (host names or addresses), else from the
-    topmost one. None when there is no such field, its ``from`` part has no address, or the
-    address is private, loopback, link-local, unspecified, reserved or multicast."""
-    if not received:
-        return None
-    names = {_name(name) for name in relay_names if name.strip()}
-    chosen = next((value for value in received
-                   if (host := received_by(value)) is not None and _name(host) in names),
-                  received[0])
-    address = _from_address(chosen)
-    if address is None or is_private(address) or address.is_multicast:
-        return None
-    return address
-
-
-def note_origin(txn: TransactionInfo, session: SessionInfo, header: bytes, v4_prefix: int,
-                v6_prefix: int) -> IPAddress | None:
+def note_origin(txn: TransactionInfo, header: bytes, is_relay: Callable[[IPAddress], bool],
+                v4_prefix: int, v6_prefix: int) -> IPAddress | None:
     """Read the originating address of a relay session's message from its ``header`` block
     and set ``txn.origin_ip`` and ``txn.origin_net`` (the network key with the session's
-    prefixes; "" when unknown). The relay is named by its confirmed PTR name and its
-    address."""
-    names = [str(session.client_ip)]
-    if session.ptr is not None and session.ptr.name:
-        names.append(session.ptr.name)
-    origin = originating_ip(received_values(header), names)
+    prefixes; "" when unknown). ``is_relay`` tells whether an address is in the relay
+    networks."""
+    origin = originating_ip(received_values(header), is_relay)
     txn.origin_ip = origin
     txn.origin_net = "" if origin is None else network_key(origin, v4_prefix, v6_prefix)
     return origin

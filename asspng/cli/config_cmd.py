@@ -245,11 +245,13 @@ def _install_regex_files(etc: Path) -> list[str]:
 RELAY_NETWORKS_TEXT = """\
 # Relay networks: mail servers that relay mail to us for others, such as a backup MX or
 # a provider's forwarding hosts. For mail from them ASSP-NG reads the originating address
-# from the Received fields: the DNS blocklist, allowlist, DROP, PTR, SPF and same-subject
-# checks evaluate that address, and their IP score goes to its network, never to the
-# relay. Greylisting, the early-talker and HELO checks, the per-network connection limits
-# and the penalty box do not apply to the relay itself. A relay network does not allow
-# relaying to other domains; a network that is also in trusted-networks.txt is trusted.
+# from the Received fields, top-down, passing over hops from loopback and from these
+# networks: list every internal hop of the relay here too. The DNS blocklist, allowlist,
+# DROP, PTR, SPF and same-subject checks evaluate that address, and their IP score goes to
+# its network, never to the relay. Greylisting, the early-talker and HELO checks, the
+# per-network connection limits and the penalty box do not apply to the relay itself. A
+# relay network does not allow relaying to other domains; a network that is also in
+# trusted-networks.txt is trusted.
 #
 # One network per line in CIDR notation, IPv4 or IPv6, for example 192.0.2.0/24 or
 # 2001:db8:1::/48; a bare address is a single host. Host bits must be zero. '#' starts a

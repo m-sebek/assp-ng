@@ -431,9 +431,16 @@ the per-signature DKIM results and the DMARC result (with domain and policy). Ch
 `trusted-networks.txt`) lists mail servers that relay mail to us for others: a backup MX, a
 provider's forwarding hosts. For a session from such a network:
 
-- the **originating address** is taken from the topmost `Received` field that the relay added
-  (the first `Received` whose `by` part names the relay, else the topmost one), reading the
-  bracketed address of the `from` part;
+- the **originating address** is found by walking the `Received` fields top-down along the
+  trusted chain (ruling R25), never by what a field's `by` part says, since the fields below
+  the origin may be forged by the sender. Start at the topmost field, the one the relay added.
+  Read the address of its `from` part: the last address literal or bare address in
+  parentheses, leaving out a HELO inside a comment (`helo=[x]`, `(HELO [x])`). A loopback
+  address (a content filter on the relay) or an address in the relay networks is a hop of the
+  relay, so the walk goes on to the next field; the first other address is the origin. There
+  is none when a field has no readable address, when that address is private, link-local,
+  reserved, unspecified, documentation space or multicast (internal hops must be listed in
+  `relay-networks.txt` to be walked past), or after 20 fields;
 - `dnsbl`, `rwl`, `droplist`, `ptr` and `same_subject` use the originating address, and their IP
   score goes to the originating network;
 - `early_talker`, `helo_*` and the core's connection checks are not applied to the relay

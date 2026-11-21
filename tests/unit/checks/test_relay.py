@@ -33,7 +33,7 @@ from asspng.checks.relay import (
 )
 from asspng.checks.sender import LocalSpoofCheck
 from asspng.net.dns import PtrResult
-from asspng.net.ipnet import parse_ip
+from asspng.net.ipnet import IPAddress, NetworkSet, parse_ip
 from asspng.smtp.address import Address
 from asspng.smtp.replies import Reply
 from tests.conftest import FakeClock
@@ -44,13 +44,19 @@ from tests.unit.checks.test_dnsbl import REV, DnsblEnv, Records, make
 RELAY = "relay.example.org"
 RELAY_IP = "1.2.3.4"
 RELAY_NET = "1.2.3.4/32"
-NAMES = [RELAY, RELAY_IP]
 ORIGIN = "8.8.4.4"  # the shared test environment's address: its DNSBL names use REV
 ORIGIN_NET = "8.8.4.0/24"
 V6 = "2a00:1450:4001:80b::200e"
+# The relay networks: the relay's own and an internal hop of a provider's forwarding farm.
+RELAYS = NetworkSet([ip_network("1.2.3.0/24"), ip_network("10.1.1.0/24"),
+                     ip_network("2a01:4f8:1::/48")])
 
 
-# --- originating_ip -----------------------------------------------------------------------
+def is_relay(address: IPAddress) -> bool:
+    return address in RELAYS
+
+
+# --- originating_ip: the from part of one field -------------------------------------------
 
 @pytest.mark.parametrize("received,expected", [
     # Postfix
@@ -58,17 +64,35 @@ V6 = "2a00:1450:4001:80b::200e"
      "(Postfix) with ESMTPS id 4AbC; Thu, 19 Nov 2026 10:00:00 +0100", ORIGIN),
     ("from helo.example (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP",
      ORIGIN),
+    ("from [9.9.9.9] (unknown [8.8.4.4]) by relay.example.org (Postfix)", ORIGIN),
     # Exim: with and without a name, a port and an address literal as the HELO
     ("from host.sender.example ([8.8.4.4] helo=host.sender.example) by relay.example.org "
      "with esmtps (Exim 4.96) id 1abc", ORIGIN),
     ("from [8.8.4.4] (helo=host.sender.example) by relay.example.org with esmtp (Exim 4.96)",
      ORIGIN),
     ("from host ([8.8.4.4]:51234 helo=[9.9.9.9]) by relay.example.org with esmtp", ORIGIN),
-    # Microsoft: the address in parentheses, without brackets (also in the by part)
+    ("from host ([8.8.4.4] helo=[9.9.9.9]) by relay.example.org with esmtp", ORIGIN),
+    ("from [8.8.4.4] (helo=[9.9.9.9]) by relay.example.org with esmtp", ORIGIN),
+    ("from [8.8.4.4] (HELO = [192.168.1.10]) by relay.example.org with esmtp", ORIGIN),
+    # Microsoft: the address in parentheses, without brackets (also in the by part), after
+    # the EHLO name, which may be an address literal
     ("from EUR01-VE1-obe.outbound.protection.example (8.8.4.4) by relay.example.org "
      "(10.20.30.40) with Microsoft SMTP Server (version=TLS1_2) id 15.20.1", ORIGIN),
     ("from h.example (2a00:1450:4001:80b::200e) by relay.example.org with Microsoft SMTP "
      "Server", V6),
+    ("from [9.9.9.9] (8.8.4.4) by relay.example.org with Microsoft SMTP Server", ORIGIN),
+    ("from [192.168.1.10] (8.8.4.4) by relay.example.org with Microsoft SMTP Server", ORIGIN),
+    ("from [IPv6:2a00:1450::1] (2a00:1450:4001:80b::200e) by relay.example.org", V6),
+    # qmail: the HELO, then the address
+    ("from unknown (HELO [9.9.9.9]) (8.8.4.4) by relay.example.org with SMTP", ORIGIN),
+    ("from unknown (HELO mail.sender.example) (8.8.4.4) by relay.example.org with SMTP",
+     ORIGIN),
+    # a HELO marker counts only inside a comment, where Exim and qmail write it: an EHLO
+    # name that spells one cannot hide the real address or bring its own forward
+    ("from helo (8.8.4.4) by relay.example.org with Microsoft SMTP Server", ORIGIN),
+    ("from [9.9.9.9]helo= (8.8.4.4) by relay.example.org with Microsoft SMTP Server",
+     ORIGIN),
+    ("from helo= [8.8.4.4] by relay.example.org", ORIGIN),
     # IPv6 literals
     ("from h.example (h.example [IPv6:2a00:1450:4001:80b::200e]) by relay.example.org", V6),
     ("from h.example ([2a00:1450:4001:80b::200e]) by relay.example.org", V6),
@@ -78,7 +102,7 @@ V6 = "2a00:1450:4001:80b::200e"
     ("FROM h.example\t(h.example [8.8.4.4])\tBY relay.example.org", ORIGIN),
 ])
 def test_originating_ip_formats(received: str, expected: str) -> None:
-    assert originating_ip([received], NAMES) == parse_ip(expected)
+    assert originating_ip([received], is_relay) == parse_ip(expected)
 
 
 @pytest.mark.parametrize("received", [
@@ -87,8 +111,8 @@ def test_originating_ip_formats(received: str, expected: str) -> None:
     ["from unknown by relay.example.org with SMTP"],
     ["(qmail 1234 invoked from network); 19 Nov 2026 10:00:00 -0000"],
     ["from h (h [not-an-address]) by relay.example.org"],
+    ["from h (helo=[8.8.4.4]) by relay.example.org"],  # only a HELO literal
     ["from h (h [10.1.2.3]) by relay.example.org"],  # private
-    ["from localhost (localhost [127.0.0.1]) by relay.example.org"],  # loopback
     ["from h (h [169.254.1.1]) by relay.example.org"],  # link-local
     ["from h (h [fe80::1]) by relay.example.org"],  # link-local
     ["from h (h [224.0.0.5]) by relay.example.org"],  # multicast
@@ -98,38 +122,61 @@ def test_originating_ip_formats(received: str, expected: str) -> None:
     ["from h (h [203.0.113.5]) by relay.example.org"],  # documentation range
 ])
 def test_originating_ip_none(received: list[str]) -> None:
-    assert originating_ip(received, NAMES) is None
+    assert originating_ip(received, is_relay) is None
 
 
-def test_only_a_private_origin_is_none_even_with_public_fields_below() -> None:
+# --- originating_ip: the walk down the trusted chain (ruling R25) ------------------------
+
+def test_a_forged_lower_field_naming_the_relay_is_ignored() -> None:
+    received = ["from evil (unknown [6.6.6.6]) by backup.example.com (Postfix)",
+                "from good ([9.9.9.9]) by [1.2.3.4]",
+                "from good ([9.9.9.9]) by static.4.3.2.1.isp.example"]
+    assert originating_ip(received, is_relay) == parse_ip("6.6.6.6")
+
+
+def test_a_content_filter_hop_on_loopback_is_walked_past() -> None:
+    received = ["from localhost (localhost [127.0.0.1]) by backup.example.com (Postfix)",
+                "from localhost ([::1]) by backup.example.com (amavisd-new)",
+                "from mail.sender.example (mail.sender.example [8.8.4.4]) by "
+                "backup.example.com (Postfix)",
+                "from inner (inner [9.9.9.9]) by mail.sender.example"]
+    assert originating_ip(received, is_relay) == parse_ip(ORIGIN)
+
+
+def test_hops_inside_the_relay_networks_are_walked_past() -> None:
+    received = ["from fwd-out (fwd-out [1.2.3.4]) by fwd-final.provider.example",
+                "from fwd-in (fwd-in [10.1.1.7]) by fwd-out.provider.example",
+                "from fwd-v6 (fwd-v6 [IPv6:2a01:4f8:1::25]) by fwd-in.provider.example",
+                "from localhost (localhost [127.0.0.1]) by fwd-v6.provider.example",
+                "from mail.sender.example (mail.sender.example [8.8.4.4]) by "
+                "fwd-mx.provider.example",
+                "from inner (inner [9.9.9.9]) by mail.sender.example"]
+    assert originating_ip(received, is_relay) == parse_ip(ORIGIN)
+    assert originating_ip(received, lambda address: False) == parse_ip(RELAY_IP)
+
+
+def test_a_private_hop_outside_the_relay_networks_ends_the_walk() -> None:
     received = ["from inner (inner [10.0.0.9]) by relay.example.org",
                 "from mail.sender.example (mail.sender.example [8.8.4.4]) by inner"]
-    assert originating_ip(received, NAMES) is None
+    assert originating_ip(received, is_relay) is None
 
 
-def test_the_field_the_relay_added_wins_over_the_topmost() -> None:
-    received = [
-        "from relay.example.org (relay.example.org [1.2.3.4]) by fwd.other.example (Postfix)",
-        "from mail.sender.example (mail.sender.example [8.8.4.4]) by relay.example.org "
-        "(Postfix) with ESMTPS",
-        "from inner.sender.example (inner [9.9.9.9]) by mail.sender.example",
-    ]
-    assert originating_ip(received, NAMES) == parse_ip(ORIGIN)
-    assert originating_ip(received, ["Relay.Example.ORG."]) == parse_ip(ORIGIN)
-    # no field names the relay: the topmost one
-    assert originating_ip(received, ["other.example"]) == parse_ip(RELAY_IP)
-    assert originating_ip(received, []) == parse_ip(RELAY_IP)
+def test_an_unreadable_field_ends_the_walk() -> None:
+    received = ["from unknown by backup.example.com with SMTP",
+                "from mail.sender.example (mail.sender.example [8.8.4.4]) by unknown"]
+    assert originating_ip(received, is_relay) is None
+    received = ["from fwd (fwd [1.2.3.5]) by backup.example.com",
+                "(qmail 1234 invoked from network); 19 Nov 2026 10:00:00 -0000",
+                "from mail.sender.example (mail.sender.example [8.8.4.4]) by fwd"]
+    assert originating_ip(received, is_relay) is None
 
 
-def test_the_relay_named_by_its_address() -> None:
-    received = ["from x (x [9.9.9.9]) by fwd.other.example",
-                "from y (y [8.8.4.4]) by [1.2.3.4] with SMTP",
-                "from z (z [8.8.8.8]) by [IPv6:2a00:1450:4001:80b::1] with SMTP"]
-    assert originating_ip(received, [RELAY_IP]) == parse_ip(ORIGIN)
-    assert originating_ip(received, ["2a00:1450:4001:80b:0::1"]) == parse_ip("8.8.8.8")
-    assert originating_ip(received, ["relay.Example.org. "]) == parse_ip("9.9.9.9")
-    by_name = ["from y (y [8.8.4.4]) by Relay.Example.ORG. (Postfix)"]
-    assert originating_ip(by_name, NAMES) == parse_ip(ORIGIN)
+def test_only_relay_hops_and_at_most_twenty_fields() -> None:
+    hop = "from fwd (fwd [1.2.3.5]) by fwd.provider.example"
+    origin = "from mail.sender.example (mail.sender.example [8.8.4.4]) by fwd"
+    assert originating_ip([hop] * 3, is_relay) is None
+    assert originating_ip([hop] * 19 + [origin], is_relay) == parse_ip(ORIGIN)
+    assert originating_ip([hop] * 20 + [origin], is_relay) is None
 
 
 def test_received_values_unfold_and_match_the_name_only() -> None:
@@ -163,21 +210,20 @@ def relay_env(etc_dir: Path, clock: FakeClock, records: Records | None = None,
 
 def test_note_origin_sets_the_transaction(etc_dir: Path, fake_clock: FakeClock) -> None:
     e = relay_env(etc_dir, fake_clock, origin=None)
-    e.session.ptr = PtrResult(RELAY, False)
-    header = (b"Received: from fwd (fwd [9.9.9.9]) by other.example\r\n"
+    header = (b"Received: from fwd (fwd [1.2.3.9]) by relay.example.org\r\n"
               b"Received: from mail.sender.example (mail.sender.example [8.8.4.4])\r\n"
-              b"\tby relay.example.org (Postfix) with ESMTPS;\r\n"
-              b"\tThu, 19 Nov 2026 10:00:00 +0100\r\nSubject: x\r\n")
-    assert note_origin(e.txn, e.session, header, 24, 64) == parse_ip(ORIGIN)
+              b"\tby fwd.example.org (Postfix) with ESMTPS;\r\n"
+              b"\tThu, 19 Nov 2026 10:00:00 +0100\r\n"
+              b"Received: from good ([9.9.9.9]) by [1.2.3.4]\r\nSubject: x\r\n")
+    assert note_origin(e.txn, header, is_relay, 24, 64) == parse_ip(ORIGIN)
     assert (e.txn.origin_ip, e.txn.origin_net) == (parse_ip(ORIGIN), ORIGIN_NET)
-    # without the PTR name only the relay's address names it: the topmost field
-    e.session.ptr = PtrResult(None, False, RELAY)  # unconfirmed names do not count
-    assert note_origin(e.txn, e.session, header, 32, 64) == parse_ip("9.9.9.9")
-    assert e.txn.origin_net == "9.9.9.9/32"
-    by_address = b"Received: from x (x [2a00:1450:4001:80b::200e]) by [1.2.3.4]\r\n" + header
-    assert note_origin(e.txn, e.session, by_address, 24, 48) == parse_ip(V6)
+    # without the relay networks the relay's own hop is the topmost public address
+    assert note_origin(e.txn, header, lambda address: False, 32, 64) == parse_ip("1.2.3.9")
+    assert e.txn.origin_net == "1.2.3.9/32"
+    v6 = b"Received: from x (x [2a00:1450:4001:80b::200e]) by relay.example.org\r\n"
+    assert note_origin(e.txn, v6, is_relay, 24, 48) == parse_ip(V6)
     assert e.txn.origin_net == "2a00:1450:4001::/48"
-    assert note_origin(e.txn, e.session, b"Subject: x\r\n", 24, 64) is None
+    assert note_origin(e.txn, b"Subject: x\r\n", is_relay, 24, 64) is None
     assert (e.txn.origin_ip, e.txn.origin_net) == (None, "")
 
 

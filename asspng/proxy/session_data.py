@@ -219,7 +219,9 @@ def _note_origin(session: Session, txn: TransactionInfo, header: bytes) -> None:
     """Read the originating address of a relay session's message from its header block
     (bounded by ``HEADER_LIMIT``) on the event loop, before the HEADER prefetch (ruling R21).
     The debug tap shows it next to the client address it already shows."""
-    origin = note_origin(txn, session._info, header, session._int("network.ipv4_prefix"),
+    relays = session._deps.config.relay
+    origin = note_origin(txn, header, lambda address: address in relays,
+                         session._int("network.ipv4_prefix"),
                          session._int("network.ipv6_prefix"))
     session._tap.line(SES, f"origin ip={'-' if origin is None else origin}")
 
