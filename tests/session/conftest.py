@@ -15,10 +15,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
 
-import dkim.dnsplug  # type: ignore[import-untyped]
 import pytest
 import spf  # type: ignore[import-untyped]
 
+import asspng.auth.dkim
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Check, CheckContext
 from asspng.checks.dnsbl import DnsblAlerts
@@ -337,7 +337,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
             dns = dns or FakeDns()
             # pyspf and dkimpy resolve through their own hooks: give them the same records
             monkeypatch.setattr(spf, "DNSLookup", dns.spf_lookup)
-            monkeypatch.setattr(dkim.dnsplug, "get_txt", dns.dkim_txt)
+            monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", dns.dkim_txt)
             services = CheckServices(
                 dns=dns, pool=pool, psl=public_suffixes(), domains=domains,
                 hostname=str(snap.system["hostname"]),

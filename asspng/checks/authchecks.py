@@ -17,13 +17,15 @@ from asspng.smtp.address import AddressError, normalize_domain
 from asspng.smtp.replies import Reply
 
 _SCORED = {"fail": "fail", "softfail": "softfail", "neutral": "neutral",
-           "temperror": "error", "permerror": "error", "none": "none"}
+           "permerror": "error", "none": "none"}
 
 
 class SpfCheck:
     """SPF is started at MAIL FROM and scored with the message: ``pass`` earns ``bonus_pass``,
-    ``fail``, ``softfail`` and ``neutral`` their scores, ``temperror`` and ``permerror`` the
-    ``error`` scores, ``none`` the ``none`` scores. For a relay session (spec 5.4) it starts at
+    ``fail``, ``softfail`` and ``neutral`` their scores, ``permerror`` the ``error`` scores,
+    ``none`` the ``none`` scores. ``temperror`` (also a full pool or a timeout) is neutral
+    (ruling R27: our own DNS trouble never scores), but the result is still recorded for
+    ``local_spoof``, DMARC and the maillog. For a relay session (spec 5.4) it starts at
     HEADER for the message's originating address, never for the relay's own; the origin's
     HELO name is not reliably known, so it is empty (ruling R21b: a null sender gets
     ``none``). Without an originating address SPF is skipped (neutral)."""
@@ -62,6 +64,8 @@ class SpfCheck:
             return NEUTRAL
         ctx.txn.auth.spf = found
         ctx.txn.log["spf"] = found.result
+        if found.result == "temperror":
+            return NEUTRAL
         reason = f"SPF {found.result} for {found.domain}"
         if found.result == "pass":
             return CheckResult(False, bonus=cast(int, ctx.setting("checks.spf.bonus_pass")),
@@ -78,8 +82,10 @@ class SpfCheck:
 
 class DkimCheck:
     """DKIM is verified in the pool over a private reader of the whole message. Any passing
-    signature earns ``bonus_pass``; signatures but none passing score ``fail``; no signature is
-    neutral. A full pool or a timeout leaves the result unset (neutral)."""
+    signature earns ``bonus_pass``; signatures but none passing score ``fail``, unless every
+    one of them has a temporary error (ruling R27: neutral, logged ``temperror``); no
+    signature is neutral. A full pool, a timeout or an unreadable message leaves the result
+    unset (neutral)."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})
@@ -120,6 +126,9 @@ class DkimCheck:
                                reason=f"DKIM pass for {passed.domain}")
         if not found:
             ctx.txn.log["dkim"] = "none"
+            return NEUTRAL
+        if all(s.result == "temperror" for s in found):
+            ctx.txn.log["dkim"] = "temperror"
             return NEUTRAL
         ctx.txn.log["dkim"] = "fail"
         return CheckResult(True, msg_score=cast(int, ctx.setting("checks.dkim.score_fail")),
@@ -185,7 +194,7 @@ class DmarcCheck:
                 assert isinstance(domain, str)
                 outcome = await evaluate_dmarc(
                     _LookupsDns(ctx.lookups, ctx.services.dns, txn.number), ctx.services.psl,
-                    domain, txn.auth.spf, txn.auth.dkim or [])
+                    domain, txn.auth.spf, txn.auth.dkim)
         except Exception:  # pool busy, parse timeout, resolver failure
             return NEUTRAL
         txn.auth.dmarc = outcome

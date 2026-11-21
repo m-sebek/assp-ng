@@ -2,13 +2,20 @@
 """verify_dkim: result mapping with dkimpy and a stub DNS function."""
 from __future__ import annotations
 
+import io
 from collections.abc import Callable
 from functools import lru_cache
+from types import SimpleNamespace
 
 import dkim  # type: ignore[import-untyped]
+import dns.exception
+import dns.name
+import dns.resolver
+import dns.rrset
 import pytest
 
-from asspng.auth.dkim import verify_dkim
+import asspng.auth.dkim
+from asspng.auth.dkim import _verify_reader, verify_dkim
 from asspng.auth.results import DkimSignature
 from tests.support.dkim_keys import ed25519_key, rsa_key, sign
 
@@ -109,3 +116,79 @@ def test_malformed_signature_is_permerror() -> None:
 
 def test_garbage_message_never_raises() -> None:
     assert verify(b"\x00\xff not a message", dns_for(None)) == []
+
+
+# --- review I2 and M3: our own key lookup; a read error is "not evaluated" ----------------
+
+def resolver(monkeypatch: pytest.MonkeyPatch, outcome: object,
+             calls: list[tuple[str, dict[str, object]]] | None = None) -> None:
+    """Make ``verify_dkim``'s default lookup ``resolve_txt`` over a fake ``dns.resolver``
+    that raises ``outcome`` or answers with it (no real DNS)."""
+    def resolve(qname: dns.name.Name, rdtype: str, **kwargs: object) -> object:
+        if calls is not None:
+            calls.append((qname.to_text(), {"rdtype": rdtype, **kwargs}))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", asspng.auth.dkim.resolve_txt)
+    monkeypatch.setattr(dns.resolver, "resolve", resolve)
+
+
+def txt_answer(name: str, txt: bytes) -> SimpleNamespace:
+    """A resolver answer with one TXT record whose value is split into several strings."""
+    chunks = [txt[i:i + 200].decode("ascii") for i in range(0, len(txt), 200)]
+    text = " ".join(f'"{chunk}"' for chunk in chunks)
+    return SimpleNamespace(rrset=dns.rrset.from_text(name, 300, "IN", "TXT", text))
+
+
+def default_verify(msg: bytes) -> list[DkimSignature]:
+    return verify_dkim(msg, max_signatures=5, timeout_s=2.0)
+
+
+def test_own_lookup_joins_the_strings_and_passes(monkeypatch: pytest.MonkeyPatch) -> None:
+    priv, txt = rsa2048()
+    calls: list[tuple[str, dict[str, object]]] = []
+    resolver(monkeypatch, txt_answer("sel._domainkey.example.com.", txt), calls)
+    got = default_verify(sign(MSG, "example.com", "sel", priv))
+    assert got == [DkimSignature("example.com", "sel", "pass")]
+    assert calls == [("sel._domainkey.example.com.", {
+        "rdtype": "TXT", "lifetime": 2.0, "search": False, "raise_on_no_answer": False})]
+
+
+@pytest.mark.parametrize("error", [
+    dns.resolver.NoNameservers(),  # SERVFAIL from every server
+    dns.exception.Timeout(),
+    dns.resolver.NoResolverConfiguration(),
+    OSError("network unreachable"),
+])
+def test_resolver_failure_is_temperror(monkeypatch: pytest.MonkeyPatch,
+                                       error: BaseException) -> None:
+    priv, _ = rsa2048()
+    resolver(monkeypatch, error)
+    assert default_verify(sign(MSG, "example.com", "sel", priv))[0].result == "temperror"
+
+
+@pytest.mark.parametrize("outcome", [dns.resolver.NXDOMAIN(), SimpleNamespace(rrset=None)])
+def test_no_key_record_is_permerror(monkeypatch: pytest.MonkeyPatch, outcome: object) -> None:
+    priv, _ = rsa2048()
+    resolver(monkeypatch, outcome)
+    assert default_verify(sign(MSG, "example.com", "sel", priv))[0].result == "permerror"
+
+
+def test_invalid_key_name_is_permerror_without_a_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The sender writes s= and d=: a name that is not a domain name is the sender's error."""
+    calls: list[tuple[str, dict[str, object]]] = []
+    resolver(monkeypatch, dns.resolver.NoNameservers(), calls)
+    for name in (b"a..b._domainkey.example.com.", b"x" * 64 + b"._domainkey.example.com.",
+                 b"\xff._domainkey.example.com."):
+        assert asspng.auth.dkim.resolve_txt(name) is None
+    assert calls == []
+
+
+def test_unreadable_reader_is_none_and_closed() -> None:
+    class Broken(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise OSError("disk error")
+    reader = Broken()
+    assert _verify_reader(reader, 5, 1.0) is None
+    assert reader.closed

@@ -61,13 +61,24 @@ async def test_scored_outcomes(etc_dir: Path, fake_clock: FakeClock, pool: Check
     assert e.txn.log["spf"] == result
 
 
-@pytest.mark.parametrize("result", ["temperror", "permerror"])
-async def test_errors_score_error(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
-                                  monkeypatch: pytest.MonkeyPatch, result: str) -> None:
-    fake_result(monkeypatch, result)
+async def test_permerror_scores_error(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_result(monkeypatch, "permerror")
     r = await run(env(etc_dir, fake_clock, pool))
     assert r.hit and (r.msg_score, r.ip_score) == (10, 10)
-    assert r.reason == f"SPF {result} for example.com"
+    assert r.reason == "SPF permerror for example.com"
+
+
+async def test_temperror_is_neutral_but_recorded(etc_dir: Path, fake_clock: FakeClock,
+                                                 pool: CheckPool,
+                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R27: pyspf's temperror (our DNS) adds no message or IP score; local_spoof,
+    DMARC and the maillog still see it."""
+    fake_result(monkeypatch, "temperror")
+    e = env(etc_dir, fake_clock, pool)
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.spf == SpfResult("temperror", "example.com", "mailfrom")
+    assert e.txn.log["spf"] == "temperror"
 
 
 async def test_pass_is_bonus(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
@@ -110,9 +121,9 @@ async def test_pool_busy_is_temperror(etc_dir: Path, fake_clock: FakeClock) -> N
     await asyncio.sleep(0.05)
     try:
         e = env(etc_dir, fake_clock, busy)
-        r = await run(e)
-        assert r.hit and r.reason == "SPF temperror for example.com"
+        assert await run(e) == NEUTRAL  # ruling R27: no message or IP score
         assert cast(SpfResult, e.txn.auth.spf).result == "temperror"
+        assert e.txn.log["spf"] == "temperror"
     finally:
         release.set()
         await first
@@ -129,8 +140,8 @@ async def test_timeout_is_temperror(etc_dir: Path, fake_clock: FakeClock, pool: 
     monkeypatch.setattr(spf, "check2", slow)
     e = env(etc_dir, fake_clock, pool, **{"checks.spf.timeout_ms": 50})
     try:
-        r = await run(e)
-        assert r.hit and r.reason == "SPF temperror for example.com"
+        assert await run(e) == NEUTRAL  # ruling R27: no message or IP score
+        assert cast(SpfResult, e.txn.auth.spf).result == "temperror"
     finally:
         release.set()
 

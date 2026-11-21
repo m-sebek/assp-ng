@@ -118,7 +118,12 @@ def _dkim_covers(services: CheckServices, sig: DkimSignature, domain: str) -> bo
 
 class LocalSpoofCheck:
     """A local domain in the envelope sender or a ``From:`` address that neither SPF nor
-    DKIM authenticates. A temporary SPF or DKIM error for the domain is neutral."""
+    DKIM authenticates. It hits only on definitive evidence: DKIM was evaluated without a
+    covering pass and, for the envelope domain, SPF was evaluated and did not pass. Missing
+    evidence is neutral (our failure must never score, as in ruling R27): DKIM not evaluated
+    (off, exempt, pool busy, timeout), SPF not evaluated for the envelope domain (off, exempt,
+    a relayed message without an originating address), or a temporary SPF or DKIM error for
+    the domain. The check therefore needs ``spf`` and ``dkim`` on."""
 
     name = "local_spoof"
     phases = frozenset({Phase.HEADER})
@@ -148,20 +153,24 @@ class LocalSpoofCheck:
         for domain in domains:
             if not index.is_local(domain):
                 continue
-            if self._authenticated(ctx, services, domain, domain == envelope):
+            if self._not_disproved(ctx, services, domain, domain == envelope):
                 continue
             return CheckResult(True, reason=f"unauthenticated local sender domain {domain}")
         return NEUTRAL
 
     @staticmethod
-    def _authenticated(ctx: CheckContext, services: CheckServices, domain: str,
+    def _not_disproved(ctx: CheckContext, services: CheckServices, domain: str,
                        is_envelope: bool) -> bool:
-        """True when SPF or DKIM passed for ``domain``, or its own check hit a temporary
-        error (ruling R16: DNS trouble is neutral)."""
+        """True unless the evidence says ``domain`` is not authenticated: SPF or DKIM passed
+        for it, its own check hit a temporary error (ruling R16: DNS trouble is neutral), or
+        the evidence is missing (DKIM, or for the envelope domain SPF, was not evaluated)."""
         assert ctx.txn is not None
-        spf = ctx.txn.auth.spf
-        if (is_envelope and spf is not None and spf.identity == "mailfrom"
-                and spf.domain == domain and spf.result in ("pass", "temperror")):
+        dkim = ctx.txn.auth.dkim
+        if dkim is None or any(sig.result in ("pass", "temperror")
+                               and _dkim_covers(services, sig, domain) for sig in dkim):
             return True
-        return any(sig.result in ("pass", "temperror") and _dkim_covers(services, sig, domain)
-                   for sig in ctx.txn.auth.dkim or [])
+        if not is_envelope:
+            return False
+        spf = ctx.txn.auth.spf
+        return spf is None or (spf.identity == "mailfrom" and spf.domain == domain
+                               and spf.result in ("pass", "temperror"))

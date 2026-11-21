@@ -29,11 +29,14 @@ def user_layer(etc_dir: Path, mailbox: str, text: str) -> None:
 
 async def start(proxy_with: StartProxy, fake: FakeBackend, etc_dir: Path,
                 record: str | None = None) -> Proxy:
-    # the harness switches DMARC off in the default layer; the domain layer turns it on
+    # the harness switches DMARC off in the default layer; the domain layer turns it on. DMARC
+    # fails only on evidence, so SPF and DKIM are on (no SPF record and no signature).
     (etc_dir / "domain.d").mkdir(exist_ok=True)
     (etc_dir / "domain.d" / "example.com.toml").write_text(
         'checks.dmarc.mode = "score"\n', encoding="utf-8")
-    proxy: Proxy = await proxy_with(fake, peer=PUBLIC_PEER, domains=local)
+    proxy: Proxy = await proxy_with(
+        fake, peer=PUBLIC_PEER, domains=local,
+        default_layer={"checks.spf.mode": "score", "checks.dkim.mode": "score"})
     if record is not None:
         cast(FakeDns, proxy.deps.services.dns).set("_dmarc.remote.example", "TXT", [record])
     return proxy
@@ -82,6 +85,21 @@ async def test_reject_policy_is_a_550_at_the_end_of_data(
         assert await _deliver(c) == Reply.of(
             550, "5.7.1 DMARC policy of remote.example rejects this message")
     assert fake.messages == []
+
+
+async def test_reject_policy_without_dkim_evidence_delivers(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    """Review C1: DKIM not evaluated (here off for the mailbox; likewise a busy pool or a
+    timeout) makes DMARC a temperror, never a 550."""
+    user_layer(etc_dir, "bob@example.com",
+               'dmarc.action = "policy"\nchecks.dkim.mode = "off"\n')
+    fake = FakeBackend()
+    proxy = await start(proxy_with, fake, etc_dir, "v=DMARC1; p=reject")
+    async with proxy.dialog() as c:
+        assert await _deliver(c) == QUEUED
+    await proxy.wait_sessions()
+    assert len(fake.messages) == 1
+    assert proxy.maillog[-1].extra["dmarc"] == "temperror(reject)"
 
 
 async def test_score_action_does_not_reject(proxy_with: StartProxy, etc_dir: Path) -> None:

@@ -22,9 +22,10 @@ def _key(name: str, rdtype: str) -> tuple[str, str]:
 class FakeDns(Dns):
     """Answers from a table; unknown names are NXDOMAIN. Every query waits ``delay_s`` first.
 
-    pyspf and dkimpy resolve synchronously in the check pool, through their own hooks:
-    ``spf_lookup`` (for ``spf.DNSLookup``) and ``dkim_txt`` (for ``dkim.dnsplug.get_txt``)
-    answer them from the same table, so one ``FakeDns`` serves every check. Like a real
+    pyspf and the DKIM key lookup resolve synchronously in the check pool, through their own
+    hooks: ``spf_lookup`` (for ``spf.DNSLookup``) and ``dkim_txt`` (for
+    ``asspng.auth.dkim.txt_lookup``) answer them from the same table, so one ``FakeDns``
+    serves every check. Like a real
     resolver they wait at most their ``timeout``: a ``delay_s`` above it is a DNS timeout.
     """
 
@@ -84,7 +85,7 @@ class FakeDns(Dns):
         return found
 
     def dkim_txt(self, name: bytes, timeout: float = 5) -> bytes | None:
-        """``dkim.dnsplug.get_txt``: the first TXT value of ``name``, None without one; a
+        """``asspng.auth.dkim.txt_lookup``: the first TXT value of ``name``, None without one; a
         timeout or an ``error`` answer raises ``dkim.DnsTimeoutError``."""
         answer = self._blocking(name.decode("ascii", "replace"), "TXT", timeout)
         if answer is None or answer.status == "error":

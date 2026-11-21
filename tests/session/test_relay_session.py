@@ -109,6 +109,29 @@ async def test_without_an_origin_the_ip_checks_are_skipped(
     assert len(fake.messages) == 1 and proxy.check_errors == []
 
 
+async def test_without_an_origin_a_local_sender_is_not_a_spoof(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    """Review I3 (Task 25 M2): SPF cannot run without the originating address, so the missing
+    evidence is neutral for local_spoof instead of a hit with IP score."""
+    fake = FakeBackend()
+    proxy = await start(proxy_with, etc_dir, fake, default_layer={
+        "checks.spf.mode": "score", "checks.dkim.mode": "score",
+        "checks.local_spoof.mode": "score"})
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        assert (await c.send("EHLO backup.example.com")).code == 250
+        assert await c.send("MAIL FROM:<carol@example.com>") == OK
+        assert await c.send("RCPT TO:<bob@example.com>") == OK
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(b"From: carol@example.com\r\nSubject: hello\r\n\r\nbody\r\n.\r\n")
+        assert await c.reply() == QUEUED
+    await proxy.wait_sessions()
+    [wire] = fake.messages
+    assert b"local_spoof" not in wire and proxy.check_errors == []
+    [record] = proxy.maillog
+    assert "spf" not in record.extra and record.extra["dkim"] == "none"
+
+
 async def test_trusted_wins_over_relay(proxy_with: StartProxy, etc_dir: Path) -> None:
     (etc_dir / "trusted-networks.txt").write_text("1.2.3.4\n", encoding="utf-8")
     fake = FakeBackend()

@@ -44,12 +44,15 @@ def txt(name: str, *values: str) -> FakeDns:
 
 
 SPF_OK = SpfResult("pass", "example.com", "mailfrom")
+SPF_NONE = SpfResult("none", "example.com", "mailfrom")  # evaluated, definitive, no pass
 DKIM_OK = [DkimSignature("example.com", "s", "pass")]
+_NO_SIGNATURES: list[DkimSignature] = []  # evaluated: the message has no signature
 
 
-async def ev(d: FakeDns, domain: str = "example.com", spf: SpfResult | None = None,
-             dkim: list[DkimSignature] | None = None) -> DmarcResult:
-    return await evaluate_dmarc(d, PSL, domain, spf, dkim or [])
+async def ev(d: FakeDns, domain: str = "example.com", spf: SpfResult | None = SPF_NONE,
+             dkim: list[DkimSignature] | None = _NO_SIGNATURES) -> DmarcResult:
+    """Both checks evaluated by default; ``None`` means that check was not evaluated."""
+    return await evaluate_dmarc(d, PSL, domain, spf, dkim)
 
 
 async def test_no_record_is_none() -> None:
@@ -155,3 +158,55 @@ async def test_temperror() -> None:
     d = FakeDns({("_dmarc.mail.example.com", "TXT"): Answer("nodata"),
                  ("_dmarc.example.com", "TXT"): Answer("error")})
     assert await ev(d, "mail.example.com") == DmarcResult("temperror", "mail.example.com", "")
+
+
+# --- review C1: missing or temporary evidence is never a failure --------------------------
+
+REJECT = "v=DMARC1; p=reject"
+TEMP = DmarcResult("temperror", "example.com", "reject")
+
+
+async def test_dkim_not_evaluated_is_temperror() -> None:  # (a) pool busy, timeout, off
+    assert await ev(txt("_dmarc.example.com", REJECT), dkim=None) == TEMP
+
+
+async def test_aligned_dkim_temperror_is_temperror() -> None:  # (b)
+    d = txt("_dmarc.example.com", REJECT)
+    temp = [DkimSignature("esp.example.net", "s", "fail"),
+            DkimSignature("mail.example.com", "s", "temperror")]  # relaxed: aligned
+    assert await ev(d, dkim=temp) == TEMP
+    strict = txt("_dmarc.example.com", REJECT + "; adkim=s")
+    assert (await ev(strict, dkim=temp)).result == "fail"  # strict: not aligned
+
+
+async def test_unaligned_dkim_temperror_still_fails() -> None:
+    d = txt("_dmarc.example.com", REJECT)
+    out = await ev(d, dkim=[DkimSignature("esp.example.net", "s", "temperror")])
+    assert out == DmarcResult("fail", "example.com", "reject")
+
+
+async def test_spf_not_evaluated_is_temperror() -> None:  # (c) off, exempt, no origin
+    assert await ev(txt("_dmarc.example.com", REJECT), spf=None) == TEMP
+
+
+async def test_aligned_spf_temperror_is_temperror() -> None:  # (d)
+    d = txt("_dmarc.example.com", REJECT)
+    assert await ev(d, spf=SpfResult("temperror", "bounce.example.com", "mailfrom")) == TEMP
+    other = SpfResult("temperror", "esp.example.net", "mailfrom")  # not aligned
+    assert (await ev(d, spf=other)).result == "fail"
+
+
+async def test_definitive_results_still_fail() -> None:
+    d = txt("_dmarc.example.com", REJECT)
+    spf = SpfResult("pass", "esp.example.net", "mailfrom")  # an unaligned pass
+    dkim = [DkimSignature("example.com", "s", "fail"),
+            DkimSignature("example.com", "t", "permerror"),
+            DkimSignature("esp.example.net", "s", "pass")]
+    assert await ev(d, spf=spf, dkim=dkim) == DmarcResult("fail", "example.com", "reject")
+    assert (await ev(d, spf=SpfResult("fail", "example.com", "mailfrom"))).result == "fail"
+
+
+async def test_an_aligned_pass_wins_over_missing_evidence() -> None:
+    d = txt("_dmarc.example.com", REJECT)
+    assert (await ev(d, spf=SPF_OK, dkim=None)).result == "pass"
+    assert (await ev(d, spf=None, dkim=DKIM_OK)).result == "pass"

@@ -70,10 +70,26 @@ def _aligned(psl: PublicSuffixList, mode: str, from_domain: str, domain: str) ->
     return psl.org_domain(from_domain) == psl.org_domain(domain)
 
 
+def _unprovable(psl: PublicSuffixList, record: DmarcRecord, from_domain: str,
+                spf: SpfResult | None, dkim: Sequence[DkimSignature] | None) -> bool:
+    """Whether the evidence for a failure is missing or temporary: DKIM or SPF was not
+    evaluated (``None``: off, exempt, pool busy, timeout, no originating address), an aligned
+    signature has a temporary error, or SPF has a temporary error for an aligned domain. Our
+    own trouble must never turn into a DMARC failure."""
+    if dkim is None or spf is None:
+        return True
+    if any(sig.result == "temperror" and _aligned(psl, record.adkim, from_domain, sig.domain)
+           for sig in dkim):
+        return True
+    return spf.result == "temperror" and _aligned(psl, record.aspf, from_domain, spf.domain)
+
+
 async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
                          spf: SpfResult | None,
-                         dkim: Sequence[DkimSignature]) -> DmarcResult:
-    """DMARC result for the (normalised) author domain from the SPF and DKIM results."""
+                         dkim: Sequence[DkimSignature] | None) -> DmarcResult:
+    """DMARC result for the (normalised) author domain from the SPF and DKIM results.
+    ``None`` means that check was not evaluated; without an aligned pass the result is then
+    ``temperror`` (neutral), never ``fail``, as it is when an aligned result is temporary."""
     try:
         record = await _find(dns, f"_dmarc.{from_domain}")
         policy = record.p if record is not None else ""
@@ -91,6 +107,11 @@ async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
         policy = _LOWERED[policy]
     spf_ok = (spf is not None and spf.result == "pass"
               and _aligned(psl, record.aspf, from_domain, spf.domain))
-    dkim_ok = any(sig.result == "pass" and _aligned(psl, record.adkim, from_domain, sig.domain)
-                  for sig in dkim)
-    return DmarcResult("pass" if spf_ok or dkim_ok else "fail", from_domain, policy)
+    dkim_ok = dkim is not None and any(
+        sig.result == "pass" and _aligned(psl, record.adkim, from_domain, sig.domain)
+        for sig in dkim)
+    if spf_ok or dkim_ok:
+        return DmarcResult("pass", from_domain, policy)
+    if _unprovable(psl, record, from_domain, spf, dkim):
+        return DmarcResult("temperror", from_domain, policy)
+    return DmarcResult("fail", from_domain, policy)

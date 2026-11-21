@@ -42,6 +42,9 @@ def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path,
     buf = MessageBuffer(BufferBudget(1_000_000), tmp_path, 100_000, 1_000_000)
     buf.write(header + b"To: b@example.net\r\nSubject: hi\r\n\r\nHello\r\n")
     e.txn.message = buf
+    # SPF and DKIM were evaluated: no SPF record, no signature (definitive evidence)
+    e.txn.auth.spf = SpfResult("none", "example.net", "mailfrom")
+    e.txn.auth.dkim = []
     return e
 
 
@@ -217,6 +220,28 @@ async def test_test_mode_logs_the_would_be_action(
     assert decision.outcome is Outcome.CONTINUE
     assert decision.would_reject == (
         "dmarc: DMARC fail for example.com, policy reject, action reject",)
+
+
+@pytest.mark.parametrize("missing", ["dkim", "spf"])
+async def test_policy_reject_without_evidence_is_temperror(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        missing: str) -> None:
+    """Review C1: DKIM or SPF not evaluated (pool busy, timeout, off) never leads to a 550."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
+            **{"dmarc.action": "policy"})
+    setattr(e.txn.auth, missing, None)
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dmarc == DmarcResult("temperror", "example.com", "reject")
+    assert e.txn.log["dmarc"] == "temperror(reject)"
+
+
+async def test_policy_reject_with_aligned_temperror_signature_is_neutral(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
+            **{"dmarc.action": "policy"})
+    e.txn.auth.dkim = [DkimSignature("example.com", "s", "temperror")]
+    assert await run(e) == NEUTRAL
+    assert e.txn.log["dmarc"] == "temperror(reject)"
 
 
 async def _sink(ctx: object, score: int, reason: str, net: str) -> None:

@@ -123,8 +123,8 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `checks.spf.ip_score_softfail` | int | `20` | recipient | Penalty-box score added to the client IP when SPF evaluates to softfail; 0 adds nothing. Allowed: at least 0. |
 | `checks.spf.score_fail` | int | `30` | recipient | Score added to the message when SPF evaluates to fail; 0 adds nothing. Allowed: at least 0. |
 | `checks.spf.ip_score_fail` | int | `30` | recipient | Penalty-box score added to the client IP when SPF evaluates to fail; 0 adds nothing. Allowed: at least 0. |
-| `checks.spf.score_error` | int | `10` | recipient | Score added to the message when SPF evaluates to temperror or permerror; 0 adds nothing. Allowed: at least 0. |
-| `checks.spf.ip_score_error` | int | `10` | recipient | Penalty-box score added to the client IP when SPF evaluates to temperror or permerror; 0 adds nothing. Allowed: at least 0. |
+| `checks.spf.score_error` | int | `10` | recipient | Score added to the message when SPF evaluates to permerror; 0 adds nothing. Allowed: at least 0. |
+| `checks.spf.ip_score_error` | int | `10` | recipient | Penalty-box score added to the client IP when SPF evaluates to permerror; 0 adds nothing. Allowed: at least 0. |
 | `checks.spf.score_none` | int | `0` | recipient | Score added to the message when the sender domain publishes no SPF record; 0 adds nothing. Allowed: at least 0. |
 | `checks.spf.ip_score_none` | int | `0` | recipient | Penalty-box score added to the client IP when the sender domain publishes no SPF record; 0 adds nothing. Allowed: at least 0. |
 | `checks.spf.bonus_pass` | int | `-5` | recipient | Score added to the message (a negative value lowers it) when SPF passes; 0 adds nothing. Allowed: -100 to 0. |

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-import dkim  # type: ignore[import-untyped]
 import pytest
 
+import asspng.auth.dkim
 from asspng.auth.results import DkimSignature
 from asspng.checks.authchecks import DkimCheck
 from asspng.checks.base import NEUTRAL, CheckResult, Phase
@@ -45,7 +46,7 @@ def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, messag
 
 
 def key_dns(monkeypatch: pytest.MonkeyPatch, txt: bytes | None = TXT) -> None:
-    monkeypatch.setattr(dkim.dnsplug, "get_txt", lambda name, timeout=5: txt)
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lambda name, timeout=5: txt)
 
 
 async def run(e: DnsblEnv) -> CheckResult:
@@ -153,7 +154,7 @@ async def test_timeout_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: Ch
     def slow(name: bytes, timeout: float = 5) -> bytes:
         release.wait(2)
         return TXT
-    monkeypatch.setattr(dkim.dnsplug, "get_txt", slow)
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", slow)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
                **{"checks.dkim.timeout_ms": 50})
     try:
@@ -167,3 +168,49 @@ async def test_nothing_prefetched_is_neutral(etc_dir: Path, fake_clock: FakeCloc
                                              pool: CheckPool, tmp_path: Path) -> None:
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG)
     assert await DkimCheck().run(e.ctx, Phase.HEADER) == NEUTRAL
+
+
+async def test_temperror_only_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+                                         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R27: our resolver's trouble with every key scores nothing (no message or IP
+    score), but the signatures stay recorded for DMARC and the header."""
+    def unreachable(name: bytes, timeout: float = 5) -> bytes:
+        raise OSError("resolver unreachable")
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", unreachable)
+    signed = sign(sign(MSG, "example.com", "a", PRIV), "example.org", "b", PRIV)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+    assert await run(e) == NEUTRAL
+    assert [s.result for s in e.txn.auth.dkim or []] == ["temperror", "temperror"]
+    assert e.txn.log["dkim"] == "temperror"
+
+
+async def test_temperror_with_a_failing_signature_still_fails(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def lookup(name: bytes, timeout: float = 5) -> bytes:
+        if name.startswith(b"down."):
+            raise OSError("resolver unreachable")
+        return TXT
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lookup)
+    signed = sign(sign(MSG, "example.com", "down", PRIV), "example.com", "up", PRIV)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed.replace(b"Hello", b"Jello"))
+    r = await run(e)
+    assert r.hit and (r.msg_score, r.ip_score) == (5, 0)
+    assert sorted(s.result for s in e.txn.auth.dkim or []) == ["fail", "temperror"]
+    assert e.txn.log["dkim"] == "fail"
+
+
+async def test_unreadable_message_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """A read error is "not evaluated" (None), never "no signatures" ([]): DMARC and
+    local_spoof must not take it as definitive."""
+    e, buf = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV))
+
+    class Broken(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            raise OSError("disk error")
+    readers: list[Broken] = []
+    buf.open_reader = lambda: readers.append(Broken()) or readers[-1]  # type: ignore
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
+    assert readers and readers[0].closed

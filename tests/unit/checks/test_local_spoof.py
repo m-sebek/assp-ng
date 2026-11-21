@@ -30,9 +30,16 @@ def pool() -> Iterator[CheckPool]:
     p.close()
 
 
+_EVALUATED: list[DkimSignature] = []  # the default: both checks ran and found nothing
+
+
 def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, sender: str,
-        from_header: str | None, spf: SpfResult | None = None,
-        dkim: list[DkimSignature] | None = None) -> DnsblEnv:
+        from_header: str | None, spf: SpfResult | None | str = "none",
+        dkim: list[DkimSignature] | None = _EVALUATED) -> DnsblEnv:
+    """``spf`` is a result, a result text for the envelope domain (default: ``none``, SPF ran
+    and published nothing) or None (SPF not evaluated); ``dkim`` None means not evaluated."""
+    if isinstance(spf, str):
+        spf = SpfResult(spf, sender.rpartition("@")[2], "mailfrom")
     e = make(etc_dir, clock, {})
     assert e.ctx.services is not None
     e.ctx.services = dataclasses.replace(
@@ -44,7 +51,7 @@ def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, sender
     buf.write(f"{header}To: b@example.net\r\nSubject: hi\r\n\r\nHello\r\n".encode())
     e.txn.message = buf
     e.txn.auth.spf = spf
-    e.txn.auth.dkim = dkim
+    e.txn.auth.dkim = None if dkim is None else list(dkim)
     return e
 
 
@@ -153,6 +160,41 @@ async def test_temperror_dkim_is_neutral(etc_dir: Path, fake_clock: FakeClock,
     e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@mail.example.com",
             dkim=[sig("example.com", "temperror")])
     assert await run(e) == NEUTRAL
+
+
+@pytest.mark.parametrize("sender,from_header", [
+    ("a@example.com", None), ("a@other.sk", "a@example.com"), ("a@example.com", "b@example.com")])
+async def test_dkim_not_evaluated_is_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                             pool: CheckPool, tmp_path: Path, sender: str,
+                                             from_header: str | None) -> None:
+    """Review I3: DKIM pool busy, timeout or off (``None``) proves nothing, for the envelope
+    domain and for a From: domain alike."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, sender, from_header, spf("fail"), dkim=None)
+    assert await run(e) == NEUTRAL
+
+
+async def test_spf_not_evaluated_is_neutral_for_the_envelope_domain(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """SPF off or exempt, or a relayed message without an originating address (Task 25 M2)."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf=None)
+    assert await run(e) == NEUTRAL
+
+
+async def test_spf_not_evaluated_still_hits_an_unsigned_from_domain(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """SPF never covers the From: domain; DKIM evaluated without a signature is definitive."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com", spf=None)
+    assert (await run(e)).hit
+
+
+@pytest.mark.parametrize("result", ["fail", "softfail", "neutral", "none", "permerror"])
+async def test_definitive_forgery_still_hits(etc_dir: Path, fake_clock: FakeClock,
+                                             pool: CheckPool, tmp_path: Path,
+                                             result: str) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", "a@example.com", result,
+            dkim=[sig("example.com", "fail"), sig("other.sk")])
+    r = await run(e)
+    assert r.hit and r.reason == "unauthenticated local sender domain example.com"
 
 
 async def test_first_unauthenticated_in_order_and_no_services(
