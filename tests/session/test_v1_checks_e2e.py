@@ -362,6 +362,56 @@ async def test_slow_aligned_signatures_cannot_push_out_a_local_signature(
     assert proxy.maillog[-1].extra["dkim"] == "fail"  # the forged signature: no key
 
 
+def padded_signature(domain: str, run: int = 128 * 1024) -> bytes:
+    """A forged signature of ``domain`` whose h= carries a ``run``-byte run of legal folding
+    whitespace (the re-review's CPU route of N1): dkimpy's h= split is quadratic in it and
+    holds the GIL (about 17 s for 128 KiB). No key and no DNS are needed."""
+    lines = b"".join(b"\r\n" + b" " * 900 for _ in range(run // 902))
+    return (b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=" + domain.encode()
+            + b"; s=" + SELECTOR.encode() + b"; h=from" + lines + b"x; bh=AAAA; b=AAAA\r\n")
+
+
+async def test_a_padded_aligned_signature_neither_stalls_nor_saves_a_spoof(
+        start: Start, etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Ruling R29: the over-bound signature is permerror before dkimpy parses it, so other
+    sessions are served while A's message is checked, and DMARC fails the spoof (550 under
+    the policy action) at the default DKIM timeout."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    proxy = await start(OTHER_PEER)
+    helo, sender = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    async with proxy.dialog() as a, proxy.dialog() as b:
+        assert await envelope(a, helo, sender) == OK
+        assert (await a.send("DATA")).code == 354
+        await a.send_raw(padded_signature(BANK) + plain(sender) + b".\r\n")
+        a_reply = asyncio.ensure_future(a.reply(timeout=60.0))  # A's checks run meanwhile
+        await asyncio.sleep(0.1)
+        await b.expect_banner()
+        asked = time.monotonic()
+        assert (await b.send("EHLO other.example", timeout=5.0)).code == 250
+        assert time.monotonic() - asked < 1.0
+        reply = await a_reply
+    assert reply == Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+    await proxy.wait_sessions()
+    record = [r for r in proxy.maillog if r.txn is not None][-1]
+    assert record.extra["dmarc"] == "fail(reject)" and record.extra["dkim"] == "fail"
+    assert proxy.check_errors == []
+
+
+async def test_a_padded_local_signature_cannot_save_a_forged_local_sender(
+        start: Start, fake_clock: FakeClock) -> None:
+    proxy = await start(OTHER_PEER)
+    helo, sender = f"mx.{OTHER}", f"carol@{LOCAL}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    message = padded_signature(LOCAL) + plain(sender, "Lunch")
+    assert await deliver(proxy, helo, sender, message) == QUEUED
+    await proxy.wait_sessions()
+    [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+    [score] = [f for f in header_of(wire) if f.startswith(b"X-ASSP-NG-Score: ")]
+    assert b"local_spoof=20" in score
+    assert proxy.maillog[-1].extra["dkim"] == "fail"
+
+
 async def test_slow_dns_does_not_stall_other_sessions(
         start: Start, fake_clock: FakeClock) -> None:
     # Every query (core resolver, pyspf, dkimpy) takes 5 s and one pool thread serves the

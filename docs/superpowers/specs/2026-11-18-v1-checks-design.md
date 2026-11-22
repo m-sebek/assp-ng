@@ -230,7 +230,9 @@ signature not verified in time is `temperror`, so a sender's slow name servers c
 DKIM "not evaluated" (re-review N1). They are verified in this order (ruling R28b): those whose
 `d=` covers a local domain, then those aligned with the `From:` domain, then the others; the
 keys of the first two groups live in our DNS and the author domain's, which a forger cannot
-slow down.
+slow down. A `DKIM-Signature` field longer than 8 KiB, with a run of more than 64 whitespace
+characters or with more than 64 names in `h=` is `permerror` and never reaches dkimpy, whose
+tag regexes are quadratic in such runs (ruling R29).
 
 ### 4.6 DMARC
 

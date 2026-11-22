@@ -22,21 +22,25 @@ tags), and one per message would flood the log.
 A job has one deadline for all its signatures (re-review N1): the sender writes the ``d=`` and
 ``s=`` of every signature, so its own name servers answer the key lookups and can make them
 hang. Each lookup gets at most the time left; the signatures not reached in time are
-``temperror``; the job always returns one result per signature it considered, so a sender
-can never turn its message's DKIM into "not evaluated". The caller ranks the signatures
-(ruling R28b): those of our local domains first (their keys live in our own DNS), then those
-aligned with the ``From:`` domain (in the author domain's DNS), then the rest. A forger
-controls neither of the first two groups' name servers, so its slow signatures can only push
-out signatures of the third group, which neither DMARC nor ``local_spoof`` reads.
+``temperror``; the job always returns one result per signature it considered, so slow
+name servers cannot turn a message's DKIM into "not evaluated". The caller ranks the
+signatures (ruling R28b): those of our local domains first (their keys live in our own DNS),
+then those aligned with the ``From:`` domain (in the author domain's DNS), then the rest. A
+forger controls neither of the first two groups' name servers, so its slow signatures can
+only push out signatures of the third group, which neither DMARC nor ``local_spoof`` reads.
+A signature field over the size bounds (ruling R29, ``MAX_SIGNATURE_BYTES`` and the others
+below) is ``permerror`` and never reaches dkimpy, whose tag regexes are quadratic in a run of
+folding whitespace.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from collections.abc import Callable
 from functools import partial
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, cast
 
 import dkim  # type: ignore[import-untyped]
 import dkim.util  # type: ignore[import-untyped]
@@ -50,6 +54,40 @@ from asspng.checks.pool import CheckPool, PoolBusy
 
 _MIN_KEY_BITS = 1024
 _QUERY_TIME_S = 5.0
+
+# Ruling R29: size bounds of a DKIM-Signature field. A field over any of them is permerror
+# and never reaches dkimpy: dkimpy splits h= with re.split(br"\s*:\s*") and checks b= with
+# re.match(br"[\s0-9A-Za-z+/]+[\s=]*$"), both quadratic in a run of (folding) whitespace and
+# holding the GIL (a 200 KiB run in h= took 40 s here, freezing every session). dkimpy parses
+# a signature's tags only in verify(idx), for that index (verify_headerprep), so leaving an
+# over-bound field unverified keeps it from dkimpy's regexes. Measured with dkimpy 1.1.8 on
+# Python 3.13 (scratchpad r29/bounds.py), worst-case shapes at the bounds: a whitespace run of
+# 64 between single characters over a whole 8 KiB value costs 1.1 ms (h=) and 2.7 ms (b=); a
+# run of 128 would cost 5.3 ms. Genuine fields stay well inside: dkimpy's RSA-4096 field is
+# 903 bytes, an oversigned h= of 40 names about 450, folding runs 3-10 bytes. The h= count
+# bounds dkimpy's select_headers, which walks the header once per name: 64 names over the
+# about 50 000 fields that fit in a 256 KiB header take about 0.19 s of interruptible Python.
+MAX_SIGNATURE_BYTES = 8192  # the raw field value, folding included
+MAX_WHITESPACE_RUN = 64  # bytes of space, tab, CR, LF, FF or VT in a row
+MAX_SIGNED_NAMES = 64  # names in h=
+_WHITESPACE_RUN = re.compile(rb"[ \t\r\n\f\v]+")
+
+
+def _over_bound(field: bytes) -> bool:
+    """Whether a DKIM-Signature field value (as dkimpy's header split keeps it: the raw
+    bytes after the colon, folding included, ending in CRLF) is over a size bound (ruling
+    R29). Linear: the length first, then one scan for whitespace runs, then dkimpy's linear
+    tag split."""
+    value = field[:-2] if field.endswith(b"\r\n") else field  # not the field's own CRLF
+    if len(value) > MAX_SIGNATURE_BYTES:
+        return True
+    if any(len(run.group()) > MAX_WHITESPACE_RUN for run in _WHITESPACE_RUN.finditer(value)):
+        return True
+    try:
+        names = cast(bytes, dkim.util.parse_tag_value(value).get(b"h", b""))
+    except Exception:
+        return False  # malformed: dkimpy says permerror itself, cheaply (bounded size)
+    return names.count(b":") + 1 > MAX_SIGNED_NAMES
 
 
 def _quiet_logger() -> logging.Logger:
@@ -169,6 +207,9 @@ def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
     # one extend of a ready list: a caller reading ``progress`` meanwhile sees all or none
     out.extend([DkimSignature(*tags[idx], "temperror") for idx in order])
     for pos, idx in enumerate(order):
+        if _over_bound(sigs[idx]):  # never passed to dkimpy (ruling R29)
+            out[pos] = DkimSignature(*tags[idx], "permerror")
+            continue
         if time.monotonic() >= end:
             break  # the rest stay temperror: not verified in time
         try:

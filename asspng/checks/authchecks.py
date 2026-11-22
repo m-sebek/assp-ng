@@ -96,9 +96,11 @@ class DkimCheck:
     signature earns ``bonus_pass``; signatures but none passing score ``fail``, unless every
     one of them has a temporary error (ruling R27: neutral, logged ``temperror``); no
     signature is neutral. The job has one deadline, the check's timeout less a margin from
-    the prefetch, and verifies the signatures aligned with the ``From:`` domain first (the
-    author domain as DMARC reads it; ruling R28), so a sender's slow signatures cannot leave
-    the result unset. A full pool or an unreadable message leaves it unset (neutral)."""
+    the prefetch, and verifies the signatures covering a local domain first, then those
+    aligned with the ``From:`` domain (the author domain as DMARC reads it), then the rest
+    (ruling R28b), so a sender's slow signatures cannot leave the result unset; a signature
+    over the size bounds is ``permerror`` unseen (ruling R29). A full pool or an unreadable
+    message leaves it unset (neutral)."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})

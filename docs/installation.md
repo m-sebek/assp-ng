@@ -314,6 +314,8 @@ DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within 
 `checks.dkim.timeout_ms`: first the signatures of your local domains, then those of the
 `From:` domain, then the others. A signature that cannot be verified in time counts as a
 temporary error, so a sender with slow name servers cannot switch DMARC or `local_spoof` off.
+A signature field larger than 8 KiB, with more than 64 whitespace characters in a row or with
+more than 64 signed header names counts as invalid (a permanent error) without being checked.
 
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
