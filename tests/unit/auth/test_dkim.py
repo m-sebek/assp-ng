@@ -157,7 +157,7 @@ def test_own_lookup_joins_the_strings_and_passes(monkeypatch: pytest.MonkeyPatch
     lifetime = kwargs.pop("lifetime")
     assert (name, kwargs) == ("sel._domainkey.example.com.", {
         "rdtype": "TXT", "search": False, "raise_on_no_answer": False})
-    assert isinstance(lifetime, float) and 1.5 < lifetime <= 2.0  # the job's time left
+    assert isinstance(lifetime, float) and 1.0 < lifetime <= 2.0  # the job's time left
 
 
 @pytest.mark.parametrize("error", [

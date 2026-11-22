@@ -295,12 +295,14 @@ async def verify_dkim_pooled(pool: CheckPool, reader: BinaryIO, max_signatures: 
                              deadline: float | None = None) -> list[DkimSignature] | None:
     """``verify_dkim`` in the pool over ``reader`` (opened on the event loop; the job reads it
     whole and closes it). The job's ``deadline`` (``time.monotonic``) is by default
-    ``timeout_s`` less a margin from now; the wait for the job ends a margin after it. When
-    the wait ends first (the job overran its deadline, for example on a huge body), the
-    results found so far count and the rest are ``temperror``. ``None`` (not evaluated) only
+    ``timeout_s`` less two margins from now; the wait for the job ends a margin after it, so
+    one margin before ``timeout_s`` (re-review M1). When the wait ends first (the job
+    overran its deadline inside one signature), the results found so far count and the
+    rest are ``temperror``. ``None`` (not evaluated) only
     when the pool is full, the job never got far enough to see the signatures, or the
     message cannot be read."""
-    end = time.monotonic() + wait_budget(timeout_s) if deadline is None else deadline
+    end = (time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S) if deadline is None
+           else deadline)
     progress: list[DkimSignature] = []
     try:
         job = partial(_verify_reader, reader, max_signatures, timeout_s, priority, end,

@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import io
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -15,8 +16,9 @@ import pytest
 import asspng.auth.dkim
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
+from asspng.checks import authchecks
 from asspng.checks.authchecks import DkimCheck, _signature_priority
-from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase
 from asspng.checks.pool import CheckPool
 from asspng.checks.sender import sender_domains
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -244,3 +246,66 @@ def test_signature_priority_local_then_aligned_then_others(
     assert [rank(d) for d in ("sub.example.com", "other.net", "org", "")] == [2, 2, 2, 2]
     no_author = _signature_priority(e.ctx.services, None, [])
     assert [no_author(d) for d in ("example.com", "attacker.org")] == [0, 2]
+
+
+async def test_the_job_ends_two_margins_before_the_budget(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-review M1: the job's deadline is two margins, and the wait for it one margin,
+    before the check's budget (as the regex checks do), so its results beat the engine."""
+    seen: dict[str, float] = {}
+
+    async def job(pool: CheckPool, reader: Any, limit: int, timeout_s: float, *,
+                  priority: Any = None, deadline: float = 0.0) -> list[DkimSignature]:
+        seen["deadline"] = deadline
+        reader.close()
+        return []
+    monkeypatch.setattr(authchecks, "verify_dkim_pooled", job)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG, **{"checks.dkim.timeout_ms": 1000})
+    started = time.monotonic()
+    await run(e)
+    budget_end = started + 1.0
+    assert budget_end - 2 * WAIT_MARGIN_S - 0.05 <= seen["deadline"]
+    assert seen["deadline"] <= budget_end - 2 * WAIT_MARGIN_S + 0.01
+
+
+async def test_the_pooled_wait_ends_one_margin_after_the_jobs_deadline(
+        pool: CheckPool) -> None:
+    """Re-review M1, the default deadline: two margins before the budget; the wait for the
+    job ends one margin before it."""
+    seen: dict[str, float] = {}
+    real_run = pool.run
+
+    async def spy(fn: Any, *args: Any, timeout_s: float) -> Any:
+        seen["wait"] = timeout_s
+        return await real_run(fn, *args, timeout_s=timeout_s)
+    pool.run = spy  # type: ignore[method-assign]
+    await asspng.auth.dkim.verify_dkim_pooled(pool, io.BytesIO(MSG), 5, 1.0)
+    assert 1.0 - WAIT_MARGIN_S - 0.05 <= seen["wait"] <= 1.0 - WAIT_MARGIN_S + 0.001
+
+
+async def test_the_parse_wait_is_bounded_by_half_the_budget(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Re-review M2: a slow parse (it only orders the signatures) may use at most half of
+    the DKIM budget; verification then starts in header order with the time left."""
+    budgets: list[float] = []
+    called: list[float] = []
+
+    async def slow_parse(ctx: Any, budget_s: float = 1.0) -> Any:
+        budgets.append(budget_s)
+        await asyncio.sleep(5)
+        raise AssertionError("not reached")
+
+    async def job(pool: CheckPool, reader: Any, limit: int, timeout_s: float, *,
+                  priority: Any = None, deadline: float = 0.0) -> list[DkimSignature]:
+        called.append(time.monotonic())
+        reader.close()
+        return []
+    monkeypatch.setattr(authchecks, "parsed", slow_parse)
+    monkeypatch.setattr(authchecks, "verify_dkim_pooled", job)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG, **{"checks.dkim.timeout_ms": 1000})
+    started = time.monotonic()
+    assert await run(e) == NEUTRAL
+    assert budgets == [0.5]
+    assert called and called[0] - started < 0.8  # after about 0.5 s, not after the parse

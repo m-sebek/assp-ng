@@ -11,7 +11,14 @@ from asspng.auth.dkim import verify_dkim_pooled
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, wait_budget
+from asspng.checks.base import (
+    NEUTRAL,
+    WAIT_MARGIN_S,
+    CheckContext,
+    CheckResult,
+    Phase,
+    wait_budget,
+)
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import ParsedMessage, parsed
 from asspng.checks.relay import ip_for
@@ -120,9 +127,13 @@ class DkimCheck:
         services = ctx.services
 
         async def compute() -> list[DkimSignature] | None:
-            deadline = time.monotonic() + wait_budget(timeout_s)  # the parse wait counts too
+            # The job ends two margins before the check's budget and the wait for it one
+            # margin before (re-review M1, as the regex checks do); the parse wait counts.
+            deadline = time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
+            parse_s = timeout_s / 2  # the parse only orders the signatures (re-review M2)
             try:
-                message: ParsedMessage | None = await parsed(ctx)
+                async with asyncio.timeout(parse_s):
+                    message: ParsedMessage | None = await parsed(ctx, parse_s)
             except Exception:  # parse failure, pool busy or timeout: From: is unknown
                 message = None
             priority = _signature_priority(
