@@ -17,6 +17,7 @@ import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+import dkim  # type: ignore[import-untyped]
 import dns.exception
 import pytest
 
@@ -410,6 +411,38 @@ async def test_a_padded_local_signature_cannot_save_a_forged_local_sender(
     [score] = [f for f in header_of(wire) if f.startswith(b"X-ASSP-NG-Score: ")]
     assert b"local_spoof=20" in score
     assert proxy.maillog[-1].extra["dkim"] == "fail"
+
+
+async def test_a_long_blank_run_in_a_signed_body_does_not_stall_the_proxy(
+        start: Start, fake_clock: FakeClock) -> None:
+    """Ruling R30: dkimpy's relaxed body canonicalisation was quadratic in a run of blanks
+    and held the GIL. A message signed by a domain whose key the sender controls (here
+    sender.example.org, its key in the fake DNS) with a 60 000-blank run froze every
+    session for several seconds. The replacement is linear: B is served while A is checked,
+    and A's signature still passes."""
+    key, txt = bank_key()
+    dns = FakeDns({**records(), (f"{SELECTOR}._domainkey.{OTHER}", "TXT"): [txt.decode()]})
+    proxy = await start(OTHER_PEER, dns=dns)
+    helo, sender = f"mx.{OTHER}", f"alice@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    body = plain(sender, "Report").replace(b"your statement",
+                                           b"x" + b" " * 60_000 + b"y your statement")
+    message = dkim.sign(body, SELECTOR.encode(), OTHER.encode(), key,
+                        canonicalize=(b"relaxed", b"relaxed")) + body
+    async with proxy.dialog() as a, proxy.dialog() as b:
+        assert await envelope(a, helo, sender) == OK
+        assert (await a.send("DATA")).code == 354
+        await a.send_raw(message + b".\r\n")
+        a_reply = asyncio.ensure_future(a.reply(timeout=60.0))  # A's checks run meanwhile
+        await asyncio.sleep(0.1)
+        await b.expect_banner()
+        asked = time.monotonic()
+        assert (await b.send("EHLO other.example", timeout=5.0)).code == 250
+        assert time.monotonic() - asked < 1.0
+        assert await a_reply == QUEUED
+    await proxy.wait_sessions()
+    record = [r for r in proxy.maillog if r.txn is not None][-1]
+    assert record.extra["dkim"] == f"pass({OTHER})" and proxy.check_errors == []
 
 
 async def test_slow_dns_does_not_stall_other_sessions(

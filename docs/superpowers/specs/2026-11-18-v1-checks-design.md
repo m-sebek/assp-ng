@@ -232,7 +232,9 @@ DKIM "not evaluated" (re-review N1). They are verified in this order (ruling R28
 keys of the first two groups live in our DNS and the author domain's, which a forger cannot
 slow down. A `DKIM-Signature` field longer than 8 KiB, with a run of more than 64 whitespace
 characters or with more than 64 names in `h=` is `permerror` and never reaches dkimpy, whose
-tag regexes are quadratic in such runs (ruling R29).
+tag regexes are quadratic in such runs (ruling R29). dkimpy's canonicalisation functions that
+are super-linear on message data (the relaxed body's trailing-blank removal and the header
+split) are replaced at import by linear equivalents with the same results (ruling R30).
 
 ### 4.6 DMARC
 

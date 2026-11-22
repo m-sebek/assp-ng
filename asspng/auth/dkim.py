@@ -43,6 +43,7 @@ from functools import partial
 from typing import Any, BinaryIO, cast
 
 import dkim  # type: ignore[import-untyped]
+import dkim.canonicalization  # type: ignore[import-untyped]
 import dkim.util  # type: ignore[import-untyped]
 import dns.exception
 import dns.name
@@ -88,6 +89,59 @@ def _over_bound(field: bytes) -> bool:
     except Exception:
         return False  # malformed: dkimpy says permerror itself, cheaply (bounded size)
     return names.count(b":") + 1 > MAX_SIGNED_NAMES
+
+
+# Ruling R30: the dkimpy functions that are super-linear on message data are replaced at
+# import by linear equivalents with exactly dkimpy's results (property tests compare them with
+# the originals, kept below). The audit of every dkimpy regex and loop on message data, with
+# measurements, is in the fix-wave report ("R30").
+# - dkim.canonicalization.strip_trailing_whitespace (relaxed body canonicalisation) is
+#   re.sub(b"[\t ]+\r\n", b"\r\n", body): quadratic in a run of blanks not followed by CRLF,
+#   holding the GIL (40 000 blanks took 3.2 s; a 1 MiB run would take about half an hour).
+#   Relaxed.canonicalize_body looks the name up in dkim.canonicalization; no other dkimpy
+#   module imports it by name.
+# - dkim.rfc822_parse (dkim.DKIM(message) -> set_message) appends every continuation line to
+#   its field with a bytes concatenation: quadratic in one field's continuation lines (0.27 s
+#   for the 87 000 that fit in the session's 256 KiB header). DomainSigner.set_message looks
+#   the name up in the dkim module.
+_DKIMPY_STRIP_TRAILING_WHITESPACE = dkim.canonicalization.strip_trailing_whitespace
+_DKIMPY_RFC822_PARSE = dkim.rfc822_parse
+_FIELD_NAME = re.compile(rb"([\x21-\x7e]+?):")  # dkimpy's own, anchored by match()
+
+
+def strip_trailing_whitespace(content: bytes) -> bytes:
+    """dkimpy's relaxed body step, linear: the blanks (space, tab) right before every CRLF
+    are removed; the text after the last CRLF stays as it is."""
+    lines = content.split(b"\r\n")
+    last = lines.pop()
+    return b"\r\n".join([line.rstrip(b" \t") for line in lines] + [last])
+
+
+def rfc822_parse(message: bytes) -> tuple[list[list[bytes]], bytes]:
+    """dkimpy's header split, linear: the continuation lines of a field are joined once."""
+    fields: list[tuple[bytes, list[bytes]]] = []
+    lines = re.split(b"\r?\n", message)
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if len(line) == 0:  # the end of the header; the body follows the blank line
+            i += 1
+            break
+        if line[0] in (0x09, 0x20):
+            fields[-1][1].append(line + b"\r\n")  # IndexError first, as in dkimpy
+        else:
+            m = _FIELD_NAME.match(line)
+            if m is not None:
+                fields.append((m.group(1), [line[m.end(0):] + b"\r\n"]))
+            elif not line.startswith(b"From "):
+                raise dkim.MessageFormatError(  # %r of bytes is what dkimpy's %s gives
+                    "Unexpected characters in RFC822 header: %r" % (line,))
+        i += 1
+    return [[name, b"".join(parts)] for name, parts in fields], b"\r\n".join(lines[i:])
+
+
+dkim.canonicalization.strip_trailing_whitespace = strip_trailing_whitespace
+dkim.rfc822_parse = rfc822_parse
 
 
 def _quiet_logger() -> logging.Logger:
