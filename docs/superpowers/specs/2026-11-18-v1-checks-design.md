@@ -101,7 +101,7 @@ The open question was how to verify SPF and DKIM.
 
 | | Approach | Trade-off |
 |---|---|---|
-| **1 (chosen)** | Debian's `python3-spf` and `python3-dkim` in a small bounded thread pool; DMARC and the public suffix lookup written in-house; all other DNS asynchronous on the core resolver | Mature implementations of the detail-heavy RFCs (SPF macros and lookup limits, DKIM canonicalisation, Ed25519), security fixes through `apt`. Costs threads, so the pool is bounded and a full pool counts as a temporary error. |
+| **1 (chosen)** | Debian's `python3-spf` and `python3-dkim` in a small bounded thread pool (dkimpy later moved to worker processes, ruling R31); DMARC and the public suffix lookup written in-house; all other DNS asynchronous on the core resolver | Mature implementations of the detail-heavy RFCs (SPF macros and lookup limits, DKIM canonicalisation, Ed25519), security fixes through `apt`. Costs threads, so the pool is bounded and a full pool counts as a temporary error. |
 | 2 | Own asynchronous SPF and DKIM on dnspython | One event loop and one DNS cache, full control. Several hundred lines of RFC-sensitive code and tests; more risk for the first release. |
 
 The user chose approach 1 (2026-11-18).
@@ -221,20 +221,31 @@ permerror`, each with its own score. A thread pool overflow or timeout counts as
 which is neutral like every `temperror` (ruling R27: our DNS trouble never scores).
 
 **`dkim`.** Every `DKIM-Signature` field is verified, up to `checks.dkim.max_signatures`
-(system, default 5), in the check thread pool, with a minimum RSA key of 1024 bits and Ed25519
-support. Outcome: `pass` if at least one signature verifies, `fail` if there are signatures and
-none verifies, `none` without signatures. The per-signature results (domain, selector, result)
-are kept for DMARC, `Authentication-Results` and 2b. All signatures of a message share one
-deadline, the check timeout less a margin: a key lookup gets at most the time left, and a
-signature not verified in time is `temperror`, so a sender's slow name servers can never make
-DKIM "not evaluated" (re-review N1). They are verified in this order (ruling R28b): those whose
-`d=` covers a local domain, then those aligned with the `From:` domain, then the others; the
-keys of the first two groups live in our DNS and the author domain's, which a forger cannot
-slow down. A `DKIM-Signature` field longer than 8 KiB, with a run of more than 64 whitespace
-characters or with more than 64 names in `h=` is `permerror` and never reaches dkimpy, whose
-tag regexes are quadratic in such runs (ruling R29). dkimpy's canonicalisation functions that
-are super-linear on message data (the relaxed body's trailing-blank removal and the header
-split) are replaced at import by linear equivalents with the same results (ruling R30).
+(system, default 5), in the DKIM worker processes (5.2, ruling R31), with a minimum RSA key of
+1024 bits and Ed25519 support. Outcome: `pass` if at least one signature verifies, `fail` if
+there are signatures and none verifies, `none` without signatures. The per-signature results
+(domain, selector, result) are kept for DMARC, `Authentication-Results` and 2b. All signatures
+of a message share one deadline, the check timeout less a margin: a key lookup gets at most the
+time left, and a signature not verified in time is `temperror`, so a sender's slow name servers
+can never make DKIM "not evaluated" (re-review N1). They are verified in this order (ruling
+R28b): those whose `d=` covers a local domain, then those aligned with the `From:` domain, then
+the others; the keys of the first two groups live in our DNS and the author domain's, which a
+forger cannot slow down. A `DKIM-Signature` field longer than 8 KiB, with a run of more than 64
+whitespace characters or with more than 64 names in `h=` is `permerror` and never reaches
+dkimpy, whose tag regexes are quadratic in such runs (ruling R29). dkimpy's canonicalisation
+functions that are super-linear on message data (the relaxed body's trailing-blank removal and
+the header split) are replaced at import by linear equivalents with the same results (ruling
+R30). The body hash is computed by ASSP-NG in pieces of 16 KiB with dkimpy's own functions (the
+same result as dkimpy, in bounded memory), once per distinct body variant (body
+canonicalisation, hash algorithm, `l=`) of a message and reused for every signature of that
+variant. At most `checks.dkim.max_body_variants` (system, default 2) variants are hashed per
+message; a signature that needs another one is `permerror` ("too many body variants"), and the
+order above decides which signatures get the variants. Forged signatures with our own selector
+and a different `l=` each can therefore no longer use up the deadline before the aligned one is
+verified (re-review N1, the CPU route). The default budget, `checks.dkim.timeout_ms` 8000, is
+three times the worst legitimate case measured (a 50 MiB message of text with two relaxed
+variants, 2.6 s); DMARC and `local_spoof` run after DKIM, so their own budgets start once its
+result is in.
 
 ### 4.6 DMARC
 
@@ -377,8 +388,8 @@ network lists, reloaded with the configuration):
 All checks get the standard `checks.<name>.mode|msg_score|ip_score|timeout_ms`, recipient-level
 except `early_talker` and `droplist` (system, decided before any recipient exists). The timeout
 counts from when the check starts waiting for its lookup, so prefetched results are usually
-ready. Default timeouts: `spf`, `dkim`, `dnsbl` 5000 ms; `dmarc`, `rwl`, `sender_domain`
-3000 ms; all others keep the core default of 1000 ms. Outcome and
+ready. Default timeouts: `dkim` 8000 ms (ruling R31, 4.5); `spf`, `dnsbl` 5000 ms; `dmarc`,
+`rwl`, `sender_domain` 3000 ms; all others keep the core default of 1000 ms. Outcome and
 bonus scores are recipient-level settings named after the outcome, for example
 `checks.spf.score_softfail`, `checks.spf.ip_score_softfail`, `checks.spf.bonus_pass`,
 `checks.dnsbl.score_partial`. Other new settings:
@@ -387,7 +398,9 @@ bonus scores are recipient-level settings named after the outcome, for example
 |---|---|---|
 | `dmarc.action` | recipient | `score` |
 | `pool.threads` | system | 8 (check thread pool size, 5.2) |
-| `pool.queue` | system | 64 (waiting jobs before overflow) |
+| `pool.queue` | system | 64 (waiting jobs before overflow; also the DKIM pool's queue) |
+| `checks.dkim.processes` | system | `min(4, CPU count)` (DKIM worker processes, 5.2; read at start) |
+| `checks.dkim.max_body_variants` | system | 2 (4.5) |
 | `dnsbl.zones`, `dnsbl.max_weight`, `dnsbl.max_hits` | system | 4.8 |
 | `rwl.zones` | system | `list.dnswl.org` |
 | `greylist.embargo`, `greylist.window`, `greylist.expiry` | system | 5m, 28h, 36d |
@@ -420,21 +433,39 @@ caches the results for the session:
 |---|---|
 | CONNECT | DNSBL zones, RWL zones, DROP (local), PTR (already in the core) |
 | MAIL FROM accepted | SPF (check pool), MX and A/AAAA of the sender domain |
-| end of DATA | DKIM (check pool), DMARC record of the `From:` domain |
+| end of DATA | DKIM (DKIM worker processes), DMARC record of the `From:` domain |
 
 Checks await the task they need with their own timeout. A task that is not needed (the
 transaction ended, the session closed) is cancelled. The core's resolver settings and timeouts
 apply. For a relay connection (5.4) the IP-based lookups start once the originating address is
 known, at end of DATA.
 
-### 5.2 Check thread pool
+### 5.2 Check thread pool and DKIM worker processes
 
-pyspf, dkimpy and the regex searches are synchronous. They run in one dedicated
+pyspf, the message parse and the regex searches are synchronous. They run in one dedicated
 `ThreadPoolExecutor` with `pool.threads` threads. At most `pool.queue` jobs wait. A job that
 cannot be queued, or exceeds its check's timeout, is abandoned: the check result is the
 temporary-error outcome, and the thread finishes in the background (Python threads cannot be
-stopped; the pool bound keeps them few). pyspf and dkimpy do their DNS through dnspython with
-the system resolver; their per-query timeout is set from the check timeout.
+stopped; the pool bound keeps them few). pyspf does its DNS through dnspython with the system
+resolver; its per-query timeout is set from the check timeout.
+
+dkimpy does not run in the proxy process at all (ruling R31). Its work on a message is linear
+but done in C while it holds the GIL, so in a thread it froze every session: a 50 MiB message
+held the event loop for seconds, and forged signatures could push the `From:`-aligned one
+past the deadline. DKIM therefore runs in `checks.dkim.processes` worker processes
+(`asspng.auth.dkim_pool`), started through multiprocessing's fork server (forking the
+multi-threaded proxy is unsafe) when the application starts, and stopped on shutdown; the
+count changes only on a restart. Each worker has a driver thread: at most `processes` jobs
+run, at most `pool.queue` more wait, and a job beyond that is not evaluated
+(`dkim_pool_overflow`). The driver thread reads the message from the reader opened on the
+event loop and writes it to the worker's pipe in chunks of 1 MiB, so the event loop never
+copies or pickles it; the worker reports the signatures, the driver ranks them (4.5) and the
+worker reports each result as soon as it is known. A job has a hard deadline: a worker still
+busy then is killed, the results it reported count, the rest are `temperror`, and a new worker
+takes its place. Measured with a 50 MiB message: the event loop never lagged more than 1 ms.
+Memory: each busy worker holds one message (up to `max_message_size`) and a few MiB for the
+body hash pieces (96 MiB peak with a 50 MiB message, 31 MiB idle); the proxy holds one 1 MiB
+chunk per job. The workers do their DNS through dnspython with the system resolver.
 
 ### 5.3 Results on the transaction
 
@@ -495,7 +526,7 @@ checks' contributions as today.
   existing reasons.
 - The debug tap (core spec 8.11) gets a `DNS` line per lookup (zone or record, result, time)
   and the existing `CHK` lines.
-- Health counters: check pool overflows, regex timeouts, DNSBL error codes.
+- Health counters: check pool and DKIM pool overflows, regex timeouts, DNSBL error codes.
 - Alerts: `dnsbl-error` (4.8), `droplist-stale` (6.2).
 
 ---
@@ -552,7 +583,9 @@ the check is neutral.
 ## 8. Testing
 
 - **Fake DNS.** The core resolver, pyspf (`spf.DNSLookup` hook) and dkimpy (`dnsfunc`) take an
-  injected lookup in tests, backed by a dictionary of records. No test queries real DNS.
+  injected lookup in tests, backed by a dictionary of records. Real DKIM worker processes get
+  a static key table instead (a test-only parameter); unit and session tests may run the
+  workers in threads. No test queries real DNS, also not in a worker.
 - **SPF:** RFC 7208 behaviour through pyspf with fake records: each result, the HELO identity for
   null senders, timeouts and pool overflow mapping to `temperror`.
 - **DKIM:** messages signed in the test with dkimpy (RSA 1024 and 2048, Ed25519), then altered
@@ -608,7 +641,7 @@ the check is neutral.
   and `dnsbl-error` catch the known cases, not a rogue zone.
 - **The v1 regex files are from 2009–2014.** They are kept for the balance the user relied on;
   their hit rate on today's spam is unknown.
-- **Threads cannot be cancelled.** A stuck pyspf or dkimpy call keeps its thread until its DNS
+- **Threads cannot be cancelled.** A stuck pyspf call keeps its thread until its DNS
   timeout; the pool bound limits the damage.
 
 ---
@@ -632,3 +665,4 @@ the check is neutral.
 | Postfix assistant removes postgrey and Postfix DNSBL with 2a; rspamd after 2b (my call) | Remove only what the installed ASSP-NG replaces (decisions doc 10) |
 | SPF `temperror` (also pool busy and timeout) and DKIM results that are all `temperror` are neutral; DMARC and `local_spoof` never fail without definitive evidence (ruling R27, final review) | Our own DNS trouble or a full pool must never score, penalty-box or reject (anti-goal 1) |
 | `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |
+| DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |

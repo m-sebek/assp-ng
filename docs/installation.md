@@ -305,8 +305,8 @@ dmarc.action = "policy"
 ```
 
 DMARC fails only on evidence, so it needs the `spf` and `dkim` checks on: when either is off
-or exempt for the recipient, or could not finish (a full check pool, a timeout, a DNS error),
-the result is `temperror`, which adds no score and never rejects. The same holds for
+or exempt for the recipient, or could not finish (a full check or DKIM pool, a timeout, a DNS
+error), the result is `temperror`, which adds no score and never rejects. The same holds for
 `local_spoof`: a local sender domain counts as forged only when DKIM was evaluated without a
 valid signature for it and, for the envelope domain, SPF was evaluated and did not pass.
 
@@ -316,6 +316,20 @@ DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within 
 temporary error, so a sender with slow name servers cannot switch DMARC or `local_spoof` off.
 A signature field larger than 8 KiB, with more than 64 whitespace characters in a row or with
 more than 64 signed header names counts as invalid (a permanent error) without being checked.
+Signatures that hash the body the same way share one body hash; a message gets at most
+`checks.dkim.max_body_variants` (default 2) different ones, and a signature that needs
+another counts as invalid.
+
+DKIM runs in separate worker processes, not in the proxy process: `checks.dkim.processes`
+(default: the number of CPUs, at most 4). They start and stop with the service; a changed
+count takes effect at the next restart. Plan the memory for them: each busy worker holds one
+message of up to `max_message_size` (default 50 MiB) plus a few MiB, about 100 MiB with the
+defaults (about 30 MiB idle), so the workers need up to `checks.dkim.processes` x
+(`max_message_size` + 50 MiB) at once. The packaged unit limits the whole service, workers
+included, with `MemoryHigh=384M` and `MemoryMax=512M`: with four workers busy on 50 MiB
+messages next to the proxy's own message buffers (`buffer.memory_total`, 128 MiB) that is
+tight. Raise both limits by that amount with `systemctl edit assp-ng-proxy`, or lower
+`checks.dkim.processes` or `max_message_size`.
 
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
