@@ -13,7 +13,7 @@ import asyncio
 import base64
 import functools
 import logging
-import os
+import random
 import shutil
 import time
 from collections.abc import Awaitable, Callable
@@ -454,8 +454,10 @@ async def test_a_long_blank_run_in_a_signed_body_does_not_stall_the_proxy(
 
 @functools.cache
 def base64_body(size: int) -> bytes:
-    """``size`` bytes (about) of base64 lines, as an attachment has."""
-    block = b"".join(base64.b64encode(os.urandom(57)) + b"\r\n" for _ in range(800))
+    """``size`` bytes (about) of base64 lines, as an attachment has. The same bytes in every
+    run: the shipped regex_black rules search the body, and random text can match one."""
+    rng = random.Random(31)
+    block = b"".join(base64.b64encode(rng.randbytes(57)) + b"\r\n" for _ in range(800))
     return block * max(1, size // len(block))
 
 
