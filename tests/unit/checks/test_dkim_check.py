@@ -306,6 +306,21 @@ async def test_the_job_ends_two_margins_before_the_budget(
     assert call["timeout_s"] == 1.0
 
 
+async def test_the_limits_come_from_the_settings(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG)
+    e.ctx.config = dataclasses.replace(e.ctx.config, system={
+        **e.ctx.config.system, "checks.dkim.max_signatures": 3,
+        "checks.dkim.max_body_variants": 4})
+    spy = Spy()
+    assert e.ctx.services is not None
+    monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
+    await run(e)
+    [call] = spy.calls
+    assert (call["max_signatures"], call["max_body_variants"]) == (3, 4)
+
+
 async def test_the_parse_wait_is_bounded_by_half_the_budget(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:

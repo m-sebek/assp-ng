@@ -13,8 +13,8 @@ signatures the worker reports (ruling R28b), and collects each result as the wor
 it. A job has a hard deadline: a worker still busy then is killed (the results it reported
 count, the rest are ``temperror``) and replaced, so the pool never shrinks.
 
-Memory: each busy worker holds one message (at most ``max_message_size``) plus pieces of
-about 64 KiB; the proxy process holds one chunk of 1 MiB per job.
+Memory: each busy worker holds one message (at most ``max_message_size``) plus a few MiB
+for its pieces (measured in the R31 report); the proxy process holds one 1 MiB chunk per job.
 """
 from __future__ import annotations
 

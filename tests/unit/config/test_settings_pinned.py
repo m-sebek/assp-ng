@@ -251,6 +251,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("regex.max_body_bytes", 65536, S),
     ("regex.search_timeout_ms", 250, S),
     ("checks.dkim.max_signatures", 5, S),
+    ("checks.dkim.max_body_variants", 2, S),
     ("checks.dkim.processes", min(4, os.cpu_count() or 1), S),
 ]
 

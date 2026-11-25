@@ -7,7 +7,6 @@ import time
 from collections.abc import Callable, Sequence
 from typing import cast
 
-from asspng.auth.dkim import DEFAULT_BODY_VARIANTS
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
@@ -107,8 +106,9 @@ class DkimCheck:
     the prefetch, and verifies the signatures covering a local domain first, then those
     aligned with the ``From:`` domain (the author domain as DMARC reads it), then the rest
     (ruling R28b), so a sender's slow signatures cannot leave the result unset; a signature
-    over the size bounds is ``permerror`` unseen (ruling R29). A full pool or an unreadable
-    message leaves it unset (neutral)."""
+    over the size bounds is ``permerror`` unseen (ruling R29), and so is one that needs a
+    body variant beyond ``checks.dkim.max_body_variants`` (ruling R31). A full pool or an
+    unreadable message leaves it unset (neutral)."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})
@@ -124,6 +124,7 @@ class DkimCheck:
         if buffer is None:
             return
         limit = cast(int, ctx.config.get("checks.dkim.max_signatures"))
+        variants = cast(int, ctx.config.get("checks.dkim.max_body_variants"))
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
         services = ctx.services
 
@@ -142,7 +143,7 @@ class DkimCheck:
                 sender_domains(ctx, message.from_addresses if message is not None else ()))
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
             return await dkim.verify(reader, max_signatures=limit,
-                                     max_body_variants=DEFAULT_BODY_VARIANTS,
+                                     max_body_variants=variants,
                                      timeout_s=timeout_s, priority=priority, deadline=deadline)
 
         ctx.lookups.start(f"t{ctx.txn.number}:dkim", compute)

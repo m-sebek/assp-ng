@@ -217,6 +217,11 @@ _bonus("dkim", "pass", -5, "a DKIM signature verifies")
 _add("checks.dkim.max_signatures", "int", 5,
      "Maximum number of DKIM signatures verified in one message; further signatures are "
      "ignored.", S, minimum=1)
+_add("checks.dkim.max_body_variants", "int", 2,
+     "Maximum number of body variants (body canonicalisation, hash algorithm and l= "
+     "length) whose body hash is computed for one message; a signature that needs another "
+     "variant is a permanent error. Signatures of one variant share one body hash.",
+     S, minimum=1)
 _add("checks.dkim.processes", "int", min(4, os.cpu_count() or 1),
      "Number of worker processes that verify DKIM signatures, outside the proxy process "
      "(dkimpy holds the Python interpreter lock while it works on a message); each busy one "

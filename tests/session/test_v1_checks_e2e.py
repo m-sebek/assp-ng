@@ -10,8 +10,10 @@ something else first goes through a greylist round on the fake clock (``greylist
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import logging
+import os
 import shutil
 import time
 from collections.abc import Awaitable, Callable
@@ -450,6 +452,13 @@ async def test_a_long_blank_run_in_a_signed_body_does_not_stall_the_proxy(
 # --- ruling R31: DKIM in worker processes -------------------------------------------------
 
 
+@functools.cache
+def base64_body(size: int) -> bytes:
+    """``size`` bytes (about) of base64 lines, as an attachment has."""
+    block = b"".join(base64.b64encode(os.urandom(57)) + b"\r\n" for _ in range(800))
+    return block * max(1, size // len(block))
+
+
 SPACED = b" x" * 38 + b"\r\n"  # one blank every two bytes: dkimpy's slowest relaxed body
 
 
@@ -507,6 +516,81 @@ async def test_a_50_mib_message_is_verified_without_stalling_other_sessions(
     await proxy.wait_sessions(timeout=60.0)
     record = [r for r in proxy.maillog if r.txn is not None][-1]
     assert record.extra["dkim"] == f"pass({OTHER})" and proxy.check_errors == []
+
+
+OURS = "ours"  # the selector of our own published key for LOCAL
+N1_BODY = 32 * 1024 * 1024
+N1_TIMEOUT_MS = 1500
+
+
+def forged_signature(domain: str, length: int | None = None, selector: str = OURS) -> bytes:
+    """A forged relaxed signature: its key exists, so its body is canonicalised and hashed
+    (and does not match). Each ``length`` is another body variant."""
+    l_tag = b"" if length is None else b"; l=%d" % length
+    return (b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=" + domain.encode()
+            + b"; s=" + selector.encode() + l_tag + b"; h=from; bh=AAAA; b=AAAA\r\n")
+
+
+@pytest.mark.parametrize("target", ["spoofed-bank", "forged-local-sender"])
+async def test_forged_local_signatures_cannot_cut_the_evidence(
+        start: Start, etc_dir: Path, fake_clock: FakeClock, target: str) -> None:
+    """Re-review N1, the CPU route under R28b: forged signatures with our own selector (so
+    their key exists and they rank first) and a different l= each made dkimpy canonicalise
+    the whole body once per signature. On a large body that used up the DKIM deadline, so
+    the aligned (or the remaining local) signatures became temperror: DMARC temperror let a
+    p=reject spoof through, and local_spoof stayed neutral. Now at most two body variants
+    are hashed; the other signatures are permerror."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    _, txt = bank_key()
+    pool = process_pool({f"{OURS}._domainkey.{LOCAL}": txt,
+                         f"{SELECTOR}._domainkey.{BANK}": txt})
+    dns = FakeDns({**records(), (f"{OURS}._domainkey.{LOCAL}", "TXT"): [txt.decode()]})
+    proxy = await start(OTHER_PEER, dns=dns, dkim=pool,
+                        config={"checks.dkim.max_signatures": 8},
+                        default_layer={"checks.dkim.timeout_ms": N1_TIMEOUT_MS})
+    author = f"service@{BANK}" if target == "spoofed-bank" else f"carol@{LOCAL}"
+    helo = f"mx.{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, author)
+    content = plain(author, "Statement") + base64_body(N1_BODY)
+    forged = b"".join(forged_signature(LOCAL, N1_BODY - n) for n in range(1, 8))
+    if target == "spoofed-bank":
+        forged += forged_signature(BANK, selector=SELECTOR)  # aligned, ranked after ours
+    reply = await deliver(proxy, helo, author, forged + content)
+    await proxy.wait_sessions(timeout=30.0)
+    record = proxy.maillog[-1]
+    assert record.extra["dkim"] == "fail"  # no signature is left temperror
+    if target == "spoofed-bank":
+        assert reply == Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+        assert record.extra["dmarc"] == "fail(reject)"
+    else:
+        assert reply == QUEUED
+        [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+        [score] = [f for f in header_of(wire) if f.startswith(b"X-ASSP-NG-Score: ")]
+        assert b"local_spoof=20" in score
+
+
+async def test_dmarc_waits_for_a_slow_dkim_result(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R31: DMARC's own budget (3000 ms) starts once DKIM's result is in, so a DKIM
+    job that takes longer than DMARC's budget still gives DMARC its evidence."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    proxy = await start(OTHER_PEER)
+    fake = proxy.deps.services.dns
+    assert isinstance(fake, FakeDns)
+
+    def slow(name: bytes, timeout: float = 5) -> bytes | None:
+        time.sleep(3.3)  # longer than DMARC's budget, within DKIM's
+        return fake.dkim_txt(name, timeout)
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", slow)
+    helo, sender = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    message = forged_signature(BANK, selector=SELECTOR) + plain(sender)
+    assert await deliver(proxy, helo, sender, message) == Reply.of(
+        550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+    await proxy.wait_sessions()
+    assert proxy.maillog[-1].extra["dkim"] == "fail"
+    assert proxy.maillog[-1].extra["dmarc"] == "fail(reject)"
 
 
 async def test_slow_dns_does_not_stall_other_sessions(
