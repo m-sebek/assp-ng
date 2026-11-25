@@ -290,6 +290,21 @@ async def test_close_leaves_no_worker_process() -> None:
     await wait_until(lambda: not any(alive(pid) for pid in pids))
 
 
+async def test_closing_during_a_job_ends_it_quietly() -> None:
+    """At shutdown the pool stops a worker that is busy with a job; the job's driver thread
+    then ends it as well. Both stop the same worker: the job still returns what was found."""
+    pool = process_pool(table(sel=key()[1], hang=3600.0))
+    job = asyncio.ensure_future(verify(pool, signed_by("sel", "hang"), timeout_s=30.0))
+    await asyncio.sleep(0.5)  # the worker hangs in the second key lookup
+    pids = pool.pids()
+    started = time.monotonic()
+    await asyncio.to_thread(pool.close)
+    assert time.monotonic() - started < 3.0
+    assert await job == [DkimSignature("example.com", "sel", "pass"),
+                         DkimSignature("example.com", "hang", "temperror")]
+    await wait_until(lambda: not any(alive(pid) for pid in pids))
+
+
 ORPHAN_SCRIPT = """
 import os, sys
 from asspng.auth.dkim_pool import DkimPool

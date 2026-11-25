@@ -87,6 +87,8 @@ class ProcessWorker:
         finally:
             child.close()
         self.pid: int | None = self._process.pid
+        self._stopping = threading.Lock()
+        self._stopped = False
 
     def alive(self) -> bool:
         try:
@@ -101,17 +103,22 @@ class ProcessWorker:
             pass
 
     def stop(self, timeout_s: float) -> None:
-        try:
-            self.conn.send(("stop",))
-        except (OSError, ValueError):
-            pass
-        self._process.join(timeout_s)
-        if self._process.exitcode is None:
-            self.kill()
-            self._process.join(STOP_WAIT_S)
-        self.conn.close()
-        if self._process.exitcode is not None:
-            self._process.close()
+        """Idempotent: at shutdown the pool and a driver thread may both stop a worker."""
+        with self._stopping:
+            if self._stopped:
+                return
+            self._stopped = True
+            try:
+                self.conn.send(("stop",))
+            except (OSError, ValueError):
+                pass
+            self._process.join(timeout_s)
+            if self._process.exitcode is None:
+                self.kill()
+                self._process.join(STOP_WAIT_S)
+            self.conn.close()
+            if self._process.exitcode is not None:
+                self._process.close()
 
 
 WorkerFactory = Callable[[DnsTable | None], Worker]
