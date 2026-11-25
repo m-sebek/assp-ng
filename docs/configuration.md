@@ -131,7 +131,7 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `checks.dkim.mode` | str | `"score"` | recipient | Mode of the DKIM check: off disables it, block rejects when it fails, monitor only logs, score adds msg_score to the message score, test logs what block would do. ip_score applies in every mode except off. Allowed: one of off, block, monitor, score, test. |
 | `checks.dkim.ip_score` | int | `0` | recipient | Penalty-box score added to the client IP when the DKIM check fails, in every mode except off; 0 adds nothing. Allowed: at least 0. |
 | `checks.dkim.msg_score` | int | `0` | recipient | Score added to the message when the DKIM check fails; used only in score mode, where 0 adds nothing. Allowed: at least 0. |
-| `checks.dkim.timeout_ms` | int | `5000` | recipient | Maximum time in milliseconds the DKIM check may take before it is skipped. Allowed: at least 1. |
+| `checks.dkim.timeout_ms` | int | `8000` | recipient | Maximum time in milliseconds the DKIM check may take before it is skipped. Allowed: at least 1. |
 | `checks.dkim.score_fail` | int | `5` | recipient | Score added to the message when a DKIM signature is present but does not verify; 0 adds nothing. Allowed: at least 0. |
 | `checks.dkim.ip_score_fail` | int | `0` | recipient | Penalty-box score added to the client IP when a DKIM signature is present but does not verify; 0 adds nothing. Allowed: at least 0. |
 | `checks.dkim.bonus_pass` | int | `-5` | recipient | Score added to the message (a negative value lowers it) when a DKIM signature verifies; 0 adds nothing. Allowed: -100 to 0. |

@@ -211,7 +211,9 @@ _outcome("spf", "fail", 30, 30, "SPF evaluates to fail")
 _outcome("spf", "error", 10, 10, "SPF evaluates to permerror")
 _outcome("spf", "none", 0, 0, "the sender domain publishes no SPF record")
 _bonus("spf", "pass", -5, "SPF passes")
-_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=5000)
+# Ruling R31: three times the worst legitimate case measured, a 50 MiB message of text with
+# two relaxed body variants (2.6 s in a worker process); DMARC and local_spoof wait for it.
+_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=8000)
 _outcome("dkim", "fail", 5, 0, "a DKIM signature is present but does not verify")
 _bonus("dkim", "pass", -5, "a DKIM signature verifies")
 _add("checks.dkim.max_signatures", "int", 5,
