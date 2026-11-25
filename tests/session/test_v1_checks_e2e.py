@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import dkim  # type: ignore[import-untyped]
+import dkim.canonicalization  # type: ignore[import-untyped]
 import dns.exception
 import pytest
 
@@ -32,6 +33,7 @@ from asspng.smtp.replies import Reply
 from tests.conftest import FakeClock
 from tests.session.conftest import HOSTNAME, FakeBackend, Proxy, StartProxy
 from tests.support.dkim_keys import rsa_key, sign
+from tests.support.dkim_workers import process_pool
 from tests.support.fake_dns import FakeDns, FakePtrResolver
 from tests.support.smtp_client import SmtpDialog
 
@@ -441,6 +443,68 @@ async def test_a_long_blank_run_in_a_signed_body_does_not_stall_the_proxy(
         assert time.monotonic() - asked < 1.0
         assert await a_reply == QUEUED
     await proxy.wait_sessions()
+    record = [r for r in proxy.maillog if r.txn is not None][-1]
+    assert record.extra["dkim"] == f"pass({OTHER})" and proxy.check_errors == []
+
+
+# --- ruling R31: DKIM in worker processes -------------------------------------------------
+
+
+SPACED = b" x" * 38 + b"\r\n"  # one blank every two bytes: dkimpy's slowest relaxed body
+
+
+@functools.cache
+def big_signed(sender: str) -> bytes:
+    """About 50 MiB (under the default max_message_size) of one-letter words with a relaxed
+    signature of ``OTHER`` (its key is in the worker's table). Single blanks, no blank at a
+    line's end and one final line break: the body is its own relaxed canonical form, so it
+    is signed without dkimpy canonicalising 50 MiB in the test process (4.5 GiB there)."""
+    key, _ = bank_key()
+    message = plain(sender, "Archive") + SPACED * ((50 * 1024 * 1024 - 64 * 1024) // len(SPACED))
+    relaxed = dkim.canonicalization.Relaxed
+    canonicalize = relaxed.__dict__["canonicalize_body"]
+    relaxed.canonicalize_body = staticmethod(lambda body: body)
+    try:
+        signature: bytes = dkim.sign(message, SELECTOR.encode(), OTHER.encode(), key,
+                                     canonicalize=(b"relaxed", b"relaxed"))
+    finally:
+        relaxed.canonicalize_body = canonicalize
+    return signature + message
+
+
+async def test_a_50_mib_message_is_verified_without_stalling_other_sessions(
+        start: Start, fake_clock: FakeClock) -> None:
+    """Ruling R31: dkimpy holds the GIL for its linear work in C, seconds for such a 50 MiB
+    message in a thread of the proxy. In a worker process it does not: B's EHLO is answered
+    at once while A's message is checked, and A's signature passes."""
+    _, txt = bank_key()
+    pool = process_pool({f"{SELECTOR}._domainkey.{OTHER}": txt})
+    dns = FakeDns({**records(), (f"{SELECTOR}._domainkey.{OTHER}", "TXT"): [txt.decode()]})
+    proxy = await start(OTHER_PEER, dns=dns, dkim=pool)
+    proxy.fake.replies["DATA"] = QUEUED  # type: ignore[attr-defined]  # no 50 MiB copy
+    helo, sender = f"mx.{OTHER}", f"alice@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    message = big_signed(sender)
+    async with proxy.dialog() as a, proxy.dialog() as b:
+        assert await envelope(a, helo, sender) == OK
+        assert (await a.send("DATA")).code == 354
+        await a.send_raw(message + b".\r\n")
+        a_reply = asyncio.ensure_future(a.reply(timeout=120.0))  # A's checks run meanwhile
+        await asyncio.sleep(0.1)
+        await b.expect_banner()
+        asked = time.monotonic()
+        assert (await b.send("EHLO other.example", timeout=5.0)).code == 250
+        slowest = time.monotonic() - asked
+        probes = 0
+        while not a_reply.done():  # B keeps being served while A's message is checked
+            asked = time.monotonic()  # a frozen event loop delays the sleep or the reply
+            await asyncio.sleep(0.05)
+            assert (await b.send("NOOP", timeout=10.0)).code == 250
+            slowest = max(slowest, time.monotonic() - asked - 0.05)
+            probes += 1
+        assert probes > 3 and slowest < 1.0, (probes, slowest)
+        assert await a_reply == QUEUED
+    await proxy.wait_sessions(timeout=60.0)
     record = [r for r in proxy.maillog if r.txn is not None][-1]
     assert record.extra["dkim"] == f"pass({OTHER})" and proxy.check_errors == []
 

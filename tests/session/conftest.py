@@ -19,6 +19,7 @@ import pytest
 import spf  # type: ignore[import-untyped]
 
 import asspng.auth.dkim
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Check, CheckContext
 from asspng.checks.dnsbl import DnsblAlerts
@@ -48,6 +49,7 @@ from asspng.state.controller import StateController
 from asspng.state.memory_store import MemoryStore
 from asspng.tls.store import CertificateStore
 from tests.support.certs import make_cert
+from tests.support.dkim_workers import thread_pool
 from tests.support.fake_dns import FakeDns
 from tests.support.smtp_client import SmtpDialog, client_tls_context, smtp_dialog
 
@@ -278,12 +280,14 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     (default policy layer values over ``HARNESS_OFF``), ``peer`` (the client address the
     session sees instead of 127.0.0.1), ``listener`` (field overrides for the listener),
     ``checks`` (extra checks after the production list of ``default_checks``), ``dns`` (the
-    checks' ``FakeDns``), ``implicit_tls`` (a ``submissions`` listener, whatever ``listener``
-    says: the session starts TLS with the ``tls`` store's context) and
-    any ``SessionDeps`` field (``resolver``, ``tls``, ``domains``, ``backend_factory``...).
+    checks' ``FakeDns``), ``dkim`` (the DKIM pool, closed with the proxy), ``implicit_tls``
+    (a ``submissions`` listener, whatever ``listener`` says: the session starts TLS with the
+    ``tls`` store's context) and any ``SessionDeps`` field (``resolver``, ``tls``,
+    ``domains``, ``backend_factory``...).
     Without ``services`` the checks get ``dns`` (default: a ``FakeDns`` without records, so
     every name is NXDOMAIN), which also answers pyspf and dkimpy, a check pool of
-    ``pool.threads`` and ``pool.queue``, the system's public suffix list, the ``domains`` and
+    ``pool.threads`` and ``pool.queue``, ``dkim`` or a DKIM pool of two thread workers (whose
+    key lookups ``dns`` answers too), the system's public suffix list, the ``domains`` and
     the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health events to
     ``Proxy.health``.
     """
@@ -291,6 +295,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     proxies: list[Proxy] = []
     logs: list[DebugLog] = []
     pools: list[CheckPool] = []
+    dkim_pools: list[DkimPool] = []
 
     async def start(
         fake_backend: Backend,
@@ -301,6 +306,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         listener: dict[str, object] | None = None,
         checks: Sequence[Check] = (),
         dns: FakeDns | None = None,
+        dkim: DkimPool | None = None,
         implicit_tls: bool = False,
         **overrides: Any,
     ) -> Proxy:
@@ -340,8 +346,11 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
             # pyspf and dkimpy resolve through their own hooks: give them the same records
             monkeypatch.setattr(spf, "DNSLookup", dns.spf_lookup)
             monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", dns.dkim_txt)
+            dkim = dkim or thread_pool(2, cast(int, snap.system["pool.queue"]),
+                                       on_overflow=lambda: health.record("dkim_pool_overflow"))
+            dkim_pools.append(dkim)
             services = CheckServices(
-                dns=dns, pool=pool, psl=public_suffixes(), domains=domains,
+                dns=dns, pool=pool, dkim=dkim, psl=public_suffixes(), domains=domains,
                 hostname=str(snap.system["hostname"]),
                 listener_addresses=listener_addresses(snap.listeners),
                 alert=lambda event, message: alerts.append((event, message)),
@@ -427,6 +436,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
             debug_log.close()
         for pool in pools:
             pool.close()
+        for dkim_pool in dkim_pools:
+            dkim_pool.close()
 
 
 @pytest.fixture

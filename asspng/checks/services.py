@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What the checks share across sessions, built for each configuration (reload).
 
-The DNS resolver and the check thread pool live as long as the application; the rest follows
-the configuration. Sessions get the services through ``SessionDeps`` and the checks through
-``CheckContext.services``.
+The DNS resolver, the check thread pool and the DKIM worker pool live as long as the
+application; the rest follows the configuration. Sessions get the services through
+``SessionDeps`` and the checks through ``CheckContext.services``.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList
@@ -24,7 +25,9 @@ from asspng.net.lookup import Dns
 
 @dataclass
 class CheckServices:
-    """``domains()`` is the current local domain index, ``hostname`` the proxy's own name,
+    """``pool`` runs the blocking check work in threads, ``dkim`` verifies DKIM in worker
+    processes (ruling R31). ``domains()`` is the current local domain index, ``hostname``
+    the proxy's own name,
     ``listener_addresses`` the specific addresses its listeners are bound to, ``alert(event,
     message)`` sends an alert and ``health(event)`` counts a health event; ``regex`` is the
     configuration's regex file library and ``droplist`` the Spamhaus DROP list (owned and
@@ -35,6 +38,7 @@ class CheckServices:
 
     dns: Dns
     pool: CheckPool
+    dkim: DkimPool
     psl: PublicSuffixList
     domains: Callable[[], DomainIndex]
     hostname: str

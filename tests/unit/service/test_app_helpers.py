@@ -14,10 +14,11 @@ import sys
 import time
 from collections.abc import Coroutine, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import CheckContext, Phase, SessionInfo
 from asspng.checks.dnsbl import DnsblAlerts
@@ -368,7 +369,8 @@ def check_pool() -> Iterator[CheckPool]:
 
 def check_services(config: ConfigSnapshot, pool: CheckPool,
                    ptr: FakePtrResolver | None = None) -> CheckServices:
-    return build_services(config, dns=FakeDns(), pool=pool, psl=PublicSuffixList.parse("com\n"),
+    return build_services(config, dns=FakeDns(), pool=pool, dkim=cast(DkimPool, None),
+                          psl=PublicSuffixList.parse("com\n"),
                           domains=lambda: DomainIndex([]), alert=lambda event, message: None,
                           health=lambda event: None,
                           dnsbl_alerts=DnsblAlerts(lambda event, message: None, time.time),

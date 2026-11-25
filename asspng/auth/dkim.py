@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""DKIM verification (RFC 6376) with dkimpy. ``verify_dkim`` blocks; run it in the check pool.
+"""DKIM verification (RFC 6376) with dkimpy. Everything here blocks: the proxy runs it in its
+DKIM worker processes (``asspng.auth.dkim_pool``, ruling R31), never on the event loop or in
+one of its threads, because dkimpy holds the GIL for its whole linear work in C.
 
 Result mapping per signature (dkimpy swallows key lookup failures into ``False``, so the DNS
 function is wrapped to learn what happened):
@@ -34,13 +36,12 @@ folding whitespace.
 """
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import time
 from collections.abc import Callable
-from functools import partial
-from typing import Any, BinaryIO, cast
+from dataclasses import dataclass
+from typing import Any, cast
 
 import dkim  # type: ignore[import-untyped]
 import dkim.canonicalization  # type: ignore[import-untyped]
@@ -50,11 +51,10 @@ import dns.name
 import dns.resolver
 
 from asspng.auth.results import DkimSignature
-from asspng.checks.base import WAIT_MARGIN_S, wait_budget
-from asspng.checks.pool import CheckPool, PoolBusy
 
 _MIN_KEY_BITS = 1024
 _QUERY_TIME_S = 5.0
+DEFAULT_BODY_VARIANTS = 2
 
 # Ruling R29: size bounds of a DKIM-Signature field. A field over any of them is permerror
 # and never reaches dkimpy: dkimpy splits h= with re.split(br"\s*:\s*") and checks b= with
@@ -159,7 +159,7 @@ _QUIET = _quiet_logger()
 
 def resolve_txt(name: bytes, timeout: float = 5) -> bytes | None:
     """dkimpy's DNS function: the key record at ``name``, the strings of its first TXT record
-    joined. It runs in the pool thread. ``None`` (no key: ``permerror``) when the name does not
+    joined. It runs in the worker. ``None`` (no key: ``permerror``) when the name does not
     exist, has no TXT record or is not a valid domain name (the signature's ``s=`` and ``d=``
     are the sender's). Every other failure raises, so the signature is a ``temperror``:
     SERVFAIL from every server, a timeout, no resolver configuration, a socket error."""
@@ -181,7 +181,7 @@ def resolve_txt(name: bytes, timeout: float = 5) -> bytes | None:
 txt_lookup: Callable[..., bytes | None] = resolve_txt
 
 
-def _default_dns(name: bytes, timeout: float = 5) -> bytes | None:
+def default_dns(name: bytes, timeout: float = 5) -> bytes | None:
     return txt_lookup(name, timeout=timeout)  # looked up at call time: tests patch it
 
 
@@ -231,89 +231,81 @@ def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
         state["lookup"], "fail")
 
 
-def verify_dkim(message: bytes, *, max_signatures: int, timeout_s: float,
+@dataclass
+class Signatures:
+    """A parsed message: its verifier, its DKIM-Signature field values in header order and
+    their ``(d=, s=)`` tags."""
+
+    verifier: Any
+    fields: list[bytes]
+    tags: list[tuple[str, str]]
+
+
+def parse_signatures(message: bytes | bytearray, *, timeout_s: float,
+                     max_body_variants: int = DEFAULT_BODY_VARIANTS) -> Signatures | None:
+    """The message's signatures; None when the message cannot be parsed (no signatures)."""
+    try:
+        d = dkim.DKIM(bytes(message), logger=_QUIET, minkey=_MIN_KEY_BITS,
+                      timeout=min(timeout_s, _QUERY_TIME_S))
+        fields = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
+    except Exception:
+        return None
+    return Signatures(d, fields, [_tags(field) for field in fields])
+
+
+def signature_order(tags: list[tuple[str, str]], priority: Callable[[str], int] | None,
+                    max_signatures: int) -> list[int]:
+    """The indexes of the signatures to verify: by the ``priority`` of their ``d=`` (lowest
+    first), each rank in header order (a stable sort), at most ``max_signatures``."""
+    order = list(range(len(tags)))
+    if priority is not None:
+        order.sort(key=lambda idx: priority(tags[idx][0]))
+    return order[:max(0, max_signatures)]
+
+
+def verify_signatures(found: Signatures, order: list[int],
+                      lookup: Callable[..., bytes | None], deadline: float,
+                      report: Callable[[int, str], None]) -> None:
+    """Verify the signatures at ``order`` and ``report(position, result)`` each as soon as it
+    is known; those not reached by ``deadline`` (``time.monotonic``) are not reported."""
+    for pos, idx in enumerate(order):
+        if _over_bound(found.fields[idx]):  # never passed to dkimpy (ruling R29)
+            report(pos, "permerror")
+            continue
+        if time.monotonic() >= deadline:
+            return  # the rest stay temperror: not verified in time
+        try:
+            result = _verify_one(found.verifier, idx, lookup, deadline)
+        except Exception:
+            result = "permerror"
+        report(pos, result)
+
+
+def verify_dkim(message: bytes | bytearray, *, max_signatures: int, timeout_s: float,
                 dnsfunc: Callable[..., bytes | None] | None = None,
                 priority: Callable[[str], int] | None = None,
                 deadline: float | None = None,
-                progress: list[DkimSignature] | None = None) -> list[DkimSignature]:
+                progress: list[DkimSignature] | None = None,
+                max_body_variants: int = DEFAULT_BODY_VARIANTS) -> list[DkimSignature]:
     """Verify up to ``max_signatures`` DKIM-Signature fields of ``message`` in the order of
     the ``priority`` of their ``d=`` (lowest first), each rank in header order; without
     ``priority`` in header order. ``max_signatures`` applies after the ordering. All share
     one ``deadline`` (``time.monotonic``; default ``timeout_s`` from now): a key lookup gets
     at most the time left, and a signature not verified when it passes is ``temperror``.
     ``progress``, when given, holds the results as they are found (``temperror`` until
-    verified), for a caller that stops waiting. Never raises; an unparseable message gives
-    an empty list."""
-    lookup = dnsfunc if dnsfunc is not None else _default_dns
+    verified). Never raises; an unparseable message gives an empty list. The worker
+    processes run the same steps (``asspng.auth.dkim_worker``)."""
+    lookup = dnsfunc if dnsfunc is not None else default_dns
     end = time.monotonic() + timeout_s if deadline is None else deadline
-    try:
-        d = dkim.DKIM(message, logger=_QUIET, minkey=_MIN_KEY_BITS,
-                      timeout=min(timeout_s, _QUERY_TIME_S))
-        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
-    except Exception:
+    found = parse_signatures(message, timeout_s=timeout_s, max_body_variants=max_body_variants)
+    if found is None:
         return []
-    tags = [_tags(header) for header in sigs]
-    order = list(range(len(sigs)))
-    if priority is not None:  # a stable sort: each rank keeps the header order
-        order.sort(key=lambda idx: priority(tags[idx][0]))
-    order = order[:max(0, max_signatures)]
+    order = signature_order(found.tags, priority, max_signatures)
     out = progress if progress is not None else []
     # one extend of a ready list: a caller reading ``progress`` meanwhile sees all or none
-    out.extend([DkimSignature(*tags[idx], "temperror") for idx in order])
-    for pos, idx in enumerate(order):
-        if _over_bound(sigs[idx]):  # never passed to dkimpy (ruling R29)
-            out[pos] = DkimSignature(*tags[idx], "permerror")
-            continue
-        if time.monotonic() >= end:
-            break  # the rest stay temperror: not verified in time
-        try:
-            result = _verify_one(d, idx, lookup, end)
-        except Exception:
-            result = "permerror"
-        out[pos] = DkimSignature(*tags[idx], result)
+    out.extend([DkimSignature(*found.tags[idx], "temperror") for idx in order])
+
+    def report(pos: int, result: str) -> None:
+        out[pos] = DkimSignature(*found.tags[order[pos]], result)
+    verify_signatures(found, order, lookup, end, report)
     return list(out)
-
-
-def _verify_reader(reader: BinaryIO, max_signatures: int, timeout_s: float,
-                   priority: Callable[[str], int] | None, deadline: float,
-                   progress: list[DkimSignature]) -> list[DkimSignature] | None:
-    """``verify_dkim`` over the whole message of ``reader``, which it closes; ``None`` (not
-    evaluated, never "no signatures") when the message cannot be read."""
-    try:
-        message = reader.read()
-    except (ValueError, OSError):  # the caller gave up and closed the reader, or an I/O error
-        return None
-    finally:
-        reader.close()
-    return verify_dkim(message, max_signatures=max_signatures, timeout_s=timeout_s,
-                       priority=priority, deadline=deadline, progress=progress)
-
-
-async def verify_dkim_pooled(pool: CheckPool, reader: BinaryIO, max_signatures: int,
-                             timeout_s: float, *,
-                             priority: Callable[[str], int] | None = None,
-                             deadline: float | None = None) -> list[DkimSignature] | None:
-    """``verify_dkim`` in the pool over ``reader`` (opened on the event loop; the job reads it
-    whole and closes it). The job's ``deadline`` (``time.monotonic``) is by default
-    ``timeout_s`` less two margins from now; the wait for the job ends a margin after it, so
-    one margin before ``timeout_s`` (re-review M1). When the wait ends first (the job
-    overran its deadline inside one signature), the results found so far count and the
-    rest are ``temperror``. ``None`` (not evaluated) only
-    when the pool is full, the job never got far enough to see the signatures, or the
-    message cannot be read."""
-    end = (time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S) if deadline is None
-           else deadline)
-    progress: list[DkimSignature] = []
-    try:
-        job = partial(_verify_reader, reader, max_signatures, timeout_s, priority, end,
-                      progress)
-        return await pool.run(job, timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()))
-    except PoolBusy:
-        reader.close()
-        return None
-    except asyncio.TimeoutError:
-        reader.close()
-        return list(progress) if progress else None
-    except BaseException:
-        reader.close()
-        raise

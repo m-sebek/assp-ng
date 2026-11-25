@@ -32,7 +32,9 @@ class Setting:
     ``default`` is the raw file form (durations are strings such as "15m").
     ``minimum``/``maximum`` apply to numbers, durations (in seconds) and to every
     element of a list. ``fingerprint`` says whether the setting takes part in
-    recipient grouping (RECIPIENT level only).
+    recipient grouping (RECIPIENT level only). ``default_text`` is what the reference
+    document shows for a default that depends on the machine (``default`` is this
+    machine's value).
     """
 
     key: str
@@ -45,6 +47,7 @@ class Setting:
     maximum: float | None = None
     fingerprint: bool = True
     non_empty: bool = False
+    default_text: str | None = None
 
 
 def parse_duration(text: str | int) -> int:

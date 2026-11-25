@@ -17,13 +17,14 @@ import dns.resolver
 import pytest
 
 import asspng.auth.dkim
-from asspng.auth.dkim import verify_dkim, verify_dkim_pooled
+from asspng.auth.dkim import verify_dkim
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
-from asspng.checks.pool import CheckPool
 from asspng.net.lookup import Answer
 from tests.support.dkim_keys import rsa_key, sign
+from tests.support.dkim_workers import thread_pool
 
 SPOOF = (b"From: security@bank.example\r\nTo: victim@ours.example\r\nSubject: verify\r\n"
          b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nClick here\r\n")
@@ -108,10 +109,16 @@ def resolver(monkeypatch: pytest.MonkeyPatch) -> Callable[..., Resolver]:
 
 
 @pytest.fixture
-def pool() -> Iterator[CheckPool]:
-    p = CheckPool(2, 2)
+def pool() -> Iterator[DkimPool]:
+    p = thread_pool(2, 2)
     yield p
     p.close()
+
+
+async def pooled(pool: DkimPool, message: bytes, timeout_s: float,
+                 priority: Callable[[str], int] | None = None) -> list[DkimSignature] | None:
+    return await pool.verify(io.BytesIO(message), max_signatures=5, max_body_variants=2,
+                             timeout_s=timeout_s, priority=priority)
 
 
 class Bank:
@@ -165,49 +172,56 @@ def test_without_an_author_the_header_order_stays(resolver: Callable[..., Resolv
 
 @pytest.mark.parametrize("with_aligned", [False, True])
 async def test_slow_unaligned_signatures_cannot_turn_dmarc_off(
-        resolver: Callable[..., Resolver], pool: CheckPool, with_aligned: bool) -> None:
+        resolver: Callable[..., Resolver], pool: DkimPool, with_aligned: bool) -> None:
     """The re-review's probe: two hanging signatures by the attacker's domain made the job
     overrun, DKIM became None and DMARC temperror for a spoofed p=reject domain."""
     resolver()
     started = time.monotonic()
-    found = await verify_dkim_pooled(pool, io.BytesIO(spoof(with_aligned=with_aligned)), 5,
-                                     1.0, priority=bank_first)
+    found = await pooled(pool, spoof(with_aligned=with_aligned), 1.0, priority=bank_first)
     assert time.monotonic() - started < 1.5  # one deadline of 0.9 s (2.0 s before)
     assert found is not None and len(found) == (3 if with_aligned else 2)
     assert await dmarc(found) == DmarcResult("fail", "bank.example", "reject")
 
 
 async def test_an_aligned_servfail_is_still_temperror(resolver: Callable[..., Resolver],
-                                                      pool: CheckPool) -> None:
+                                                      pool: DkimPool) -> None:
     resolver(bank_servfail=True)
-    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 1.0, priority=bank_first)
+    found = await pooled(pool, spoof(), 1.0, priority=bank_first)
     assert found is not None and found[0] == DkimSignature("bank.example", "forged",
                                                            "temperror")
     assert await dmarc(found) == DmarcResult("temperror", "bank.example", "reject")
 
 
 async def test_a_job_that_overruns_keeps_the_results_found(
-        resolver: Callable[..., Resolver], pool: CheckPool) -> None:
+        resolver: Callable[..., Resolver], pool: DkimPool) -> None:
     """A lookup that ignores its lifetime (or a huge body that keeps the job busy) makes the
     job overrun its deadline: the wait ends, and the aligned result found first counts."""
     resolver(ignore_s=1.0)
     started = time.monotonic()
-    found = await verify_dkim_pooled(pool, io.BytesIO(spoof()), 5, 0.4, priority=bank_first)
+    found = await pooled(pool, spoof(), 0.4, priority=bank_first)
     assert time.monotonic() - started < 0.9  # the wait ended, not the 1 s lookup
     assert found is not None
     assert [s.result for s in found] == ["permerror", "temperror", "temperror"]
     assert await dmarc(found) == DmarcResult("fail", "bank.example", "reject")
 
 
-async def test_a_job_that_never_got_a_thread_is_not_evaluated(
-        resolver: Callable[..., Resolver]) -> None:
+async def test_a_job_that_never_got_a_worker_is_not_evaluated(
+        resolver: Callable[..., Resolver], monkeypatch: pytest.MonkeyPatch) -> None:
     resolver()
-    busy = CheckPool(1, 1)
     release = threading.Event()
-    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
-    await asyncio.sleep(0.05)  # the blocker holds the only thread; the job waits in the queue
+    busy = thread_pool(1, 1)
+    real = asspng.auth.dkim.txt_lookup
+
+    def blocked(name: bytes, timeout: float = 5) -> bytes | None:
+        if b"blocker" in name:
+            release.wait(5)
+        return real(name, timeout=timeout)
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", blocked)
+    blocker = asyncio.ensure_future(pooled(busy, sign(SPOOF, "ours.example", "blocker",
+                                                      key()[0]), 10.0))
+    await asyncio.sleep(0.05)  # the blocker holds the only worker; the job waits in the queue
     try:
-        assert await verify_dkim_pooled(busy, io.BytesIO(spoof()), 5, 0.2) is None
+        assert await pooled(busy, spoof(), 0.2) is None
     finally:
         release.set()
         await blocker

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 import asspng.auth.dkim
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
 from asspng.checks import authchecks
@@ -26,6 +27,7 @@ from asspng.proxy.buffer import BufferBudget, MessageBuffer
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
 from tests.support.dkim_keys import rsa_key, sign
+from tests.support.dkim_workers import thread_pool
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
 
 MSG = (b"From: a@example.com\r\nTo: b@example.net\r\nSubject: hi\r\n"
@@ -41,11 +43,26 @@ def pool() -> Iterator[CheckPool]:
     p.close()
 
 
+DKIM_POOLS: list[DkimPool] = []
+
+
+@pytest.fixture(autouse=True)
+def _close_dkim_pools() -> Iterator[None]:
+    yield
+    while DKIM_POOLS:
+        DKIM_POOLS.pop().close()
+
+
 def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, message: bytes,
-        **policy: object) -> tuple[DnsblEnv, MessageBuffer]:
+        *, dkim: DkimPool | None = None, **policy: object) -> tuple[DnsblEnv, MessageBuffer]:
+    """The check's environment: ``pool`` parses the message, ``dkim`` (default: two thread
+    workers) verifies it."""
     e = make(etc_dir, clock, {}, policy=policy or None)
     assert e.ctx.services is not None
-    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool, psl=PSL)
+    if dkim is None:
+        dkim = thread_pool(2, 2)
+        DKIM_POOLS.append(dkim)
+    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool, dkim=dkim, psl=PSL)
     buf = MessageBuffer(BufferBudget(1_000_000), tmp_path, 100_000, 1_000_000)
     buf.write(message)
     e.txn.message = buf
@@ -138,23 +155,32 @@ async def test_reader_is_private_and_closed(
 
 
 async def test_pool_busy_is_neutral_and_closes_reader(
-        etc_dir: Path, fake_clock: FakeClock, tmp_path: Path) -> None:
-    busy = CheckPool(1, 0)
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
     release = threading.Event()
-    first = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+
+    def blocked(name: bytes, timeout: float = 5) -> bytes:
+        release.wait(5)
+        return TXT
+    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", blocked)
+    busy = thread_pool(1, 0)
+    DKIM_POOLS.append(busy)
+    first = asyncio.ensure_future(busy.verify(
+        io.BytesIO(sign(MSG, "example.com", "s", PRIV)), max_signatures=5,
+        max_body_variants=2, timeout_s=10.0))
     await asyncio.sleep(0.05)
     try:
-        e, buf = env(etc_dir, fake_clock, busy, tmp_path, sign(MSG, "example.com", "s", PRIV))
+        e, buf = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
+                     dkim=busy)
         readers: list[Any] = []
         real_open = buf.open_reader
         buf.open_reader = lambda: readers.append(real_open()) or readers[-1]  # type: ignore
         assert await run(e) == NEUTRAL
         assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
-        assert readers and readers[0].closed
+        assert readers and all(r.closed for r in readers)
     finally:
         release.set()
         await first
-        busy.close()
 
 
 async def test_timeout_is_neutral_but_evaluated(etc_dir: Path, fake_clock: FakeClock,
@@ -169,7 +195,7 @@ async def test_timeout_is_neutral_but_evaluated(etc_dir: Path, fake_clock: FakeC
         return TXT
     monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", slow)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
-               **{"checks.dkim.timeout_ms": 50})
+               **{"checks.dkim.timeout_ms": 300})
     try:
         assert await run(e) == NEUTRAL
         assert e.txn.auth.dkim == [DkimSignature("example.com", "s", "temperror")]
@@ -224,7 +250,7 @@ async def test_unreadable_message_is_not_evaluated(
         def read(self, size: int | None = -1) -> bytes:
             raise OSError("disk error")
     readers: list[Broken] = []
-    buf.open_reader = lambda: readers.append(Broken()) or readers[-1]  # type: ignore
+    buf.open_reader = lambda: readers.append(Broken(MSG)) or readers[-1]  # type: ignore
     assert await run(e) == NEUTRAL
     assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
     assert readers and readers[0].closed
@@ -248,40 +274,36 @@ def test_signature_priority_local_then_aligned_then_others(
     assert [no_author(d) for d in ("example.com", "attacker.org")] == [0, 2]
 
 
+class Spy:
+    """``DkimPool.verify`` that records its arguments and returns no signatures."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.at: list[float] = []
+
+    async def __call__(self, reader: Any, **kwargs: Any) -> list[DkimSignature]:
+        self.calls.append(kwargs)
+        self.at.append(time.monotonic())
+        reader.close()
+        return []
+
+
 async def test_the_job_ends_two_margins_before_the_budget(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Re-review M1: the job's deadline is two margins, and the wait for it one margin,
     before the check's budget (as the regex checks do), so its results beat the engine."""
-    seen: dict[str, float] = {}
-
-    async def job(pool: CheckPool, reader: Any, limit: int, timeout_s: float, *,
-                  priority: Any = None, deadline: float = 0.0) -> list[DkimSignature]:
-        seen["deadline"] = deadline
-        reader.close()
-        return []
-    monkeypatch.setattr(authchecks, "verify_dkim_pooled", job)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG, **{"checks.dkim.timeout_ms": 1000})
+    spy = Spy()
+    assert e.ctx.services is not None
+    monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
     started = time.monotonic()
     await run(e)
     budget_end = started + 1.0
-    assert budget_end - 2 * WAIT_MARGIN_S - 0.05 <= seen["deadline"]
-    assert seen["deadline"] <= budget_end - 2 * WAIT_MARGIN_S + 0.01
-
-
-async def test_the_pooled_wait_ends_one_margin_after_the_jobs_deadline(
-        pool: CheckPool) -> None:
-    """Re-review M1, the default deadline: two margins before the budget; the wait for the
-    job ends one margin before it."""
-    seen: dict[str, float] = {}
-    real_run = pool.run
-
-    async def spy(fn: Any, *args: Any, timeout_s: float) -> Any:
-        seen["wait"] = timeout_s
-        return await real_run(fn, *args, timeout_s=timeout_s)
-    pool.run = spy  # type: ignore[method-assign]
-    await asspng.auth.dkim.verify_dkim_pooled(pool, io.BytesIO(MSG), 5, 1.0)
-    assert 1.0 - WAIT_MARGIN_S - 0.05 <= seen["wait"] <= 1.0 - WAIT_MARGIN_S + 0.001
+    [call] = spy.calls
+    assert budget_end - 2 * WAIT_MARGIN_S - 0.05 <= call["deadline"]
+    assert call["deadline"] <= budget_end - 2 * WAIT_MARGIN_S + 0.01
+    assert call["timeout_s"] == 1.0
 
 
 async def test_the_parse_wait_is_bounded_by_half_the_budget(
@@ -290,22 +312,17 @@ async def test_the_parse_wait_is_bounded_by_half_the_budget(
     """Re-review M2: a slow parse (it only orders the signatures) may use at most half of
     the DKIM budget; verification then starts in header order with the time left."""
     budgets: list[float] = []
-    called: list[float] = []
 
     async def slow_parse(ctx: Any, budget_s: float = 1.0) -> Any:
         budgets.append(budget_s)
         await asyncio.sleep(5)
         raise AssertionError("not reached")
-
-    async def job(pool: CheckPool, reader: Any, limit: int, timeout_s: float, *,
-                  priority: Any = None, deadline: float = 0.0) -> list[DkimSignature]:
-        called.append(time.monotonic())
-        reader.close()
-        return []
     monkeypatch.setattr(authchecks, "parsed", slow_parse)
-    monkeypatch.setattr(authchecks, "verify_dkim_pooled", job)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG, **{"checks.dkim.timeout_ms": 1000})
+    spy = Spy()
+    assert e.ctx.services is not None
+    monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
     started = time.monotonic()
     assert await run(e) == NEUTRAL
     assert budgets == [0.5]
-    assert called and called[0] - started < 0.8  # after about 0.5 s, not after the parse
+    assert spy.at and spy.at[0] - started < 0.8  # after about 0.5 s, not after the parse

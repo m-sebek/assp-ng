@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import cast
 
-from asspng.auth.dkim import verify_dkim_pooled
+from asspng.auth.dkim import DEFAULT_BODY_VARIANTS
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
@@ -99,7 +99,8 @@ class SpfCheck:
 
 
 class DkimCheck:
-    """DKIM is verified in the pool over a private reader of the whole message. Any passing
+    """DKIM is verified in the DKIM worker processes (ruling R31) over a private reader of
+    the whole message. Any passing
     signature earns ``bonus_pass``; signatures but none passing score ``fail``, unless every
     one of them has a temporary error (ruling R27: neutral, logged ``temperror``); no
     signature is neutral. The job has one deadline, the check's timeout less a margin from
@@ -118,7 +119,7 @@ class DkimCheck:
             return
         if ctx.txn is None:
             return
-        pool = ctx.services.pool
+        dkim = ctx.services.dkim
         buffer = ctx.txn.message
         if buffer is None:
             return
@@ -140,8 +141,9 @@ class DkimCheck:
                 services, _author_of(message) if message is not None else None,
                 sender_domains(ctx, message.from_addresses if message is not None else ()))
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
-            return await verify_dkim_pooled(pool, reader, limit, timeout_s,
-                                            priority=priority, deadline=deadline)
+            return await dkim.verify(reader, max_signatures=limit,
+                                     max_body_variants=DEFAULT_BODY_VARIANTS,
+                                     timeout_s=timeout_s, priority=priority, deadline=deadline)
 
         ctx.lookups.start(f"t{ctx.txn.number}:dkim", compute)
 

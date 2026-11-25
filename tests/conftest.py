@@ -3,9 +3,11 @@
 
 import asyncio
 import importlib.util
+import multiprocessing
 import os
 import site
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from multiprocessing import forkserver, resource_tracker
 from pathlib import Path
 
 import pytest
@@ -93,6 +95,20 @@ def etc_dir(tmp_path: Path) -> Path:
 
 
 pytest_plugins = ["tests.support.redis_server", "tests.support.e2e"]
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _stop_the_fork_server() -> Iterator[None]:
+    """The DKIM worker processes come from multiprocessing's fork server, which (with its
+    resource tracker) otherwise lives until this process exits. Coverage runs in both
+    (pytest-cov's subprocess hook) and writes its data when they end: stop them before the
+    data is combined, so no data file is left behind."""
+    yield
+    for child in multiprocessing.active_children():  # a worker a test left running
+        child.kill()
+        child.join(5)
+    forkserver._forkserver._stop()  # type: ignore[attr-defined]
+    resource_tracker._resource_tracker._stop()  # type: ignore[attr-defined]
 
 
 @pytest.fixture(autouse=True)

@@ -20,11 +20,12 @@ import logging
 import signal
 import sys
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList, StaleWatch, droplist_path
@@ -103,7 +104,9 @@ class Application:
     ``wait_closed()`` returns once it has stopped.
 
     ``backend_factory``, ``resolver`` and ``dns`` replace the SMTP backend, the PTR resolver and
-    the checks' DNS resolver (tests: no test may query real DNS).
+    the checks' DNS resolver (tests: no test may query real DNS); ``dkim_dns`` is a static
+    table of DKIM key records the DKIM worker processes answer their key lookups from
+    (tests only, see ``asspng.auth.dkim_worker.DnsTable``).
     ``clock`` returns wall-clock seconds.
     """
 
@@ -121,6 +124,7 @@ class Application:
     _resolver: PtrResolver
     _dns: Dns
     _pool: CheckPool
+    _dkim: DkimPool
     _psl: PublicSuffixList
     _droplist: DropList
     _droplist_stale: StaleWatch
@@ -139,9 +143,11 @@ class Application:
         backend_factory: Callable[[ListenerConfig], Backend] | None = None,
         resolver: PtrResolver | None = None,
         dns: Dns | None = None,
+        dkim_dns: Mapping[str, bytes | float] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._config_path = config_path
+        self._dkim_dns = dkim_dns
         self._backend_factory = backend_factory
         self._resolver_override = resolver
         self._dns_override = dns
@@ -338,13 +344,20 @@ class Application:
 
     def _build_check_support(self, config: ConfigSnapshot) -> None:
         """What every configuration's check services share: the DNS resolver of the checks,
-        the check thread pool (closed on shutdown) and the public suffix list."""
+        the check thread pool and the DKIM worker processes (both closed on shutdown) and the
+        public suffix list."""
         self._dns = self._dns_override or AsyncDns(config_seconds(config, "timeouts.dns"))
         health = self._health
         self._pool = CheckPool(config_int(config, "pool.threads"),
                                config_int(config, "pool.queue"),
                                on_overflow=lambda: health.record("pool_overflow"))
         self._stack.callback(self._pool.close)
+        self._dkim = DkimPool(config_int(config, "checks.dkim.processes"),
+                              config_int(config, "pool.queue"),
+                              on_overflow=lambda: health.record("dkim_pool_overflow"),
+                              dns_table=self._dkim_dns)
+        self._stack.callback(self._dkim.close)
+        self._dkim.start()
         self._psl = PublicSuffixList.load()
         self._droplist = _load_droplist(droplist_path(config))
         self._droplist_stale = StaleWatch(self._alerts.send, self._clock)
@@ -352,7 +365,8 @@ class Application:
 
     def _check_services(self, config: ConfigSnapshot) -> CheckServices:
         """The check services of ``config`` (built for each runtime)."""
-        return build_services(config, dns=self._dns, pool=self._pool, psl=self._psl,
+        return build_services(config, dns=self._dns, pool=self._pool, dkim=self._dkim,
+                              psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
                               health=self._health.record, droplist=self._droplist,
                               dnsbl_alerts=self._dnsbl_alerts, ptr=self._resolver)

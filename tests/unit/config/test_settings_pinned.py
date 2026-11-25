@@ -3,6 +3,8 @@
 
 A default or level can change only together with this table, never silently.
 """
+import os
+
 import pytest
 
 from asspng.config.registry import Level
@@ -249,6 +251,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("regex.max_body_bytes", 65536, S),
     ("regex.search_timeout_ms", 250, S),
     ("checks.dkim.max_signatures", 5, S),
+    ("checks.dkim.processes", min(4, os.cpu_count() or 1), S),
 ]
 
 
@@ -271,6 +274,8 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
                                                                    "search"]),
     ("checks.spf.score_error", ["permerror"], ["temperror"]),
     ("checks.spf.ip_score_error", ["permerror"], ["temperror"]),
+    ("pool.threads", ["SPF"], ["DKIM"]),
+    ("checks.dkim.processes", ["worker processes", "restart"], []),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

@@ -5,6 +5,8 @@ The descriptions are the source of the user documentation and of default.toml.
 """
 from __future__ import annotations
 
+import os
+
 from asspng.config.registry import Level, Registry, Setting
 
 REGISTRY = Registry()
@@ -16,13 +18,14 @@ MODES = ("off", "block", "monitor", "score", "test")
 def _add(key: str, kind: str, default: object, desc: str, level: Level = S, *,
          choices: tuple[str, ...] | None = None, minimum: float | None = None,
          maximum: float | None = None, non_empty: bool = False,
-         fingerprint: bool = True) -> None:
+         fingerprint: bool = True, default_text: str | None = None) -> None:
     """Register a setting. A recipient-level setting takes part in the policy fingerprint
     (recipients with different fingerprints cannot share a transaction) unless
     ``fingerprint`` is False: the reply to it is per recipient, so no split is needed."""
     REGISTRY.register(Setting(
         key, kind, default, level, desc, choices=choices, minimum=minimum, maximum=maximum,
-        fingerprint=level is Level.RECIPIENT and fingerprint, non_empty=non_empty))
+        fingerprint=level is Level.RECIPIENT and fingerprint, non_empty=non_empty,
+        default_text=default_text))
 
 
 def _count(key: str, default: int, desc: str, level: Level = S, minimum: int = 0) -> None:
@@ -214,6 +217,11 @@ _bonus("dkim", "pass", -5, "a DKIM signature verifies")
 _add("checks.dkim.max_signatures", "int", 5,
      "Maximum number of DKIM signatures verified in one message; further signatures are "
      "ignored.", S, minimum=1)
+_add("checks.dkim.processes", "int", min(4, os.cpu_count() or 1),
+     "Number of worker processes that verify DKIM signatures, outside the proxy process "
+     "(dkimpy holds the Python interpreter lock while it works on a message); each busy one "
+     "holds a message of up to max_message_size in memory. Read at start: a change needs a "
+     "restart.", S, minimum=1, default_text="min(4, CPU count)")
 _check("dmarc", 0, "DMARC", R, mode="score", timeout_ms=3000,
        modes=("off", "monitor", "score", "test"),
        mode_desc="Mode of the DMARC check: off disables it, monitor only logs, score applies "
@@ -314,11 +322,12 @@ _add("regex.search_timeout_ms", "int", 250,
 
 # --- worker pool ------------------------------------------------------------------
 _add("pool.threads", "int", 8,
-     "Number of worker threads that run blocking checks such as DKIM verification.",
+     "Number of worker threads that run blocking checks such as SPF evaluation and the "
+     "regular-expression searches.",
      S, minimum=1)
 _add("pool.queue", "int", 64,
-     "Number of jobs that may wait for a worker thread; further jobs are skipped. "
-     "0 allows no waiting jobs.", S, minimum=0)
+     "Number of jobs that may wait for a worker thread, and as many DKIM jobs for a DKIM "
+     "worker process; further jobs are skipped. 0 allows no waiting jobs.", S, minimum=0)
 
 # --- scoring and test mode ----------------------------------------------------
 _add("testmode", "bool", False,

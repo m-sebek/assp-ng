@@ -2,9 +2,7 @@
 """verify_dkim: result mapping with dkimpy and a stub DNS function."""
 from __future__ import annotations
 
-import io
 import logging
-import time
 from collections.abc import Callable
 from functools import lru_cache
 from types import SimpleNamespace
@@ -17,7 +15,7 @@ import dns.rrset
 import pytest
 
 import asspng.auth.dkim
-from asspng.auth.dkim import _verify_reader, verify_dkim
+from asspng.auth.dkim import verify_dkim
 from asspng.auth.results import DkimSignature
 from tests.support.dkim_keys import ed25519_key, rsa_key, sign
 
@@ -188,15 +186,6 @@ def test_invalid_key_name_is_permerror_without_a_query(monkeypatch: pytest.Monke
                  b"\xff._domainkey.example.com."):
         assert asspng.auth.dkim.resolve_txt(name) is None
     assert calls == []
-
-
-def test_unreadable_reader_is_none_and_closed() -> None:
-    class Broken(io.BytesIO):
-        def read(self, size: int | None = -1) -> bytes:
-            raise OSError("disk error")
-    reader = Broken()
-    assert _verify_reader(reader, 5, 1.0, None, time.monotonic() + 1, []) is None
-    assert reader.closed
 
 
 # --- review I4: dkimpy's messages carry sender text; none reaches the log ------------------

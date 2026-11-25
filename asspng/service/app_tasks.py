@@ -41,7 +41,7 @@ RESTART_KEYS = frozenset({
     "debug.max_size_mb", "debug.default_duration", "debug.max_duration",
     "debug.max_duration_all", "memory.soft_limit_mb", "memory.idle_trim_after_s",
     "memory.trim_interval_s", "buffer.memory_total", "timeouts.tls_handshake", "timeouts.ptr",
-    "timeouts.dns", "pool.threads", "pool.queue",
+    "timeouts.dns", "pool.threads", "pool.queue", "checks.dkim.processes",
 })
 
 

@@ -101,6 +101,7 @@ def render_reference(registry: Registry) -> str:
         constraint = _constraints(s)
         if constraint:
             description += f" Allowed: {constraint}."
-        out.append(f"| `{s.key}` | {s.kind} | `{_cell(toml_value(s.default))}` | "
+        default = s.default_text if s.default_text is not None else toml_value(s.default)
+        out.append(f"| `{s.key}` | {s.kind} | `{_cell(default)}` | "
                    f"{s.level.value} | {_cell(description)} |")
     return "\n".join(out) + "\n"

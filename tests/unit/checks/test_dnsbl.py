@@ -11,6 +11,7 @@ from typing import cast
 
 import pytest
 
+from asspng.auth.dkim_pool import DkimPool
 from asspng.config.policy import PolicyResolver
 from asspng.smtp.address import Address
 from asspng.checks.base import CheckResult, Phase
@@ -63,7 +64,8 @@ class DnsblEnv(Env):
         self.ptr = FakePtrResolver()
         self.ctx.lookups = Lookups()
         self.ctx.services = CheckServices(
-            dns=dns, pool=cast(CheckPool, None), psl=None,  # type: ignore[arg-type]
+            dns=dns, pool=cast(CheckPool, None), dkim=cast(DkimPool, None),
+            psl=None,  # type: ignore[arg-type]
             domains=lambda: DomainIndex([]), hostname="mx.proxy.test",
             listener_addresses=frozenset(), alert=lambda e, m: self.alerts.append((e, m)),
             health=self.health.append, regex=RegexLibrary({}), droplist=DropList.empty(),

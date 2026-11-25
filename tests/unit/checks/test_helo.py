@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import cast
 
+from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Phase
 from asspng.checks.dnsbl import DnsblAlerts
@@ -28,7 +29,8 @@ def make_helo_env(etc_dir: Path, clock: FakeClock, helo: str | None) -> Env:
     library, _ = RegexLibrary.load(SHIPPED)
     index = DomainIndex([DomainEntry("example.com", True), DomainEntry("other.test", False)])
     env.ctx.services = CheckServices(
-        dns=FakeDns(), pool=cast(CheckPool, None), psl=cast(PublicSuffixList, None),
+        dns=FakeDns(), pool=cast(CheckPool, None), dkim=cast(DkimPool, None),
+        psl=cast(PublicSuffixList, None),
         domains=lambda: index, hostname="mx.proxy.test",
         listener_addresses=frozenset({parse_ip("198.51.100.5")}),
         alert=lambda e, m: None, health=lambda e: None, regex=library,

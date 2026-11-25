@@ -136,6 +136,7 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `checks.dkim.ip_score_fail` | int | `0` | recipient | Penalty-box score added to the client IP when a DKIM signature is present but does not verify; 0 adds nothing. Allowed: at least 0. |
 | `checks.dkim.bonus_pass` | int | `-5` | recipient | Score added to the message (a negative value lowers it) when a DKIM signature verifies; 0 adds nothing. Allowed: -100 to 0. |
 | `checks.dkim.max_signatures` | int | `5` | system | Maximum number of DKIM signatures verified in one message; further signatures are ignored. Allowed: at least 1. |
+| `checks.dkim.processes` | int | `min(4, CPU count)` | system | Number of worker processes that verify DKIM signatures, outside the proxy process (dkimpy holds the Python interpreter lock while it works on a message); each busy one holds a message of up to max_message_size in memory. Read at start: a change needs a restart. Allowed: at least 1. |
 | `checks.dmarc.mode` | str | `"score"` | recipient | Mode of the DMARC check: off disables it, monitor only logs, score applies dmarc.action (which decides whether a failure only scores or follows the domain's policy), test logs what dmarc.action would do; a rejection is chosen with dmarc.action, not with the mode. ip_score applies in every mode except off. Allowed: one of off, monitor, score, test. |
 | `checks.dmarc.ip_score` | int | `0` | recipient | Penalty-box score added to the client IP when the DMARC check fails, in every mode except off; 0 adds nothing. Allowed: at least 0. |
 | `checks.dmarc.msg_score` | int | `0` | recipient | Score added to the message when the DMARC check fails; used only in score mode, where 0 adds nothing. Allowed: at least 0. |
@@ -209,8 +210,8 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `regex.max_hits` | int | `3` | system | Number of matching rules after which the search of one rule file stops; each rule file of a regular-expression check counts on its own. Allowed: at least 1. |
 | `regex.max_body_bytes` | int | `65536` | system | Number of bytes of the message body that the regular-expression rules look at. Allowed: at least 1024. |
 | `regex.search_timeout_ms` | int | `250` | system | Milliseconds the searches of one rule file may take per message, over all the texts it is searched in; then that file's search is abandoned and its matches so far count. Allowed: at least 1. |
-| `pool.threads` | int | `8` | system | Number of worker threads that run blocking checks such as DKIM verification. Allowed: at least 1. |
-| `pool.queue` | int | `64` | system | Number of jobs that may wait for a worker thread; further jobs are skipped. 0 allows no waiting jobs. Allowed: at least 0. |
+| `pool.threads` | int | `8` | system | Number of worker threads that run blocking checks such as SPF evaluation and the regular-expression searches. Allowed: at least 1. |
+| `pool.queue` | int | `64` | system | Number of jobs that may wait for a worker thread, and as many DKIM jobs for a DKIM worker process; further jobs are skipped. 0 allows no waiting jobs. Allowed: at least 0. |
 | `testmode` | bool | `false` | recipient | When true, messages are only tagged and logged and never rejected. |
 | `scoring.limit` | int | `50` | recipient | Message score at or above which the message is rejected. Allowed: at least 0. |
 | `scoring.warn` | int | `35` | recipient | Message score at or above which the message is marked as suspicious. Allowed: at least 0. |

@@ -118,7 +118,8 @@ class Env:
     async def start(self, write: bool = True) -> Application:
         if write:
             self.write()
-        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
+        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns(),
+                               dkim_dns={})
         await self.app.start()
         return self.app
 
@@ -189,6 +190,7 @@ async def env(tmp_path: Path, redis_server: RedisServer, db_template: Path
         "timeouts.backend_command": 5,
         "timeouts.ptr": 1,
         "timeouts.shutdown": 1,
+        "checks.dkim.processes": 1,
     }
     listener: dict[str, object] = {
         "name": "inbound", "kind": "smtp", "port": 0, "ipv4": True, "ipv6": False,

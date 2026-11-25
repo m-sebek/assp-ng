@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Bounded thread pool for blocking check work (pyspf, dkimpy, regex searches).
+"""Bounded thread pool for blocking check work (pyspf, the message parse, regex searches; the
+DKIM pool drives its worker processes from one too).
 
 At most ``threads + queue`` jobs may be unfinished at once. A job counts from
 submission until its function returns in its thread, so a job abandoned by a
@@ -29,11 +30,12 @@ class CheckPool:
         threads: int,
         queue: int,
         on_overflow: Callable[[], None] = lambda: None,
+        name: str = "asspng-check",
     ) -> None:
         self._limit = threads + queue
         self._on_overflow = on_overflow
         self._executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=threads, thread_name_prefix="asspng-check"
+            max_workers=threads, thread_name_prefix=name
         )
         self._lock = threading.Lock()
         self._pending = 0
