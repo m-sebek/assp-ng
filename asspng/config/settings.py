@@ -211,9 +211,13 @@ _outcome("spf", "fail", 30, 30, "SPF evaluates to fail")
 _outcome("spf", "error", 10, 10, "SPF evaluates to permerror")
 _outcome("spf", "none", 0, 0, "the sender domain publishes no SPF record")
 _bonus("spf", "pass", -5, "SPF passes")
-# Ruling R31: three times the worst legitimate case measured, a 50 MiB message of text with
-# two relaxed body variants (2.6 s in a worker process); DMARC and local_spoof wait for it.
-_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=8000)
+# Ruling R33 (it was 8000, ruling R31): the key lookups may take a quarter of the budget (3 s,
+# the core resolver's timeouts.dns), the worker the rest. Measured in a worker process
+# (r33-report.md): forged signatures cost only their b= (0.17 s for the reviewer's CPU route,
+# 0.32 s on a CPU shared with a CPU-bound process); the worst legitimate case, a 50 MiB
+# message of text with two valid relaxed body variants, takes 2.7 s, 5.3 s on a shared CPU,
+# so 8.9 s left after a full lookup budget is 1.7 times that. DMARC and local_spoof wait.
+_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=12000)
 _outcome("dkim", "fail", 5, 0, "a DKIM signature is present but does not verify")
 _bonus("dkim", "pass", -5, "a DKIM signature verifies")
 _add("checks.dkim.max_signatures", "int", 5,

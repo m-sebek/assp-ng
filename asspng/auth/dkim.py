@@ -42,10 +42,21 @@ per distinct body variant (body canonicalisation, hash algorithm, ``l=``) of a m
 reused for every signature of that variant. At most ``max_body_variants`` variants are
 hashed per message; a signature that needs another one is ``permerror`` ("too many body
 variants"). The ranking above decides which signatures get the variants.
+
+What a sender can make a worker do is bounded by what it can sign (ruling R33). A signature's
+b= is verified with its key before its body hash, and only a signature whose b= verifies gets
+the body hashed: a forged signature costs its header hash and one key operation, whatever the
+body's size. The header is canonicalised once per message and canonicalisation, and the
+fields signed for h= are found through an index, so the header work no longer grows with
+the number of signatures times the names in h=. A key too large to verify cheaply (over
+``MAX_KEY_BITS`` or with an exponent over ``MAX_EXPONENT_BITS``) is refused. The work left
+is the body hash of signatures that verify: the sender's own (unaligned unless ``From:`` is
+its own domain) or genuine ones it replays, at most ``max_body_variants`` per message.
 """
 from __future__ import annotations
 
 import base64
+import bisect
 import logging
 import re
 import time
@@ -269,6 +280,63 @@ def header_signatures(header: bytes | bytearray) -> list[HeaderSignature]:
     return found
 
 
+# --- the header work, shared by the signatures of a message (ruling R33) --------------------
+
+# dkimpy canonicalises the whole header for every signature (relaxed: one regex step per
+# field) and walks it once per name in h= (select_headers): over the about 55 000 minimal
+# fields of a 256 KiB header, five forged signatures with 64 absent names each cost about 1 s
+# (review C2). The verifier's header list is a ``_Headers``: its relaxed form is made once,
+# and both forms carry an index of field positions by name, so select_headers is linear in
+# h=. The replacements give exactly dkimpy's results (property tests compare them).
+_DKIMPY_SELECT_HEADERS = dkim.select_headers
+_DKIMPY_RELAXED_HEADERS = dkim.canonicalization.Relaxed.canonicalize_headers
+
+
+class _Headers(list):  # type: ignore[type-arg]
+    """A message's header fields (dkimpy's ``headers``) with their relaxed canonical form
+    and a name index, each made once."""
+
+    relaxed: _Headers | None = None
+    positions: dict[bytes, list[int]] | None = None
+
+
+def relaxed_headers(headers: list[Any]) -> list[Any]:
+    """dkimpy's relaxed header canonicalisation, made once per ``_Headers``."""
+    if not isinstance(headers, _Headers):
+        return cast(list[Any], _DKIMPY_RELAXED_HEADERS(headers))
+    if headers.relaxed is None:
+        headers.relaxed = _Headers(_DKIMPY_RELAXED_HEADERS(headers))
+    return headers.relaxed
+
+
+def select_headers(headers: list[Any], include_headers: list[bytes]) -> list[Any]:
+    """dkimpy's ``select_headers`` (the fields signed for each name of h=, the last
+    unused occurrence of each name first) over an index of positions by name."""
+    positions = headers.positions if isinstance(headers, _Headers) else None
+    if positions is None:
+        positions = {}
+        for index, (name, _) in enumerate(headers):
+            positions.setdefault(name.lower(), []).append(index)
+        if isinstance(headers, _Headers):
+            headers.positions = positions
+    sign_headers = []
+    lastindex: dict[bytes, int] = {}
+    for h in include_headers:
+        assert h == h.lower()
+        found = positions.get(h, [])
+        at = bisect.bisect_left(found, lastindex.get(h, len(headers))) - 1
+        if at >= 0:
+            sign_headers.append(headers[found[at]])
+            lastindex[h] = found[at]
+        else:
+            lastindex[h] = 0
+    return sign_headers
+
+
+dkim.select_headers = select_headers
+dkim.canonicalization.Relaxed.canonicalize_headers = staticmethod(relaxed_headers)
+
+
 # --- the body hash (ruling R31) --------------------------------------------------------------
 
 PIECE_BYTES = 16 * 1024  # re.sub in compress_whitespace needs up to 70 times a piece
@@ -375,7 +443,8 @@ class BodyVariantLimit(dkim.DKIMException):  # type: ignore[misc]
 
 class _Verifier(dkim.DKIM):  # type: ignore[misc]
     """dkimpy's verifier over ``split_message`` and ``body_hash``: the body is never split
-    into lines or canonicalised as a whole, and each body variant is hashed once."""
+    into lines or canonicalised as a whole, each body variant is hashed once, and only for
+    a signature whose b= verifies (ruling R33)."""
 
     def __init__(self, message: bytes | bytearray, *, max_body_variants: int,
                  **kwargs: Any) -> None:
@@ -388,7 +457,8 @@ class _Verifier(dkim.DKIM):  # type: ignore[misc]
     def set_message(self, message: bytes | bytearray | None) -> None:
         super().set_message(None)  # dkimpy's reset of the per-message state
         if message:
-            self.headers, self._body_start = split_message(message)
+            fields, self._body_start = split_message(message)
+            self.headers = _Headers(fields)
             self._message = message
         self.body = None  # dkimpy must never canonicalise the body itself
 
@@ -406,10 +476,19 @@ class _Verifier(dkim.DKIM):  # type: ignore[misc]
 
     def verify_sig_process(self, sig: dict[bytes, bytes], include_headers: list[bytes],
                            sig_header: tuple[bytes, bytes], dnsfunc: Any) -> Any:
-        """dkimpy's own, with the body hash from ``_body_hash``: dkimpy's steps before its
-        body hash are repeated here in its order (they raise what dkimpy raises), the hash
-        is compared as dkimpy compares it, and dkimpy then checks the rest of the signature
-        without ``bh=`` (so it skips its own body step)."""
+        """dkimpy's own, with the b= first (ruling R33): dkimpy's steps before its body
+        hash are repeated here in its order (they raise what dkimpy raises, decoding bh=
+        included), then dkimpy checks the signature without ``bh=`` (the header hash and
+        the key operation), and only then is the body hashed (``_body_hash``) and compared
+        as dkimpy compares it.
+
+        dkimpy hashes the body first; the results stay its results. A b= that does not
+        verify is ``fail`` whatever the body (dkimpy's bh= mismatch is ``fail`` too), so
+        the body is not hashed. A b= that verifies, or that verifies with a key below the
+        minimum (dkimpy's KeyFormatError after the check), gets the body hash: a mismatch is
+        dkimpy's ``fail``. Any other error of the header step happens before b= is verified:
+        it is raised without a body hash, where dkimpy would have said ``fail`` on a
+        mismatching bh= (both are definitive, neither is a pass)."""
         if b"bh" not in sig:  # dkimpy's validation requires it; nothing to precompute
             return super().verify_sig_process(sig, include_headers, sig_header, dnsfunc)
         if self.tlsrpt == "strict" and not self.seqtlsrpt:
@@ -422,17 +501,30 @@ class _Verifier(dkim.DKIM):  # type: ignore[misc]
             raise dkim.MessageFormatError("invalid c= value: %s" % e.args[0])
         hasher = dkim.HASH_ALGORITHMS[sig[b"a"]]
         length = int(sig[b"l"]) if b"l" in sig and not self.tlsrpt else None
-        bodyhash = self._body_hash(policy.body_algorithm, hasher, length)
         try:
             bh = base64.b64decode(re.sub(rb"\s+", b"", sig[b"bh"]))
         except TypeError as e:
             raise dkim.MessageFormatError(str(e))
+        rest = {tag: value for tag, value in sig.items() if tag != b"bh"}
+        try:
+            verified = super().verify_sig_process(rest, include_headers, sig_header, dnsfunc)
+        except dkim.KeyFormatError as exc:
+            if not str(exc).startswith("public key too small"):
+                raise
+            self._compare_body(policy, hasher, length, bh, sig)  # b= verified first
+            raise
+        if not verified:
+            return verified
+        self._compare_body(policy, hasher, length, bh, sig)
+        return verified
+
+    def _compare_body(self, policy: Any, hasher: Callable[[], Any], length: int | None,
+                      bh: bytes, sig: dict[bytes, bytes]) -> None:
+        bodyhash = self._body_hash(policy.body_algorithm, hasher, length)
         if bodyhash != bh:
             raise dkim.ValidationError(
                 "body hash mismatch (got %r, expected %r)" %  # dkimpy's %s of bytes
                 (base64.b64encode(bodyhash), sig[b"bh"]))
-        rest = {tag: value for tag, value in sig.items() if tag != b"bh"}
-        return super().verify_sig_process(rest, include_headers, sig_header, dnsfunc)
 
 
 def _quiet_logger() -> logging.Logger:
@@ -500,6 +592,24 @@ def _bounded_tags(field: bytes) -> tuple[str, str]:
     return _tags(field)
 
 
+# The sender publishes the keys of its own domains, and dkimpy's RSA operation is pow() in
+# Python: a 16384-bit modulus with a 16000-bit exponent (5.5 KiB of TXT) took 6 s per
+# signature here, larger keys minutes, holding a worker (ruling R33, the work a sender can
+# force is made cheap). Genuine keys are 1024 to 4096 bits (RFC 8301) with the exponent 65537
+# (or 3); a key over these bounds is refused before the operation (permerror), so one costs
+# milliseconds.
+MAX_KEY_BITS = 8192
+MAX_EXPONENT_BITS = 64
+
+
+def _too_large(pk: Any, ktag: bytes) -> bool:
+    if ktag != b"rsa" or not isinstance(pk, dict):
+        return False
+    modulus, exponent = pk.get("modulus", 0), pk.get("publicExponent", 0)
+    return bool(modulus.bit_length() > MAX_KEY_BITS
+                or exponent.bit_length() > MAX_EXPONENT_BITS)
+
+
 def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
                 deadline: float) -> str:
     state = {"lookup": "none"}  # none, error, missing, bad, ok
@@ -514,10 +624,13 @@ def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
             state["lookup"] = "missing"
             return None
         try:
-            dkim.evaluate_pk(name, txt)
+            pk, _, ktag, _ = dkim.evaluate_pk(name, txt)
         except Exception:
             state["lookup"] = "bad"
             return txt
+        if _too_large(pk, ktag):
+            state["lookup"] = "bad"
+            return None  # dkimpy: no key, so no key operation
         state["lookup"] = "ok"
         return txt
 

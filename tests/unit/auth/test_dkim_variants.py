@@ -40,14 +40,20 @@ def key() -> tuple[bytes, bytes]:
 
 @contextlib.contextmanager
 def unmodified_dkimpy() -> Iterator[None]:
-    """dkimpy exactly as Debian ships it: R30's replacements taken out for the duration."""
-    parse, strip = dkim.rfc822_parse, dkim.canonicalization.strip_trailing_whitespace
+    """dkimpy exactly as Debian ships it: the replacements of rulings R30 and R33 taken out
+    for the duration."""
+    relaxed = dkim.canonicalization.Relaxed
+    saved = (dkim.rfc822_parse, dkim.canonicalization.strip_trailing_whitespace,
+             dkim.select_headers, relaxed.__dict__["canonicalize_headers"])
     dkim.rfc822_parse = ours._DKIMPY_RFC822_PARSE
     dkim.canonicalization.strip_trailing_whitespace = ours._DKIMPY_STRIP_TRAILING_WHITESPACE
+    dkim.select_headers = ours._DKIMPY_SELECT_HEADERS
+    relaxed.canonicalize_headers = staticmethod(ours._DKIMPY_RELAXED_HEADERS)
     try:
         yield
     finally:
-        dkim.rfc822_parse, dkim.canonicalization.strip_trailing_whitespace = parse, strip
+        (dkim.rfc822_parse, dkim.canonicalization.strip_trailing_whitespace,
+         dkim.select_headers, relaxed.canonicalize_headers) = saved
 
 
 def dkimpy_body_hash(message: bytes, algorithm: object, hasher: Callable[..., object],
@@ -253,17 +259,31 @@ def test_a_signature_that_needs_another_variant_is_permerror(
     assert our_results(message, lookup_all, variants=3) == ["pass", "pass", "pass"]
 
 
-def forged(selector: bytes, length: int) -> bytes:
-    """A forged signature with ``l=length``: its key exists, so its body is hashed (and does
-    not match)."""
-    return (b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=example.com; s="
-            + selector + b"; l=%d; h=from; bh=AAAA; b=AAAA\r\n" % length)
+def with_length(message: bytes, selector: str, length: int) -> bytes:
+    """``message`` with a genuine relaxed signature whose ``l=`` covers the first ``length``
+    bytes of the canonical body (signed over that prefix): each length is a body variant."""
+    split = message.index(b"\r\n\r\n") + 4
+    head, body = message[:split], message[split:]
+    canonical = dkim.canonicalization.Relaxed.canonicalize_body(body)
+    with unmodified_dkimpy():
+        relaxed = dkim.canonicalization.Relaxed
+        real = relaxed.__dict__["canonicalize_body"]
+        relaxed.canonicalize_body = staticmethod(lambda data: data)  # already canonical
+        try:
+            header: bytes = dkim.sign(head + canonical[:length], selector.encode(),
+                                      b"example.com", key()[0], canonicalize=RELAXED,
+                                      length=True)
+        finally:
+            relaxed.canonicalize_body = real
+    return header + message
 
 
 def test_l_values_are_variants(body_hashes: list[tuple[object, ...]]) -> None:
-    message = b"".join(forged(b"f%d" % n, n) for n in (5, 6, 7, 8)) + MSG
+    message = MSG
+    for n in (8, 7, 6, 5):  # signed last is topmost: header order 5, 6, 7, 8
+        message = with_length(message, f"f{n}", n)
     assert our_results(message, lookup_all, variants=2) == [
-        "fail", "fail", "permerror", "permerror"]
+        "pass", "pass", "permerror", "permerror"]
     assert [length for _, _, length in body_hashes] == [5, 6]
 
 

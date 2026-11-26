@@ -167,7 +167,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("checks.dkim.mode", 'score', R),
     ("checks.dkim.ip_score", 0, R),
     ("checks.dkim.msg_score", 0, R),
-    ("checks.dkim.timeout_ms", 8000, R),  # ruling R31: 3 x the worst legitimate case
+    ("checks.dkim.timeout_ms", 12000, R),  # ruling R33: the worker phase after the keys
     ("checks.dkim.score_fail", 5, R),
     ("checks.dkim.ip_score_fail", 0, R),
     ("checks.dkim.bonus_pass", -5, R),
