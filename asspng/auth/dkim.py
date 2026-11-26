@@ -196,15 +196,17 @@ dkim.rfc822_parse = rfc822_parse
 MAX_SIGNATURE_FIELDS = 64
 # The same view of the header as ``split_message``, with C-level searches instead of a Python
 # loop over every line (that loop took about 39 ms on a 256 KiB header of minimal fields).
-# A line starts at the start of the header or after a LF; "From " lines (mbox) are no field
-# and are skipped, so a continuation line after one belongs to the field before it.
-_SIG_START = re.compile(rb"(?:\A|(?<=\n))dkim-signature:", re.IGNORECASE)
+# A line starts after a LF: the searches run over the header with a LF put in front, and
+# every pattern starts with that LF (the regex engine then jumps from LF to LF instead of
+# trying every byte). "From " lines (mbox) are no field and are skipped, so a continuation
+# line after one belongs to the field before it.
+_SIG_START = re.compile(rb"\ndkim-signature:", re.IGNORECASE)
 _FIELD_END = re.compile(rb"\n(?![ \t]|From )")  # the break before the next field (or end)
 _FROM_LINE = re.compile(rb"(?<=\n)From [^\n]*(?:\n|\Z)")
 # dkimpy raises for a continuation line before any field (IndexError) and for a line that is
 # neither a field, a continuation nor a "From " line (MessageFormatError).
 _LEADING_CONTINUATION = re.compile(rb"(?:From [^\n]*\n)*[ \t]")
-_BAD_LINE = re.compile(rb"(?:\A|(?<=\n))(?![ \t]|[\x21-\x7e]+?:|From |\Z)")
+_BAD_LINE = re.compile(rb"\n(?![ \t]|[\x21-\x7e]+?:|From |\Z)")
 
 
 def signature_fields(message: bytes | bytearray) -> list[bytes] | None:
@@ -216,14 +218,15 @@ def signature_fields(message: bytes | bytearray) -> list[bytes] | None:
         return []
     empty = _EMPTY_LINE.search(message)
     head = bytes(message) if empty is None else bytes(message[:empty.start() + 1])
-    if _LEADING_CONTINUATION.match(head) is not None or _BAD_LINE.search(head) is not None:
+    lines = b"\n" + head  # every line, the first one too, starts after a LF
+    if _LEADING_CONTINUATION.match(head) is not None or _BAD_LINE.search(lines) is not None:
         return None
     fields: list[bytes] = []
-    for start in _SIG_START.finditer(head):
+    for start in _SIG_START.finditer(lines):
         if len(fields) == MAX_SIGNATURE_FIELDS:
             break
-        end = _FIELD_END.search(head, start.end())
-        raw = head[start.end():len(head) if end is None else end.end()]
+        end = _FIELD_END.search(lines, start.end())
+        raw = lines[start.end():len(lines) if end is None else end.end()]
         if b"\nFrom " in raw:
             raw = _FROM_LINE.sub(b"", raw)
         value = _line_breaks(raw)

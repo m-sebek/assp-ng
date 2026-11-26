@@ -193,8 +193,10 @@ def header_block(txn: TransactionInfo) -> bytes:
 # the event loop: on 256 KiB of adversarial text it took up to 0.4 s here (scratchpad
 # r33/getaddr_cost.py), on 4 KiB about 6 ms. A longer one is read for its addresses only.
 FALLBACK_FROM_BYTES = 4096
-_FROM_FIELD = re.compile(rb"(?:\A|(?<=\n))from:", re.IGNORECASE)
-_FIELD_REST = re.compile(rb"\n(?![ \t])")  # the line break that ends a field
+FALLBACK_FROM_FIELDS = 64  # more From: fields are read for their addresses only, too
+# A From: field's value with its continuation lines, over the header with a LF in front (the
+# pattern starts with that LF, so the search jumps from LF to LF).
+_FROM_VALUE = re.compile(rb"\nfrom:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
 _ADDRESS = re.compile(rb"([^\s<>()\[\]\",;:@\\]+)@([A-Za-z0-9][A-Za-z0-9.-]*)")
 
 
@@ -204,25 +206,21 @@ def header_view(header: bytes) -> ParsedMessage:
     ``From:`` fields counted and their addresses read as ``parse_message`` reads them (a
     value longer than ``FALLBACK_FROM_BYTES`` is read for its ``local@domain`` forms only),
     and the ``Received`` fields (for the mail loop); no subject, field list or text, so the
-    content checks find nothing. Message content: never logged."""
-    values: list[str] = []
-    for start in _FROM_FIELD.finditer(header):
-        end = _FIELD_REST.search(header, start.end())
-        raw = header[start.end():len(header) if end is None else end.start()]
-        values.append(_unfold(raw.decode("ascii", "surrogateescape")))
-    if sum(map(len, values)) <= FALLBACK_FROM_BYTES:
+    content checks find nothing. More than ``FALLBACK_FROM_FIELDS`` ``From:`` fields are read
+    for their ``local@domain`` forms too. Message content: never logged."""
+    raws = [m.group(1) for m in _FROM_VALUE.finditer(b"\n" + header)]
+    if len(raws) <= FALLBACK_FROM_FIELDS and sum(map(len, raws)) <= FALLBACK_FROM_BYTES:
+        values = [_unfold(raw.decode("ascii", "surrogateescape")) for raw in raws]
         try:
             addresses = _from_addresses(values)
         except Exception:  # malformed address list
             addresses = ()
     else:
         addresses = tuple(
-            f"{local}@{domain.lower()}" for value in values
-            for local, domain in (
-                (m.group(1).decode("ascii", "replace"), m.group(2).decode("ascii"))
-                for m in _ADDRESS.finditer(value.encode("ascii", "surrogateescape"))))
+            f"{m.group(1).decode('ascii', 'replace')}@{m.group(2).decode('ascii').lower()}"
+            for m in _ADDRESS.finditer(b"\n".join(raws)))
     return ParsedMessage(fields=(), subject="", from_addresses=addresses,
-                         from_fields=len(values), received=tuple(received_values(header)),
+                         from_fields=len(raws), received=tuple(received_values(header)),
                          body_text="", charsets=(), header_text="")
 
 
