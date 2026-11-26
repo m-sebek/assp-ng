@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, BinaryIO
 
 
 from asspng.checks.base import wait_budget
+from asspng.checks.pool import ShareTimeout
+from asspng.checks.relay import admission_net, received_values
 from asspng.smtp.headers import split_header
 
 if TYPE_CHECKING:
@@ -187,12 +189,54 @@ def header_block(txn: TransactionInfo) -> bytes:
     return txn.header
 
 
+# A From: value longer than this (all From: fields together) is not given to getaddresses on
+# the event loop: on 256 KiB of adversarial text it took up to 0.4 s here (scratchpad
+# r33/getaddr_cost.py), on 4 KiB about 6 ms. A longer one is read for its addresses only.
+FALLBACK_FROM_BYTES = 4096
+_FROM_FIELD = re.compile(rb"(?:\A|(?<=\n))from:", re.IGNORECASE)
+_FIELD_REST = re.compile(rb"\n(?![ \t])")  # the line break that ends a field
+_ADDRESS = re.compile(rb"([^\s<>()\[\]\",;:@\\]+)@([A-Za-z0-9][A-Za-z0-9.-]*)")
+
+
+def header_view(header: bytes) -> ParsedMessage:
+    """The message as the checks see it when its parse was self-inflicted (ruling R33):
+    evaluated without evidence. From the header block, on the event loop and bounded: the
+    ``From:`` fields counted and their addresses read as ``parse_message`` reads them (a
+    value longer than ``FALLBACK_FROM_BYTES`` is read for its ``local@domain`` forms only),
+    and the ``Received`` fields (for the mail loop); no subject, field list or text, so the
+    content checks find nothing. Message content: never logged."""
+    values: list[str] = []
+    for start in _FROM_FIELD.finditer(header):
+        end = _FIELD_REST.search(header, start.end())
+        raw = header[start.end():len(header) if end is None else end.start()]
+        values.append(_unfold(raw.decode("ascii", "surrogateescape")))
+    if sum(map(len, values)) <= FALLBACK_FROM_BYTES:
+        try:
+            addresses = _from_addresses(values)
+        except Exception:  # malformed address list
+            addresses = ()
+    else:
+        addresses = tuple(
+            f"{local}@{domain.lower()}" for value in values
+            for local, domain in (
+                (m.group(1).decode("ascii", "replace"), m.group(2).decode("ascii"))
+                for m in _ADDRESS.finditer(value.encode("ascii", "surrogateescape"))))
+    return ParsedMessage(fields=(), subject="", from_addresses=addresses,
+                         from_fields=len(values), received=tuple(received_values(header)),
+                         body_text="", charsets=(), header_text="")
+
+
 async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:
     """The transaction's parse result, computed once in the check pool and kept on the
     transaction. A pool overflow or timeout raises; the engine counts that as a timeout.
     ``budget_s`` is the calling check's own timeout: the caller that starts the parse gives
     the pool job at most ``PARSE_TIMEOUT_S`` and a margin less than its budget, so the parse
-    ends before the engine would end the check (review I7)."""
+    ends before the engine would end the check (review I7).
+
+    The job counts for the client network (ruling R33). A parse held back by that
+    network's own share of the pool is self-inflicted: the result is then ``header_view``,
+    the message evaluated without evidence (DMARC fails when the author domain publishes a
+    policy), not an error the checks would read as neutral."""
     txn = ctx.txn
     assert txn is not None and txn.message is not None
     assert ctx.lookups is not None and ctx.services is not None
@@ -203,11 +247,16 @@ async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> Parsed
     pool = ctx.services.pool
     limit = int(str(ctx.config.get("regex.max_body_bytes")))
     timeout_s = wait_budget(min(PARSE_TIMEOUT_S, budget_s))
+    net = admission_net(ctx)
 
     async def compute() -> ParsedMessage:
         reader = buffer.open_reader()  # on the event loop: the pool thread never touches
         try:                           # the buffer
-            return await pool.run(_parse_and_close, reader, limit, timeout_s=timeout_s)
+            return await pool.run(_parse_and_close, reader, limit, timeout_s=timeout_s,
+                                  net=net)
+        except ShareTimeout:  # self-inflicted (ruling R33)
+            reader.close()
+            return header_view(header_block(txn))
         except BaseException:  # busy, timeout, cancellation: the job may never run
             reader.close()     # (closing under a running job just fails that job)
             raise

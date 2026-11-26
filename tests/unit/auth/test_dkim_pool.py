@@ -196,6 +196,81 @@ async def test_the_wait_ends_one_margin_after_the_jobs_deadline(threads: DkimPoo
     assert abs(seen["deadline"] - (started + 1.0 - 2 * WAIT_MARGIN_S)) < 0.05
 
 
+# --- per-network admission (ruling R33) -------------------------------------------------
+
+
+async def test_a_networks_next_job_waits_behind_its_own_not_others(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """At most ``per_network`` (1) job of a network in the workers: A's second job waits
+    although a worker is free; B's job does not wait for A's."""
+    slow_work(monkeypatch, 0.6, "slow")
+    pool = thread_pool(2, 8, per_network=1)
+    try:
+        started = time.monotonic()
+        first = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A"))
+        await asyncio.sleep(0.05)
+        second = asyncio.ensure_future(verify(pool, signed_by("fast"), net="A"))
+        other = asyncio.ensure_future(verify(pool, signed_by("fast"), net="B"))
+        assert await other == [DkimSignature("example.com", "fast", "pass")]
+        assert time.monotonic() - started < 0.4  # B ran next to A's first job
+        assert await second == [DkimSignature("example.com", "fast", "pass")]
+        assert time.monotonic() - started >= 0.6  # A's second waited for A's first
+        await first
+    finally:
+        pool.close()
+
+
+async def test_a_job_held_back_by_its_own_network_is_permerror(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R33: a job that could not start before its deadline because its own network
+    held its share is self-inflicted: every signature is permerror (no evidence), which
+    DMARC and local_spoof act on, instead of "not evaluated"."""
+    slow_work(monkeypatch, 1.5, "slow")
+    pool = thread_pool(2, 8, per_network=1)
+    try:
+        holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A", timeout_s=5.0))
+        await asyncio.sleep(0.05)
+        found = await verify(pool, signed_by("a", "b"), net="A", timeout_s=0.5)
+        assert found == [DkimSignature("example.com", "a", "permerror"),
+                         DkimSignature("example.com", "b", "permerror")]
+        await holder
+    finally:
+        pool.close()
+
+
+async def test_a_job_held_back_by_other_networks_is_not_evaluated(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Delayed by other networks' load (here B holds the only worker): not evaluated, as
+    before, which DMARC and local_spoof read as neutral (the many-networks overload of
+    spec 10)."""
+    slow_work(monkeypatch, 1.5, "slow")
+    pool = thread_pool(1, 8, per_network=1)
+    try:
+        holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="B", timeout_s=5.0))
+        await asyncio.sleep(0.05)
+        assert await verify(pool, signed_by("a"), net="A", timeout_s=0.5) is None
+        await holder
+    finally:
+        pool.close()
+
+
+async def test_a_job_its_network_let_start_too_late_is_permerror(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A's own job ends just before the next one's deadline: the next one gets a worker with
+    too little time left and is cut. What counts is the time it waited for its own network:
+    permerror, not the temperror of a cut job."""
+    slow_work(monkeypatch, 0.36, "slow")
+    pool = thread_pool(2, 8, per_network=1)
+    try:
+        holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A", timeout_s=5.0))
+        await asyncio.sleep(0.01)
+        found = await verify(pool, signed_by("slow"), net="A", timeout_s=0.5)
+        assert found == [DkimSignature("example.com", "slow", "permerror")]
+        await holder
+    finally:
+        pool.close()
+
+
 # --- real worker processes ---------------------------------------------------------------
 
 

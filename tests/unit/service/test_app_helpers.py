@@ -310,6 +310,8 @@ def test_spool_change_needs_a_restart(etc_dir: Path) -> None:
 
 def test_restart_keys_are_system_settings() -> None:
     assert all(REGISTRY.get(key).level is Level.SYSTEM for key in RESTART_KEYS)
+    # ruling R33: the pools' admission is built at start, with the pools
+    assert {"checks.dkim.per_network", "checks.pool.per_network"} <= RESTART_KEYS
 
 
 def test_pin_restart_keys_keeps_the_running_values(etc_dir: Path) -> None:

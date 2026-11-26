@@ -13,11 +13,14 @@ import asyncio
 import base64
 import hashlib
 import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import dkim  # type: ignore[import-untyped]
 import dkim.canonicalization  # type: ignore[import-untyped]
 import pytest
+import spf  # type: ignore[import-untyped]
 
 import asspng.auth.dkim
 from asspng.auth.dkim import body_hash
@@ -26,6 +29,7 @@ from asspng.smtp.replies import Reply
 from tests.conftest import FakeClock
 from tests.session.test_v1_checks_e2e import (  # noqa: F401 (the start fixture)
     BANK,
+    BANK_PEER,
     LOCAL,
     OTHER,
     OTHER_PEER,
@@ -44,7 +48,7 @@ from tests.session.test_v1_checks_e2e import (  # noqa: F401 (the start fixture)
 )
 from tests.support.contention import sharing_one_cpu
 from tests.support.dkim_keys import sign
-from tests.support.dkim_workers import process_pool
+from tests.support.dkim_workers import process_pool, thread_pool
 from tests.support.fake_dns import FakeDns
 
 SLOW = "slow.attacker.example"  # its name servers never answer
@@ -241,3 +245,177 @@ async def test_forged_signatures_cost_no_body_hash_through_the_proxy(
     record = proxy.maillog[-1]
     assert record.extra["dkim"] == "fail" and record.extra["dmarc"] == "fail(reject)"
     assert hashed == []
+
+
+# --- the shared check pool and per-network admission --------------------------------------
+
+SLOWSPF = "slowspf.attacker.example"  # its SPF lookups hang (5 s)
+
+
+def hanging_spf(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pyspf's lookups under ``SLOWSPF`` hang for their whole query time; the others keep
+    the fake DNS the harness set."""
+    original = spf.DNSLookup
+
+    def lookup(name: str, qtype: str, strict: bool = True, timeout: float = 20) -> object:
+        if SLOWSPF in name:
+            time.sleep(min(timeout, 5.0))
+            raise spf.TempError("DNS timeout")
+        return original(name, qtype, strict, timeout)
+    monkeypatch.setattr(spf, "DNSLookup", lookup)
+
+
+@pytest.mark.parametrize("attackers", [1, 4])
+async def test_mail_rset_cycles_cannot_switch_dmarc_off(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, attackers: int) -> None:
+    """The review's pool probe (``test_probe_spf_pool.py``): one session's ten MAIL/RSET
+    cycles with a sender domain whose SPF lookups hang left ten SPF jobs running (RSET only
+    stopped waiting for them) and filled the check pool, so the spoof's parse timed out and
+    DMARC was neutral: 250 for a p=reject spoof. Now a session has one SPF job outstanding;
+    with four such sessions (the network's other connections) the spoof waits for its own
+    network's share, which is self-inflicted: SPF none and the header view of the message,
+    so DMARC fails."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    proxy = await start(OTHER_PEER, dns=FakeDns(records()))
+    hanging_spf(monkeypatch)
+    helo, author = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, author)
+    dialogs = [proxy.dialog() for _ in range(attackers + 1)]
+    clients = [await d.__aenter__() for d in dialogs]
+    try:
+        for c in clients[:-1]:
+            await c.expect_banner()
+            assert (await c.send(f"EHLO {helo}")).code == 250
+            for i in range(10):
+                assert (await c.send(f"MAIL FROM:<x{i}@{SLOWSPF}>")).code == 250
+                assert (await c.send("RSET")).code == 250
+        spoof = clients[-1]
+        assert await envelope(spoof, helo, author) == Reply.of(250, "2.0.0 Ok")
+        assert (await spoof.send("DATA")).code == 354
+        await spoof.send_raw(plain(author) + b".\r\n")
+        reply = await spoof.reply(timeout=30.0)
+    finally:
+        for d in dialogs:
+            await d.__aexit__(None, None, None)
+    await proxy.wait_sessions(timeout=30.0)
+    assert reply == REJECTS, reply
+    record = [r for r in proxy.maillog if r.txn is not None and r.result == "rejected"][-1]
+    assert record.extra["dmarc"] == "fail(reject)"
+    # with four sessions the spoof's own SPF job waits for its network: none when it never
+    # gets to run in time, fail when one of the network's jobs ends just before
+    assert record.extra["spf"] in (("fail",) if attackers == 1 else ("fail", "none"))
+
+
+def peers(*order: tuple[str, int]) -> Callable[[], tuple[str, int]]:
+    """Each new connection's client address, in ``order``."""
+    it = iter(order)
+    return lambda: next(it)
+
+
+def slow_dkim_work(monkeypatch: pytest.MonkeyPatch, seconds: float, selector: str) -> None:
+    """In thread workers, verifying a signature by ``selector`` takes ``seconds`` first (as
+    a large body hash would)."""
+    real = asspng.auth.dkim._verify_one
+
+    def slow(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
+        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
+        if f"s={selector};".encode() in sigs[idx]:
+            time.sleep(seconds)
+        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
+    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", slow)
+
+
+def slow_signed(subject: str) -> bytes:
+    """A message of the attacker's own domain, signed with a key it published."""
+    key, _ = bank_key()
+    return sign(plain(f"x@{SLOW}", subject), SLOW, "slow", key)
+
+
+def with_slow_key() -> FakeDns:
+    _, txt = bank_key()
+    return FakeDns({**records(), (f"slow._domainkey.{SLOW}", "TXT"): [txt.decode()]})
+
+
+async def test_another_networks_message_is_not_delayed_by_an_attacking_network(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round robin: three DKIM jobs of one network (each keeps the only worker 1.5 s) are
+    queued before the bank's message; the bank's job runs after the attacker's first, not
+    after all three, and its signature passes."""
+    slow_dkim_work(monkeypatch, 1.5, "slow")
+    pool = thread_pool(1, 64, per_network=1)
+    helo_a, sender_a = f"mx.{OTHER}", f"x@{SLOW}"
+    helo_b, sender_b = f"mail.{BANK}", f"statements@{BANK}"
+    proxy = await start(peers(OTHER_PEER, BANK_PEER, OTHER_PEER, OTHER_PEER, OTHER_PEER,
+                              BANK_PEER), dkim=pool, dns=with_slow_key())
+    await greylist_round(proxy, fake_clock, helo_a, sender_a)
+    await greylist_round(proxy, fake_clock, helo_b, sender_b)
+    dialogs = [proxy.dialog() for _ in range(4)]
+    clients = [await d.__aenter__() for d in dialogs]
+    try:
+        for n, c in enumerate(clients[:3]):
+            assert await envelope(c, helo_a, sender_a) == Reply.of(250, "2.0.0 Ok")
+            assert (await c.send("DATA")).code == 354
+            await c.send_raw(slow_signed(f"hold {n}") + b".\r\n")
+        await asyncio.sleep(0.2)  # the attacker's jobs are in the pool
+        bank = clients[3]
+        assert await envelope(bank, helo_b, sender_b) == Reply.of(250, "2.0.0 Ok")
+        assert (await bank.send("DATA")).code == 354
+        started = time.monotonic()
+        key, _ = bank_key()
+        await bank.send_raw(sign(plain(sender_b), BANK, SELECTOR, key) + b".\r\n")
+        reply = await bank.reply(timeout=30.0)
+        took = time.monotonic() - started
+        for c in clients[:3]:
+            await c.reply(timeout=30.0)
+    finally:
+        for d in dialogs:
+            await d.__aexit__(None, None, None)
+    await proxy.wait_sessions(timeout=30.0)
+    assert reply == QUEUED
+    assert took < 2.5, took  # one attacker job (1.5 s) at most, not three (4.5 s)
+    [record] = [r for r in proxy.maillog if r.txn is not None and r.mail_from == sender_b]
+    assert record.extra["dkim"] == f"pass({BANK})"
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["control", "own-network-held"])
+async def test_a_message_held_back_by_its_own_network_has_no_dkim_evidence(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, held: bool) -> None:
+    """Ruling R33's self-inflicted rule end to end: a network whose own DKIM job keeps its
+    share (one job, 2 s) past the next message's deadline (1 s) gets that message counted
+    as no evidence (every signature permerror). Here the next message carries a genuine
+    bank signature from a server outside the bank's SPF: with no DKIM evidence DMARC fails
+    the bank's p=reject (550); without the held share (control) it passes."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n'
+          "checks.dkim.timeout_ms = 1000\n")
+    layer(etc_dir, "user.d", "alice@example.com", "checks.dkim.timeout_ms = 5000\n")
+    slow_dkim_work(monkeypatch, 2.0, "slow")
+    pool = thread_pool(2, 64, per_network=1)
+    proxy = await start(OTHER_PEER, dkim=pool, dns=with_slow_key())
+    helo, author = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, author)
+    await greylist_round(proxy, fake_clock, helo, f"x@{SLOW}", "alice@example.com")
+    key, _ = bank_key()
+    async with proxy.dialog() as holder, proxy.dialog() as c:
+        if held:
+            assert await envelope(holder, helo, f"x@{SLOW}", "alice@example.com") == \
+                Reply.of(250, "2.0.0 Ok")
+            assert (await holder.send("DATA")).code == 354
+            await holder.send_raw(slow_signed("hold") + b".\r\n")
+            await asyncio.sleep(0.2)  # its job holds the network's one DKIM share
+        assert await envelope(c, helo, author) == Reply.of(250, "2.0.0 Ok")
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(sign(plain(author), BANK, SELECTOR, key) + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+        if held:
+            assert (await holder.reply(timeout=30.0)).code == 250
+    await proxy.wait_sessions(timeout=30.0)
+    [record] = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author]
+    if held:
+        assert reply == REJECTS, reply
+        assert record.extra["dkim"] == "fail" and record.extra["dmarc"] == "fail(reject)"
+    else:
+        assert reply == QUEUED, reply
+        assert record.extra["dkim"] == f"pass({BANK})"

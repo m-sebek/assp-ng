@@ -157,10 +157,11 @@ def make_ctx(tmp_path: Path, pool: CheckPool, *, memory_limit: int = 100,
         return reader
 
     buf.open_reader = spy_open  # type: ignore[method-assign]
-    txn = SimpleNamespace(number=3, message=buf, parsed=None)
+    txn = SimpleNamespace(number=3, message=buf, parsed=None, header=b"")
     cfg = SimpleNamespace(get=lambda key: 4096)
+    session = SimpleNamespace(relay=False, net_key="192.0.2.1/32")
     ctx = SimpleNamespace(txn=txn, services=SimpleNamespace(pool=pool), lookups=Lookups(),
-                          config=cfg)
+                          config=cfg, session=session)
     return ctx, buf, readers
 
 
@@ -174,7 +175,8 @@ async def block_pool(pool: CheckPool) -> tuple[threading.Event, asyncio.Future[N
         loop.call_soon_threadsafe(started.set)
         gate.wait(5)
 
-    busy = asyncio.ensure_future(pool.run(block, timeout_s=5))
+    # another network's job: the parse waits for other networks, not for its own (R33)
+    busy = asyncio.ensure_future(pool.run(block, timeout_s=5, net="198.51.100.1/32"))
     await started.wait()
     return gate, busy
 

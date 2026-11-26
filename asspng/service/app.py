@@ -347,10 +347,12 @@ class Application:
         health = self._health
         self._pool = CheckPool(config_int(config, "pool.threads"),
                                config_int(config, "pool.queue"),
-                               on_overflow=lambda: health.record("pool_overflow"))
+                               on_overflow=lambda: health.record("pool_overflow"),
+                               per_network=config_int(config, "checks.pool.per_network"))
         self._stack.callback(self._pool.close)
         self._dkim = DkimPool(config_int(config, "checks.dkim.processes"),
                               config_int(config, "pool.queue"),
+                              per_network=config_int(config, "checks.dkim.per_network"),
                               on_overflow=lambda: health.record("dkim_pool_overflow"))
         self._stack.callback(self._dkim.close)
         self._dkim.start()

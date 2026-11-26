@@ -253,6 +253,8 @@ PINNED: list[tuple[str, object, Level]] = [
     ("checks.dkim.max_signatures", 5, S),
     ("checks.dkim.max_body_variants", 2, S),
     ("checks.dkim.processes", min(4, os.cpu_count() or 1), S),
+    ("checks.dkim.per_network", 1, S),  # ruling R33
+    ("checks.pool.per_network", 0, S),  # ruling R33: 0 is a quarter of pool.threads
 ]
 
 
@@ -277,6 +279,8 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     ("checks.spf.ip_score_error", ["permerror"], ["temperror"]),
     ("pool.threads", ["SPF"], ["DKIM"]),
     ("checks.dkim.processes", ["worker processes", "restart"], []),
+    ("checks.dkim.per_network", ["client network", "permanent error", "restart"], []),
+    ("checks.pool.per_network", ["client network", "pool.threads", "restart"], []),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

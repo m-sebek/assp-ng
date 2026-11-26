@@ -277,7 +277,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
 
     Keyword arguments: ``config`` (SYSTEM values over ``BASE_CONFIG``), ``default_layer``
     (default policy layer values over ``HARNESS_OFF``), ``peer`` (the client address the
-    session sees instead of 127.0.0.1), ``listener`` (field overrides for the listener),
+    session sees instead of 127.0.0.1, or a function giving each new connection's),
+    ``listener`` (field overrides for the listener),
     ``checks`` (extra checks after the production list of ``default_checks``), ``dns`` (the
     checks' ``FakeDns``), ``dkim`` (the DKIM pool, closed with the proxy), ``implicit_tls``
     (a ``submissions`` listener, whatever ``listener`` says: the session starts TLS with the
@@ -301,7 +302,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         *,
         config: dict[str, object] | None = None,
         default_layer: dict[str, object] | None = None,
-        peer: tuple[str, int] | None = None,
+        peer: tuple[str, int] | Callable[[], tuple[str, int]] | None = None,
         listener: dict[str, object] | None = None,
         checks: Sequence[Check] = (),
         dns: FakeDns | None = None,
@@ -339,14 +340,17 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         if services is None:
             pool = CheckPool(cast(int, snap.system["pool.threads"]),
                              cast(int, snap.system["pool.queue"]),
-                             on_overflow=lambda: health.record("pool_overflow"))
+                             on_overflow=lambda: health.record("pool_overflow"),
+                             per_network=cast(int, snap.system["checks.pool.per_network"]))
             pools.append(pool)
             dns = dns or FakeDns()
             # pyspf resolves through its own hook: give it the same records (the DKIM key
             # lookups use the checks' resolver, ruling R33)
             monkeypatch.setattr(spf, "DNSLookup", dns.spf_lookup)
-            dkim = dkim or thread_pool(2, cast(int, snap.system["pool.queue"]),
-                                       on_overflow=lambda: health.record("dkim_pool_overflow"))
+            dkim = dkim or thread_pool(
+                2, cast(int, snap.system["pool.queue"]),
+                per_network=cast(int, snap.system["checks.dkim.per_network"]),
+                on_overflow=lambda: health.record("dkim_pool_overflow"))
             dkim_pools.append(dkim)
             services = CheckServices(
                 dns=dns, pool=pool, dkim=dkim, psl=public_suffixes(), domains=domains,
@@ -404,7 +408,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
             assert task is not None
             proxy.tasks.append(task)
             real_peer = writer.get_extra_info("peername")
-            session = Session(deps, reader, writer, peer or (real_peer[0], real_peer[1]))
+            client = peer() if callable(peer) else peer
+            session = Session(deps, reader, writer, client or (real_peer[0], real_peer[1]))
             proxy.sessions.append(session)
             await session.run()
 

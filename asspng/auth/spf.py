@@ -9,7 +9,7 @@ from typing import Any, cast
 import spf  # type: ignore[import-untyped]
 
 from asspng.auth.results import SpfResult
-from asspng.checks.pool import CheckPool, PoolBusy
+from asspng.checks.pool import CheckPool, PoolBusy, ShareTimeout, Ticket
 
 _RESULTS = frozenset({"pass", "fail", "softfail", "neutral", "none", "temperror", "permerror"})
 _QUERY_TIME_S = 5.0
@@ -43,11 +43,16 @@ def check_spf(ip: str, sender: str, helo: str, *, timeout_s: float) -> SpfResult
 
 
 async def check_spf_pooled(pool: CheckPool, ip: str, sender: str, helo: str,
-                           timeout_s: float) -> SpfResult:
-    """``check_spf`` in the pool; a full pool or a timeout is ``temperror``."""
+                           timeout_s: float, *, net: str = "",
+                           ticket: Ticket | None = None) -> SpfResult:
+    """``check_spf`` in the pool, as a job of client network ``net`` (``ticket`` follows
+    it). A full pool or a timeout is ``temperror``; a timeout because the job waited for its
+    own network's share is self-inflicted (ruling R33): ``none``, no evidence."""
+    domain, identity = spf_subject(sender, helo)
     try:
         job = partial(check_spf, ip, sender, helo, timeout_s=timeout_s)
-        return await pool.run(job, timeout_s=timeout_s)
+        return await pool.run(job, timeout_s=timeout_s, net=net, ticket=ticket)
+    except ShareTimeout:
+        return SpfResult("none", domain, identity)
     except (PoolBusy, asyncio.TimeoutError):
-        domain, identity = spf_subject(sender, helo)
         return SpfResult("temperror", domain, identity)

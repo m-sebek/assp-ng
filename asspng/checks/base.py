@@ -11,6 +11,7 @@ from asspng.auth.results import AuthResults
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import Policy
 from asspng.config.registry import Level, Registry
+from asspng.checks.pool import Ticket
 from asspng.config.settings import REGISTRY
 from asspng.net.dns import PtrResult
 from asspng.net.ipnet import IPAddress, is_private
@@ -126,6 +127,8 @@ class SessionInfo:
     relay: bool = False
     ptr: PtrResult | None = None
     flags: set[str] = field(default_factory=set)  # per-session markers
+    # The session's outstanding SPF job per client network (ruling R33: at most one).
+    spf_jobs: dict[str, Ticket] = field(default_factory=dict)
 
 
 def spared_from_ip_score(session: SessionInfo) -> bool:

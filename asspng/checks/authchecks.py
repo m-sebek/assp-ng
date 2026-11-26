@@ -10,7 +10,7 @@ from typing import cast
 from asspng.auth.dkim import HeaderSignature, KeyTable, header_signatures, signature_order
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
-from asspng.auth.spf import check_spf_pooled
+from asspng.auth.spf import check_spf_pooled, spf_subject
 from asspng.checks.base import (
     NEUTRAL,
     WAIT_MARGIN_S,
@@ -21,7 +21,8 @@ from asspng.checks.base import (
 )
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import ParsedMessage, header_block, parsed
-from asspng.checks.relay import ip_for
+from asspng.checks.pool import Ticket
+from asspng.checks.relay import admission_net, ip_for
 from asspng.checks.sender import sender_domains, signer_covers
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer, Dns
@@ -40,7 +41,14 @@ class SpfCheck:
     ``local_spoof``, DMARC and the maillog. For a relay session (spec 5.4) it starts at
     HEADER for the message's originating address, never for the relay's own; the origin's
     HELO name is not reliably known, so it is empty (ruling R21b: a null sender gets
-    ``none``). Without an originating address SPF is skipped (neutral)."""
+    ``none``). Without an originating address SPF is skipped (neutral).
+
+    Ruling R33: the job counts for the client network in the check pool, and a session has
+    at most one SPF job outstanding per network (a job outlives its transaction: ``RSET``
+    only stops waiting for it). A new transaction's SPF while the previous job still runs,
+    and an SPF job held back by its own network's share of the pool, are self-inflicted:
+    the result is ``none`` (no evidence; DMARC and ``local_spoof`` act on it), not the
+    neutral ``temperror`` kept for DNS trouble and other networks' load."""
 
     name = "spf"
     phases = frozenset({Phase.HEADER})
@@ -64,9 +72,19 @@ class SpfCheck:
         ip = str(origin)
         helo = "" if ctx.session.relay else ctx.session.helo or ""
         timeout_s = cast(int, ctx.setting("checks.spf.timeout_ms")) / 1000
-        ctx.lookups.start(
-            f"t{ctx.txn.number}:spf",
-            lambda: check_spf_pooled(pool, ip, address, helo, timeout_s))
+        net = admission_net(ctx)
+        outstanding = ctx.session.spf_jobs
+
+        async def compute() -> SpfResult:
+            previous = outstanding.get(net)
+            if previous is not None and not previous.done:  # self-inflicted (R33)
+                domain, identity = spf_subject(address, helo)
+                return SpfResult("none", domain, identity)
+            ticket = outstanding[net] = Ticket()
+            return await check_spf_pooled(pool, ip, address, helo, timeout_s, net=net,
+                                          ticket=ticket)
+
+        ctx.lookups.start(f"t{ctx.txn.number}:spf", compute)
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None:
@@ -141,6 +159,7 @@ class DkimCheck:
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
         services = ctx.services
         lookups = ctx.lookups
+        net = admission_net(ctx)
 
         async def compute() -> list[DkimSignature] | None:
             # The job ends two margins before the check's budget and the wait for it one
@@ -169,7 +188,8 @@ class DkimCheck:
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
             return await services.dkim.verify(
                 reader, signatures=[(sig.index, sig.domain, sig.selector) for sig in chosen],
-                keys=keys, max_body_variants=variants, timeout_s=timeout_s, deadline=deadline)
+                keys=keys, max_body_variants=variants, timeout_s=timeout_s, deadline=deadline,
+                net=net)
 
         lookups.start(f"t{txn.number}:dkim", compute)
 

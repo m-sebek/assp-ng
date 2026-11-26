@@ -233,6 +233,13 @@ _add("checks.dkim.processes", "int", min(4, os.cpu_count() or 1),
      "(dkimpy holds the Python interpreter lock while it works on a message); each busy one "
      "holds a message of up to max_message_size in memory. Read at start: a change needs a "
      "restart.", S, minimum=1, default_text="min(4, CPU count)")
+_add("checks.dkim.per_network", "int", 1,
+     "Number of DKIM jobs one client network (by network.ipv4_prefix and network.ipv6_prefix; "
+     "for relayed mail the originating network) may have in the worker processes at a time. "
+     "Its further jobs wait behind its own, after other networks' jobs. A job that cannot "
+     "finish in time because it waited for its own network's jobs counts each signature it "
+     "did not verify as a permanent error (no evidence). Read at start: a change needs a "
+     "restart.", S, minimum=1)
 _check("dmarc", 0, "DMARC", R, mode="score", timeout_ms=3000,
        modes=("off", "monitor", "score", "test"),
        mode_desc="Mode of the DMARC check: off disables it, monitor only logs, score applies "
@@ -336,6 +343,14 @@ _add("pool.threads", "int", 8,
      "Number of worker threads that run blocking checks such as SPF evaluation and the "
      "regular-expression searches.",
      S, minimum=1)
+_add("checks.pool.per_network", "int", 0,
+     "Number of running jobs one client network (by network.ipv4_prefix and "
+     "network.ipv6_prefix; for relayed mail the originating network) may have in the check "
+     "thread pool (SPF, the message parse, regular-expression searches); 0 means a quarter "
+     "of pool.threads, at least 1. Its further jobs wait behind its own, after other "
+     "networks' jobs. An SPF evaluation that cannot finish in time because it waited for its "
+     "own network's jobs is none, a parse gives the message without evidence. Read at "
+     "start: a change needs a restart.", S, minimum=0)
 _add("pool.queue", "int", 64,
      "Number of jobs that may wait for a worker thread, and as many DKIM jobs for a DKIM "
      "worker process; further jobs are skipped. 0 allows no waiting jobs.", S, minimum=0)

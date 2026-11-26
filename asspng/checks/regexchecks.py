@@ -23,6 +23,7 @@ from asspng.checks.base import (
 )
 from asspng.checks.message import ParsedMessage, parsed
 from asspng.checks.regexfile import RegexFile, RegexHits, Rule
+from asspng.checks.relay import admission_net
 
 _log = logging.getLogger(__name__)
 
@@ -82,7 +83,8 @@ class _RegexCheck:
         engine_end = started + check_s
         results = await services.pool.run(
             _search_files, jobs, timeout_s, max_hits, engine_end - 2 * WAIT_MARGIN_S,
-            timeout_s=max(0.0, engine_end - WAIT_MARGIN_S - time.monotonic()))
+            timeout_s=max(0.0, engine_end - WAIT_MARGIN_S - time.monotonic()),
+            net=admission_net(ctx))
         found = [(name, hits) for (name, _), hits in zip(plan, results)]
         for name, hits in found:
             if hits.timed_out:

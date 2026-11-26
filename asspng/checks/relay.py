@@ -179,3 +179,10 @@ def net_for(ctx: CheckContext) -> str:
     if not ctx.session.relay:
         return ctx.session.net_key
     return ctx.txn.origin_net if ctx.txn is not None else ""
+
+
+def admission_net(ctx: CheckContext) -> str:
+    """The client network a check's pool jobs count for (ruling R33): ``net_for`` (for a
+    relay session the message's originating network), and for relayed mail whose origin is
+    unknown the relay's own network."""
+    return net_for(ctx) or ctx.session.net_key

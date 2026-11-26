@@ -183,7 +183,8 @@ async def test_parse_job_ends_before_the_callers_budget(tmp_path: Path) -> None:
     empty = ParsedMessage((), "", (), 0, (), "", (), "")
 
     class Pool:
-        async def run(self, fn: object, *args: object, timeout_s: float) -> ParsedMessage:
+        async def run(self, fn: object, *args: object, timeout_s: float,
+                      net: str = "") -> ParsedMessage:
             asked.append(timeout_s)
             return empty
 
@@ -193,7 +194,8 @@ async def test_parse_job_ends_before_the_callers_budget(tmp_path: Path) -> None:
         return SimpleNamespace(
             txn=SimpleNamespace(number=number, message=buf, parsed=None),
             services=SimpleNamespace(pool=Pool()), lookups=Lookups(),
-            config=SimpleNamespace(get=lambda key: 4096))
+            config=SimpleNamespace(get=lambda key: 4096),
+            session=SimpleNamespace(relay=False, net_key="192.0.2.1/32"))
 
     assert await parsed(cast(Any, ctx(1)), 0.3) is empty
     assert await parsed(cast(Any, ctx(2))) is empty  # the DMARC prefetch: no check budget

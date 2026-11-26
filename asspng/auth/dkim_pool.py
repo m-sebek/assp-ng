@@ -35,7 +35,7 @@ from asspng.auth.dkim import KeyTable
 from asspng.auth.dkim_worker import process_main
 from asspng.auth.results import DkimSignature
 from asspng.checks.base import WAIT_MARGIN_S, wait_budget
-from asspng.checks.pool import CheckPool, PoolBusy
+from asspng.checks.pool import CheckPool, PoolBusy, Ticket
 
 _log = logging.getLogger("asspng.checks")
 
@@ -195,9 +195,10 @@ class _Slot:
 
     def run(self, reader: BinaryIO, signatures: JobSignatures, keys: KeyTable,
             max_body_variants: int, timeout_s: float, end: float,
-            progress: list[DkimSignature]) -> list[DkimSignature] | None:
+            progress: list[DkimSignature], reported: set[int]) -> list[DkimSignature] | None:
         """One job on this slot's worker (see ``DkimPool.verify``); ``progress`` holds a
-        ``temperror`` per signature, replaced as the worker reports results."""
+        ``temperror`` per signature, replaced as the worker reports results, and
+        ``reported`` the positions reported."""
         try:
             size = _message_size(reader)
         except (OSError, ValueError):
@@ -228,6 +229,7 @@ class _Slot:
                 _, pos, result = report
                 _, domain, selector = signatures[pos]
                 progress[pos] = DkimSignature(domain, selector, str(result))
+                reported.add(pos)
         except _MessageUnreadable:
             self.discard(worker)
             return None
@@ -244,18 +246,20 @@ class _Slot:
 
 
 class DkimPool:
-    """``processes`` DKIM worker processes behind a bounded queue (see the module text).
+    """``processes`` DKIM worker processes behind a bounded queue (see the module text);
+    a client network holds at most ``per_network`` of them at a time (ruling R33).
 
     ``worker`` makes the workers (tests: in-process ones). ``on_overflow`` hears of every
     job refused because the pool and its queue are full."""
 
-    def __init__(self, processes: int, queue_size: int, *,
+    def __init__(self, processes: int, queue_size: int, *, per_network: int = 1,
                  on_overflow: Callable[[], None] = lambda: None,
                  worker: WorkerFactory = ProcessWorker) -> None:
         processes = max(1, processes)
         self.closed = False
         self._factory = worker
-        self._drivers = CheckPool(processes, queue_size, on_overflow, name="asspng-dkim")
+        self._drivers = CheckPool(processes, queue_size, on_overflow, name="asspng-dkim",
+                                  per_network=max(1, per_network))
         self._slots = [_Slot(self) for _ in range(processes)]
         self._idle: queue.SimpleQueue[_Slot] = queue.SimpleQueue()
         for slot in self._slots:
@@ -289,7 +293,7 @@ class DkimPool:
 
     def _job(self, reader: BinaryIO, signatures: JobSignatures, keys: KeyTable,
              max_body_variants: int, timeout_s: float, end: float,
-             progress: list[DkimSignature], begun: threading.Event
+             progress: list[DkimSignature], reported: set[int], begun: threading.Event
              ) -> list[DkimSignature] | None:
         """A driver thread's job: there is a driver thread per slot, so one is idle."""
         try:
@@ -299,7 +303,7 @@ class DkimPool:
             slot = self._idle.get_nowait()
             try:
                 return slot.run(reader, signatures, keys, max_body_variants, timeout_s, end,
-                                progress)
+                                progress, reported)
             finally:
                 self._idle.put(slot)
         finally:
@@ -307,33 +311,48 @@ class DkimPool:
 
     async def verify(self, reader: BinaryIO, *, signatures: JobSignatures, keys: KeyTable,
                      max_body_variants: int, timeout_s: float,
-                     deadline: float | None = None) -> list[DkimSignature] | None:
+                     deadline: float | None = None, net: str = ""
+                     ) -> list[DkimSignature] | None:
         """Verify the ``signatures`` of the message of ``reader`` (opened on the event loop;
         the pool reads it and closes it) in a worker process, with the key records
         ``keys`` the proxy looked up (ruling R33). ``signatures`` are ``(index, d=, s=)`` in
-        the order to verify them (``asspng.auth.dkim.header_signatures``, ranked and capped).
+        the order to verify them (``asspng.auth.dkim.header_signatures``, ranked and capped);
+        ``net`` is the client network the job counts for.
 
         The job's ``deadline`` (``time.monotonic``) is by default ``timeout_s`` less two
         margins from now; the wait for it ends a margin after it, so one margin before
         ``timeout_s`` (re-review M1). One result per signature: those not verified when the
-        job or the wait ends are ``temperror``. ``None`` (not evaluated) only when the pool
-        and its queue are full, the job did not start before its deadline, or the message
-        cannot be read."""
+        job or the wait ends are ``temperror``. ``None`` (not evaluated) when the pool and
+        its queue are full, the job did not start before its deadline, or the message
+        cannot be read. A job held back by its own network (ruling R33: more than half of
+        its time spent waiting while ``net`` held its share of the workers) is
+        self-inflicted: the signatures it did not verify are ``permerror``, no evidence,
+        instead of temperror or not evaluated."""
         end = (time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
                if deadline is None else deadline)
         progress = [DkimSignature(domain, selector, "temperror")
                     for _, domain, selector in signatures]
+        reported: set[int] = set()
         begun = threading.Event()
+        ticket = Ticket()
         try:
-            return await self._drivers.run(
+            found = await self._drivers.run(
                 self._job, reader, signatures, keys, max_body_variants, timeout_s, end,
-                progress, begun, timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()))
+                progress, reported, begun,
+                timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()), net=net,
+                ticket=ticket)
         except PoolBusy:
             reader.close()
             return None
         except asyncio.TimeoutError:
             reader.close()
-            return list(progress) if begun.is_set() else None
+            found = list(progress) if begun.is_set() else None
         except BaseException:
             reader.close()
             raise
+        if not ticket.self_inflicted(end):
+            return found
+        if found is None and begun.is_set():
+            return None  # unreadable, or no worker could start: our trouble
+        return [sig if pos in reported else DkimSignature(sig.domain, sig.selector, "permerror")
+                for pos, sig in enumerate(progress)]

@@ -134,10 +134,10 @@ def proxy_keys(message: bytes, *, bank_servfail: bool = False
 
 async def pooled(pool: DkimPool, message: bytes, timeout_s: float,
                  priority: Callable[[str], int] | None = None, *,
-                 bank_servfail: bool = False) -> list[DkimSignature] | None:
+                 bank_servfail: bool = False, net: str = "") -> list[DkimSignature] | None:
     records, unanswered = proxy_keys(message, bank_servfail=bank_servfail)
     return await verify_message(pool, message, records, timeout_s=timeout_s,
-                                priority=priority, unanswered=unanswered)
+                                priority=priority, unanswered=unanswered, net=net)
 
 
 def slow_work(monkeypatch: pytest.MonkeyPatch, seconds: float, marker: bytes,
@@ -245,7 +245,7 @@ async def test_a_job_that_never_got_a_worker_is_not_evaluated(
     slow_work(monkeypatch, 5.0, b"blocker", release)
     busy = thread_pool(1, 1)
     blocker = asyncio.ensure_future(pooled(busy, sign(SPOOF, "ours.example", "blocker",
-                                                      key()[0]), 10.0))
+                                                      key()[0]), 10.0, net="other"))
     await asyncio.sleep(0.05)  # the blocker holds the only worker; the job waits in the queue
     try:
         assert await pooled(busy, spoof(), 0.2) is None
