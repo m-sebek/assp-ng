@@ -29,7 +29,13 @@ from asspng.auth.results import DkimSignature
 from asspng.checks.base import WAIT_MARGIN_S
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
 from tests.support.dkim_keys import rsa_key, sign
-from tests.support.dkim_workers import alive, process_pool, thread_pool, verify_message
+from tests.support.dkim_workers import (
+    alive,
+    process_pool,
+    slow_verification,
+    thread_pool,
+    verify_message,
+)
 
 MSG = (b"From: a@example.com\r\nTo: b@example.net\r\nSubject: hi\r\n"
        b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nHello world\r\n")
@@ -76,19 +82,6 @@ async def threads() -> AsyncIterator[DkimPool]:
     pool.close()
 
 
-def slow_work(monkeypatch: pytest.MonkeyPatch, seconds: float, *selectors: str) -> None:
-    """In thread workers, verifying a signature of one of ``selectors`` takes ``seconds``
-    first (as a large message's body hash would)."""
-    real = asspng.auth.dkim._verify_one
-
-    def slow(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
-        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
-        if any(b"s=" + s.encode() + b";" in sigs[idx] for s in selectors):
-            time.sleep(seconds)
-        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
-    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", slow)
-
-
 def lookup_all(name: bytes, timeout: float = 5) -> bytes | None:
     return key()[1]
 
@@ -125,7 +118,7 @@ async def test_the_key_table_decides_the_lookup(threads: DkimPool) -> None:
 async def test_results_found_before_the_deadline_count(monkeypatch: pytest.MonkeyPatch) -> None:
     """The worker reports each result as soon as it is known; a job that overruns its
     deadline keeps them, the rest are temperror, and the pool serves the next job."""
-    slow_work(monkeypatch, 2.0, "slow")
+    slow_verification(monkeypatch, 2.0, b"s=slow;")
     pool = thread_pool(1, 2)
     try:
         started = time.monotonic()
@@ -203,7 +196,7 @@ async def test_a_networks_next_job_waits_behind_its_own_not_others(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """At most ``per_network`` (1) job of a network in the workers: A's second job waits
     although a worker is free; B's job does not wait for A's."""
-    slow_work(monkeypatch, 0.6, "slow")
+    slow_verification(monkeypatch, 0.6, b"s=slow;")
     pool = thread_pool(2, 8, per_network=1)
     try:
         started = time.monotonic()
@@ -225,7 +218,7 @@ async def test_a_job_held_back_by_its_own_network_is_permerror(
     """Ruling R33: a job that could not start before its deadline because its own network
     held its share is self-inflicted: every signature is permerror (no evidence), which
     DMARC and local_spoof act on, instead of "not evaluated"."""
-    slow_work(monkeypatch, 1.5, "slow")
+    slow_verification(monkeypatch, 1.5, b"s=slow;")
     pool = thread_pool(2, 8, per_network=1)
     try:
         holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A", timeout_s=5.0))
@@ -243,7 +236,7 @@ async def test_a_job_held_back_by_other_networks_is_not_evaluated(
     """Delayed by other networks' load (here B holds the only worker): not evaluated, as
     before, which DMARC and local_spoof read as neutral (the many-networks overload of
     spec 10)."""
-    slow_work(monkeypatch, 1.5, "slow")
+    slow_verification(monkeypatch, 1.5, b"s=slow;")
     pool = thread_pool(1, 8, per_network=1)
     try:
         holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="B", timeout_s=5.0))
@@ -259,7 +252,7 @@ async def test_a_job_its_network_let_start_too_late_is_permerror(
     """A's own job ends just before the next one's deadline: the next one gets a worker with
     too little time left and is cut. What counts is the time it waited for its own network:
     permerror, not the temperror of a cut job."""
-    slow_work(monkeypatch, 0.36, "slow")
+    slow_verification(monkeypatch, 0.36, b"s=slow;")
     pool = thread_pool(2, 8, per_network=1)
     try:
         holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A", timeout_s=5.0))

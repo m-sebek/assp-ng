@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 
-import asspng.auth.dkim
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
@@ -28,7 +27,7 @@ from asspng.proxy.buffer import BufferBudget, MessageBuffer
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
 from tests.support.dkim_keys import rsa_key, sign
-from tests.support.dkim_workers import thread_pool, verify_message
+from tests.support.dkim_workers import slow_verification, thread_pool, verify_message
 from tests.support.fake_dns import FakeDns
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
 
@@ -81,19 +80,6 @@ def key_dns(monkeypatch: pytest.MonkeyPatch, txt: bytes | None = TXT) -> None:
             return Answer("ok", (txt.decode(),)) if txt is not None else Answer("nxdomain")
         return real(self, name, rdtype)
     monkeypatch.setattr(FakeDns, "_answer", answer)
-
-
-def held(monkeypatch: pytest.MonkeyPatch, marker: bytes, release: threading.Event) -> None:
-    """In thread workers, verifying a signature whose field holds ``marker`` waits for
-    ``release`` (as a long body hash would)."""
-    real = asspng.auth.dkim._verify_one
-
-    def wait(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
-        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
-        if marker in sigs[idx]:
-            release.wait(5)
-        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
-    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", wait)
 
 
 async def run(e: DnsblEnv) -> CheckResult:
@@ -182,7 +168,7 @@ async def test_pool_busy_is_neutral_and_closes_reader(
         monkeypatch: pytest.MonkeyPatch) -> None:
     key_dns(monkeypatch)
     release = threading.Event()
-    held(monkeypatch, b"s=blocker;", release)
+    slow_verification(monkeypatch, 5.0, b"s=blocker;", release)
     busy = thread_pool(1, 0)
     DKIM_POOLS.append(busy)
     first = asyncio.ensure_future(verify_message(

@@ -738,6 +738,12 @@ the check is neutral.
   replayed signature can end `temperror` and DMARC (for that author domain) or `local_spoof`
   neutral. It needs genuine mail of the target domain carrying two signatures with different
   body variants over the same header fields.
+- **The message parse races the message's own content.** The parse that gives DMARC its
+  author domain reads at most 1 MiB, in at most `PARSE_TIMEOUT_S` (0.95 s); the worst content
+  measured (25 000 MIME parts) took 0.34 s here. A parse that started in time and still did not
+  finish (content, or a host short of CPU) is a timeout, not self-inflicted, so DMARC stays
+  neutral for that message (R31 review, out-of-scope observation 2; ruling R33 covers the
+  parse held back by its network's share).
 - **The self-inflicted rule hits busy legitimate networks too.** A network that sends many
   messages at once (a provider's outgoing server, a relay whose originating addresses cannot
   be read) queues behind its own jobs; one held back past its deadline is counted as no

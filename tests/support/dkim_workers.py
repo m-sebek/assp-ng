@@ -18,6 +18,7 @@ import multiprocessing
 import os
 import socket
 import threading
+import time
 from collections.abc import Callable, Collection, Mapping
 from typing import Any, BinaryIO
 
@@ -124,6 +125,25 @@ async def verify_message(pool: DkimPool, message: bytes | BinaryIO,
     reader = io.BytesIO(message) if isinstance(message, bytes) else message
     return await pool.verify(reader, signatures=signatures, keys=keys,
                              max_body_variants=max_body_variants, timeout_s=timeout_s, **kwargs)
+
+
+def slow_verification(monkeypatch: Any, seconds: float, marker: bytes,
+                      release: threading.Event | None = None) -> None:
+    """In thread workers, verifying a signature whose field contains ``marker`` (for example
+    ``b"s=slow;"``) first takes ``seconds``, or until ``release`` is set, as a large body hash
+    would. ``monkeypatch`` is pytest's fixture."""
+    import asspng.auth.dkim
+    real = asspng.auth.dkim._verify_one
+
+    def slow(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
+        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
+        if marker in sigs[idx]:
+            if release is not None:
+                release.wait(seconds)
+            else:
+                time.sleep(seconds)
+        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
+    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", slow)
 
 
 def alive(pid: int) -> bool:

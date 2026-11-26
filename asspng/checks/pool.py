@@ -8,10 +8,11 @@ Submissions beyond the bound raise ``PoolBusy`` at once.
 
 Each job belongs to a client network (``net``: the relay origin's network for relay sessions,
 else the session's). A network may hold at most ``per_network`` running jobs; its further
-jobs wait behind its own, never in front of other networks' jobs: when a thread frees, it
-goes to the network served least recently that has a job it may start (a network that was
-not waiting comes first), so an attacking network's backlog delays another network's job
-by at most the jobs running now.
+jobs wait behind its own, never in front of other networks' jobs. When a thread frees, it
+goes to the first network that may start a job: first the networks that run none and were
+not served since their jobs began to wait, in the order they began, then the others, least
+recently served first. So an attacking network's backlog delays another network's job by
+at most the jobs running when it arrives.
 
 A job that waited for its own network's share for more than half of its time and did not
 finish in time is self-inflicted: ``run`` raises ``ShareTimeout`` (a ``TimeoutError``), and the

@@ -15,7 +15,6 @@ import hashlib
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import dkim  # type: ignore[import-untyped]
 import dkim.canonicalization  # type: ignore[import-untyped]
@@ -48,7 +47,7 @@ from tests.session.test_v1_checks_e2e import (  # noqa: F401 (the start fixture)
 )
 from tests.support.contention import sharing_one_cpu
 from tests.support.dkim_keys import sign
-from tests.support.dkim_workers import process_pool, thread_pool
+from tests.support.dkim_workers import process_pool, slow_verification, thread_pool
 from tests.support.fake_dns import FakeDns
 
 SLOW = "slow.attacker.example"  # its name servers never answer
@@ -313,19 +312,6 @@ def peers(*order: tuple[str, int]) -> Callable[[], tuple[str, int]]:
     return lambda: next(it)
 
 
-def slow_dkim_work(monkeypatch: pytest.MonkeyPatch, seconds: float, selector: str) -> None:
-    """In thread workers, verifying a signature by ``selector`` takes ``seconds`` first (as
-    a large body hash would)."""
-    real = asspng.auth.dkim._verify_one
-
-    def slow(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
-        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
-        if f"s={selector};".encode() in sigs[idx]:
-            time.sleep(seconds)
-        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
-    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", slow)
-
-
 def slow_signed(subject: str) -> bytes:
     """A message of the attacker's own domain, signed with a key it published."""
     key, _ = bank_key()
@@ -343,7 +329,7 @@ async def test_another_networks_message_is_not_delayed_by_an_attacking_network(
     """Round robin: three DKIM jobs of one network (each keeps the only worker 1.5 s) are
     queued before the bank's message; the bank's job runs after the attacker's first, not
     after all three, and its signature passes."""
-    slow_dkim_work(monkeypatch, 1.5, "slow")
+    slow_verification(monkeypatch, 1.5, b"s=slow;")
     pool = thread_pool(1, 64, per_network=1)
     helo_a, sender_a = f"mx.{OTHER}", f"x@{SLOW}"
     helo_b, sender_b = f"mail.{BANK}", f"statements@{BANK}"
@@ -391,7 +377,7 @@ async def test_a_message_held_back_by_its_own_network_has_no_dkim_evidence(
     layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n'
           "checks.dkim.timeout_ms = 1000\n")
     layer(etc_dir, "user.d", "alice@example.com", "checks.dkim.timeout_ms = 5000\n")
-    slow_dkim_work(monkeypatch, 2.0, "slow")
+    slow_verification(monkeypatch, 2.0, b"s=slow;")
     pool = thread_pool(2, 64, per_network=1)
     proxy = await start(OTHER_PEER, dkim=pool, dns=with_slow_key())
     helo, author = f"mx.{OTHER}", f"service@{BANK}"

@@ -10,13 +10,11 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from functools import lru_cache
-from typing import Any
 
 import dns.exception
 import dns.resolver
 import pytest
 
-import asspng.auth.dkim
 from asspng.auth.dkim import verify_dkim
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.dmarc import evaluate_dmarc
@@ -24,7 +22,7 @@ from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.net.lookup import Answer
 from tests.support.dkim_keys import rsa_key, sign
-from tests.support.dkim_workers import thread_pool, verify_message
+from tests.support.dkim_workers import slow_verification, thread_pool, verify_message
 
 SPOOF = (b"From: security@bank.example\r\nTo: victim@ours.example\r\nSubject: verify\r\n"
          b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nClick here\r\n")
@@ -140,23 +138,6 @@ async def pooled(pool: DkimPool, message: bytes, timeout_s: float,
                                 priority=priority, unanswered=unanswered, net=net)
 
 
-def slow_work(monkeypatch: pytest.MonkeyPatch, seconds: float, marker: bytes,
-              release: threading.Event | None = None) -> None:
-    """In thread workers, verifying a signature whose field contains ``marker`` takes
-    ``seconds`` first (or until ``release``), as a large body hash would."""
-    real = asspng.auth.dkim._verify_one
-
-    def slow(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
-        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
-        if marker in sigs[idx]:
-            if release is not None:
-                release.wait(seconds)
-            else:
-                time.sleep(seconds)
-        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
-    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", slow)
-
-
 class Bank:
     """The bank's DMARC record (p=reject); the attacker uses its own envelope domain."""
 
@@ -230,7 +211,7 @@ async def test_a_job_that_overruns_keeps_the_results_found(
         pool: DkimPool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Work that keeps the job busy (a huge body) makes the job overrun its deadline: the
     wait ends, and the aligned result found first counts."""
-    slow_work(monkeypatch, 1.0, ATTACKER.encode())
+    slow_verification(monkeypatch, 1.0, ATTACKER.encode())
     started = time.monotonic()
     found = await pooled(pool, spoof(), 0.4, priority=bank_first)
     assert time.monotonic() - started < 0.9  # the wait ended, not the 1 s lookup
@@ -242,7 +223,7 @@ async def test_a_job_that_overruns_keeps_the_results_found(
 async def test_a_job_that_never_got_a_worker_is_not_evaluated(
         monkeypatch: pytest.MonkeyPatch) -> None:
     release = threading.Event()
-    slow_work(monkeypatch, 5.0, b"blocker", release)
+    slow_verification(monkeypatch, 5.0, b"blocker", release)
     busy = thread_pool(1, 1)
     blocker = asyncio.ensure_future(pooled(busy, sign(SPOOF, "ours.example", "blocker",
                                                       key()[0]), 10.0, net="other"))
