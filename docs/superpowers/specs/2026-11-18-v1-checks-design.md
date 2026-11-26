@@ -209,7 +209,10 @@ pass for the envelope domain nor a valid DKIM signature for the local domain. Th
 NoSpoofing and NoValidLocalSender. It hits only on definitive evidence (final review): DKIM was
 evaluated without a covering pass and, for the envelope domain, SPF was evaluated and did not
 pass. DKIM or SPF not evaluated (off, exempt, pool busy, timeout, a relayed message without an
-originating address) or a temporary error is neutral, so the check needs `spf` and `dkim` on. Forwarding services and web forms that send as a local
+originating address) or a temporary error is neutral, so the check needs `spf` and `dkim` on.
+Work held back by the sending network's own load is not "not evaluated" (ruling R33, 5.2): its
+DKIM signatures are `permerror`, its SPF `none` and its parse the header view, which is
+evidence. Forwarding services and web forms that send as a local
 domain keep working if the domain's SPF or DKIM covers them.
 
 ### 4.5 SPF and DKIM
@@ -218,21 +221,33 @@ domain keep working if the domain's SPF or DKIM covers them.
 the HELO name (RFC 7208 2.3). It runs in the check thread pool (5.2) and starts right after
 `MAIL FROM` is accepted. The result is one of `pass, fail, softfail, neutral, none, temperror,
 permerror`, each with its own score. A thread pool overflow or timeout counts as `temperror`,
-which is neutral like every `temperror` (ruling R27: our DNS trouble never scores).
+which is neutral like every `temperror` (ruling R27: our DNS trouble never scores). A job
+outlives its transaction (`RSET` only stops waiting for it), so a session has at most one SPF
+job outstanding per client network (ruling R33): a new transaction's SPF while the previous
+one still runs is `none` at once, and so is an SPF job that could not finish because it
+waited for its own network's share of the pool (5.2). `none` is no evidence: DMARC can fail
+on it, `local_spoof` hits on it.
 
 **`dkim`.** Every `DKIM-Signature` field is verified, up to `checks.dkim.max_signatures`
 (system, default 5), in the DKIM worker processes (5.2, ruling R31), with a minimum RSA key of
 1024 bits and Ed25519 support. Outcome: `pass` if at least one signature verifies, `fail` if
 there are signatures and none verifies, `none` without signatures. The per-signature results
 (domain, selector, result) are kept for DMARC, `Authentication-Results` and 2b. All signatures
-of a message share one deadline, the check timeout less a margin: a key lookup gets at most the
-time left, and a signature not verified in time is `temperror`, so a sender's slow name servers
-can never make DKIM "not evaluated" (re-review N1). They are verified in this order (ruling
-R28b): those whose `d=` covers a local domain, then those aligned with the `From:` domain, then
-the others; the keys of the first two groups live in our DNS and the author domain's, which a
-forger cannot slow down. A `DKIM-Signature` field longer than 8 KiB, with a run of more than 64
+of a message share one budget, the check timeout. At the HEADER prefetch the proxy reads the
+signature fields from the header block on the event loop (the same view as dkimpy's header
+split, in C-level searches), ranks them and looks their keys up through the core resolver, all
+at once (5.1, ruling R33). The job goes to a worker once every lookup is in, or when a quarter
+of the budget is over, with the key records as data: a lookup that did not answer by then is a
+`temperror` signature, and no worker ever waits for DNS, so a sender's slow name servers hold
+no worker. A message whose signatures all have no key record (or are over the bounds below)
+needs no worker at all. The signatures are verified in this order (ruling R28b): those whose
+`d=` covers a local domain, then those aligned with the `From:` domain, then the others; the
+keys of the first two groups live in our DNS and the author domain's, which a forger cannot
+slow down. A signature not verified by the end of the job (two margins before the budget) is
+`temperror`. A `DKIM-Signature` field longer than 8 KiB, with a run of more than 64
 whitespace characters or with more than 64 names in `h=` is `permerror` and never reaches
-dkimpy, whose tag regexes are quadratic in such runs (ruling R29). dkimpy's canonicalisation
+dkimpy, whose tag regexes are quadratic in such runs (ruling R29). At most 64
+`DKIM-Signature` fields of a message are considered, in header order. dkimpy's canonicalisation
 functions that are super-linear on message data (the relaxed body's trailing-blank removal and
 the header split) are replaced at import by linear equivalents with the same results (ruling
 R30). The body hash is computed by ASSP-NG in pieces of 16 KiB with dkimpy's own functions (the
@@ -240,12 +255,29 @@ same result as dkimpy, in bounded memory), once per distinct body variant (body
 canonicalisation, hash algorithm, `l=`) of a message and reused for every signature of that
 variant. At most `checks.dkim.max_body_variants` (system, default 2) variants are hashed per
 message; a signature that needs another one is `permerror` ("too many body variants"), and the
-order above decides which signatures get the variants. Forged signatures with our own selector
-and a different `l=` each can therefore no longer use up the deadline before the aligned one is
-verified (re-review N1, the CPU route). The default budget, `checks.dkim.timeout_ms` 8000, is
-three times the worst legitimate case measured (a 50 MiB message of text with two relaxed
-variants, 2.6 s); DMARC and `local_spoof` run after DKIM, so their own budgets start once its
-result is in.
+order above decides which signatures get the variants. Each signature's `b=` is verified with
+its key before its body hash (ruling R33), and only a signature whose `b=` verifies gets its
+body hashed: a forged signature, made without the private key, costs its header hash and one
+key operation whatever the body's size. The results stay those of unmodified dkimpy (a `b=`
+that fails and a `bh=` that mismatches are both `fail`), except for a forged Ed25519 `b=` of
+the wrong length, which is `permerror` without a body hash where dkimpy says `fail`; both are
+definitive. The header is canonicalised once per message, the fields signed for `h=` are found
+through an index, and an RSA key over 8192 bits or with a public exponent over 64 bits is
+`permerror` before the key operation (a sender's own 5.5 KiB key record cost 6 s per
+signature). What a sender can make a worker do is therefore bounded by what it can sign: the
+body hashes of signatures that verify, its own (aligned only when `From:` is its own domain)
+or genuine ones it replays, at most `checks.dkim.max_body_variants` per message.
+
+The default budget, `checks.dkim.timeout_ms` 12000, was calibrated in a worker process
+(R33 report): the reviewer's forged CPU route takes 0.17 s, 0.32 s on a CPU shared with a
+CPU-bound process; the worst legitimate case, a 50 MiB message of text with two valid relaxed
+variants, takes 2.7 s, 5.3 s on such a shared CPU, and the 8.9 s left after a full key budget
+(3 s, the core resolver's `timeouts.dns`) cover it 1.7 times. What is guaranteed: a message's
+own content and its sender's name servers cannot make the aligned or local evidence "not
+evaluated" or cut it; load the sender's own network creates counts against its message as no
+evidence (5.2). What is not: load from many networks at once, and replayed genuine signatures
+on a host short of CPU (10). DMARC and `local_spoof` run after DKIM, so their own budgets
+start once its result is in.
 
 ### 4.6 DMARC
 
@@ -263,7 +295,11 @@ In-house, following RFC 7489:
   `none` (no record), `temperror`. Without an aligned pass the result is `temperror`, not
   `fail`, when SPF or DKIM was not evaluated (off, exempt, pool busy, timeout) or an aligned
   SPF or DKIM result is `temperror` (final review C1): DMARC never fails, and `policy` never
-  rejects, on missing or temporary evidence. Late `_dmarc` answers are `temperror` too.
+  rejects, on missing or temporary evidence. Late `_dmarc` answers are `temperror` too. Work
+  held back by the sending network's own share of the pools is evaluated without evidence
+  (ruling R33): SPF `none`, the unverified DKIM signatures `permerror`, and a held-back parse
+  gives the header view, from which the author domain is read (5.2). DMARC then fails when the
+  author domain publishes a policy.
 - `pct` below 100 and `t=y` (DMARCbis testing mode) lower the applied policy by one step
   (`reject` → `quarantine` → `none`).
 
@@ -388,7 +424,7 @@ network lists, reloaded with the configuration):
 All checks get the standard `checks.<name>.mode|msg_score|ip_score|timeout_ms`, recipient-level
 except `early_talker` and `droplist` (system, decided before any recipient exists). The timeout
 counts from when the check starts waiting for its lookup, so prefetched results are usually
-ready. Default timeouts: `dkim` 8000 ms (ruling R31, 4.5); `spf`, `dnsbl` 5000 ms; `dmarc`,
+ready. Default timeouts: `dkim` 12000 ms (ruling R33, 4.5); `spf`, `dnsbl` 5000 ms; `dmarc`,
 `rwl`, `sender_domain` 3000 ms; all others keep the core default of 1000 ms. Outcome and
 bonus scores are recipient-level settings named after the outcome, for example
 `checks.spf.score_softfail`, `checks.spf.ip_score_softfail`, `checks.spf.bonus_pass`,
@@ -401,6 +437,8 @@ bonus scores are recipient-level settings named after the outcome, for example
 | `pool.queue` | system | 64 (waiting jobs before overflow; also the DKIM pool's queue) |
 | `checks.dkim.processes` | system | `min(4, CPU count)` (DKIM worker processes, 5.2; read at start) |
 | `checks.dkim.max_body_variants` | system | 2 (4.5) |
+| `checks.dkim.per_network` | system | 1 (DKIM jobs of one client network in the workers, 5.2; read at start) |
+| `checks.pool.per_network` | system | 0: a quarter of `pool.threads`, at least 1 (running check pool jobs of one client network, 5.2; read at start) |
 | `dnsbl.zones`, `dnsbl.max_weight`, `dnsbl.max_hits` | system | 4.8 |
 | `rwl.zones` | system | `list.dnswl.org` |
 | `greylist.embargo`, `greylist.window`, `greylist.expiry` | system | 5m, 28h, 36d |
@@ -433,7 +471,7 @@ caches the results for the session:
 |---|---|
 | CONNECT | DNSBL zones, RWL zones, DROP (local), PTR (already in the core) |
 | MAIL FROM accepted | SPF (check pool), MX and A/AAAA of the sender domain |
-| end of DATA | DKIM (DKIM worker processes), DMARC record of the `From:` domain |
+| end of DATA | DKIM key records (core resolver), then DKIM (DKIM worker processes); DMARC record of the `From:` domain |
 
 Checks await the task they need with their own timeout. A task that is not needed (the
 transaction ended, the session closed) is cancelled. The core's resolver settings and timeouts
@@ -459,13 +497,39 @@ count changes only on a restart. Each worker has a driver thread: at most `proce
 run, at most `pool.queue` more wait, and a job beyond that is not evaluated
 (`dkim_pool_overflow`). The driver thread reads the message from the reader opened on the
 event loop and writes it to the worker's pipe in chunks of 1 MiB, so the event loop never
-copies or pickles it; the worker reports the signatures, the driver ranks them (4.5) and the
-worker reports each result as soon as it is known. A job has a hard deadline: a worker still
-busy then is killed, the results it reported count, the rest are `temperror`, and a new worker
-takes its place. Measured with a 50 MiB message: the event loop never lagged more than 1 ms.
+copies or pickles it, with the signatures to verify (ranked by the proxy, 4.5) and their key
+records (looked up by the proxy: the workers do no DNS, ruling R33); the worker reports each
+result as soon as it is known. A job has a hard deadline: a worker still busy then is killed,
+the results it reported count, the rest are `temperror`, and a new worker takes its place. The
+deadline runs from the prefetch, so it also runs while the job waits for a worker: a job that
+gets none before its deadline is not evaluated, unless its own network held it back (below).
+Measured with a 50 MiB message: the event loop never lagged more than 1 ms.
 Memory: each busy worker holds one message (up to `max_message_size`) and a few MiB for the
 body hash pieces (96 MiB peak with a 50 MiB message, 31 MiB idle); the proxy holds one 1 MiB
-chunk per job. The workers do their DNS through dnspython with the system resolver.
+chunk per job.
+
+**Per-network admission (ruling R33).** Every job of the check pool and of the DKIM pool counts
+for a client network: the network of the client address (`network.ipv4_prefix`,
+`network.ipv6_prefix`), for a relay session the message's originating network (5.4), and the
+relay's own network while that is unknown. A network may hold at most `checks.pool.per_network`
+running jobs in the check pool (default a quarter of `pool.threads`, at least 1) and
+`checks.dkim.per_network` (default 1) jobs in the DKIM workers. Its further jobs wait behind
+its own, never in front of other networks' jobs: a freed thread goes first to a network that
+runs nothing, then to the least recently served one, so another network's job waits at most
+for the jobs running when it arrives. A job abandoned by its check keeps its network's share
+until its function returns (a hanging SPF evaluation holds its own network's share, not the
+pool). A job that did not finish in time after waiting, for more than half of its time, while
+its own network held its whole share is self-inflicted: the sender's own load, counted against
+its message as no evidence (DKIM: the signatures it did not verify are `permerror`; SPF:
+`none`; the parse: the header view below). A job delayed by other networks keeps the neutral
+outcome (`temperror`, not evaluated). The rule is decided from the job's own record, so another
+network can never make a job self-inflicted.
+
+The header view of a message whose parse was self-inflicted is read on the event loop from the
+header block: the `From:` fields and their addresses as the parse reads them (a `From:` longer
+than 4 KiB in all is read for its `local@domain` forms only, getaddresses on 256 KiB took up
+to 0.4 s), and the `Received` fields; no subject, field list or text, so the content checks
+find nothing.
 
 ### 5.3 Results on the transaction
 
@@ -582,10 +646,17 @@ the check is neutral.
 
 ## 8. Testing
 
-- **Fake DNS.** The core resolver, pyspf (`spf.DNSLookup` hook) and dkimpy (`dnsfunc`) take an
-  injected lookup in tests, backed by a dictionary of records. Real DKIM worker processes get
-  a static key table instead (a test-only parameter); unit and session tests may run the
-  workers in threads. No test queries real DNS, also not in a worker.
+- **Fake DNS.** The core resolver (which also looks the DKIM keys up, ruling R33) and pyspf
+  (`spf.DNSLookup` hook) take an injected lookup in tests, backed by a dictionary of records;
+  the in-process DKIM reference `verify_dkim` takes dkimpy's `dnsfunc`. The DKIM workers get
+  the key records with each job and do no DNS; unit and session tests may run them in threads.
+  No test queries real DNS.
+- **Resource routes (ruling R33).** Each probe of the R31 review is a regression test through
+  the proxy: tiny messages whose key lookups hang hold no worker; the forged CPU route at the
+  default budget on a worker sharing its CPU with a CPU-bound process; MAIL/RSET cycles with
+  hanging SPF cannot switch DMARC off; a legitimate message of another network is not delayed
+  by an attacking network's queue; the self-inflicted rule end to end. Body hashes are counted,
+  not timed.
 - **SPF:** RFC 7208 behaviour through pyspf with fake records: each result, the HELO identity for
   null senders, timeouts and pool overflow mapping to `temperror`.
 - **DKIM:** messages signed in the test with dkimpy (RSA 1024 and 2048, Ed25519), then altered
@@ -642,7 +713,36 @@ the check is neutral.
 - **The v1 regex files are from 2009–2014.** They are kept for the balance the user relied on;
   their hit rate on today's spam is unknown.
 - **Threads cannot be cancelled.** A stuck pyspf call keeps its thread until its DNS
-  timeout; the pool bound limits the damage.
+  timeout; the pool bound limits the damage, and per-network admission keeps it within its own
+  network's share (5.2).
+- **DMARC and `local_spoof` fail open on our own trouble.** When SPF or DKIM was not evaluated
+  or has a temporary error because of our DNS trouble, a full pool or other networks' load,
+  both are neutral (rulings R27, R33): we never reject legitimate mail because we could not
+  finish our own work. Work the sending network itself held back counts as no evidence (5.2).
+- **Global overload by many networks.** Per-network admission bounds what one client network
+  can occupy. Under overload created by many networks at once, a message delayed past its
+  deadline by other networks' jobs keeps the neutral outcome, so DMARC and `local_spoof` stay
+  neutral for it (fail open): the deliberate trade-off against rejecting legitimate mail on our
+  own failure. "Many" is `checks.dkim.processes` networks for the DKIM workers (4 by default)
+  and `pool.threads / checks.pool.per_network` for the check pool (4 by default), each keeping
+  its jobs busy with work it can force: a valid signature of its own over a large body (about
+  2.7-4.8 s per 50 MiB message with two variants), or SPF lookups of its own domain that hang.
+  A network is an IPv4 address and an IPv6 /64 by default, and one IPv6 allocation holds many
+  /64s.
+- **Replayed genuine signatures.** A signature whose `b=` verifies is the only one whose body is
+  hashed. A sender that replays genuine signed mail of a domain (the signed header fields
+  unchanged, the body its own) makes the worker hash its body, at most
+  `checks.dkim.max_body_variants` times. Two such variants over an attacker-chosen 50 MiB body
+  took 4.7 s here, 9.1 s on a CPU shared with a CPU-bound process; with a lookup of its own
+  hanging for the whole key budget the job keeps 8.9 s, so on a host that short of CPU the
+  replayed signature can end `temperror` and DMARC (for that author domain) or `local_spoof`
+  neutral. It needs genuine mail of the target domain carrying two signatures with different
+  body variants over the same header fields.
+- **The self-inflicted rule hits busy legitimate networks too.** A network that sends many
+  messages at once (a provider's outgoing server, a relay whose originating addresses cannot
+  be read) queues behind its own jobs; one held back past its deadline is counted as no
+  evidence. DMARC then fails it only without an aligned SPF pass. Small messages take
+  milliseconds in a worker, so this takes a burst of large messages from one network.
 
 ---
 
@@ -665,4 +765,5 @@ the check is neutral.
 | Postfix assistant removes postgrey and Postfix DNSBL with 2a; rspamd after 2b (my call) | Remove only what the installed ASSP-NG replaces (decisions doc 10) |
 | SPF `temperror` (also pool busy and timeout) and DKIM results that are all `temperror` are neutral; DMARC and `local_spoof` never fail without definitive evidence (ruling R27, final review) | Our own DNS trouble or a full pool must never score, penalty-box or reject (anti-goal 1) |
 | `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |
-| DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |
+| DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22; the budget is 12000 since R33) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |
+| Load a sender can create never makes its own spoof "not evaluated": DKIM key lookups in the proxy, `b=` before the body hash, per-network admission to the DKIM workers and the check pool, one outstanding SPF job per session, self-inflicted delays counted as no evidence; `checks.dkim.timeout_ms` 12000 (ruling R33, user 2026-11-25) | The R31 review showed four tiny messages with hanging key lookups, CPU contention, or one session's MAIL/RSET cycles letting a `p=reject` spoof through as `dmarc=temperror` |

@@ -305,20 +305,44 @@ dmarc.action = "policy"
 ```
 
 DMARC fails only on evidence, so it needs the `spf` and `dkim` checks on: when either is off
-or exempt for the recipient, or could not finish (a full check or DKIM pool, a timeout, a DNS
-error), the result is `temperror`, which adds no score and never rejects. The same holds for
-`local_spoof`: a local sender domain counts as forged only when DKIM was evaluated without a
-valid signature for it and, for the envelope domain, SPF was evaluated and did not pass.
+or exempt for the recipient, or could not finish because of our own trouble (a DNS error, a
+full check or DKIM pool, other clients' load), the result is `temperror`, which adds no score
+and never rejects. The same holds for `local_spoof`: a local sender domain counts as forged
+only when DKIM was evaluated without a valid signature for it and, for the envelope domain,
+SPF was evaluated and did not pass. This is fail-open by design: ASSP-NG never rejects mail
+because it could not finish its own work.
 
-DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one deadline,
-`checks.dkim.timeout_ms`: first the signatures of your local domains, then those of the
-`From:` domain, then the others. A signature that cannot be verified in time counts as a
-temporary error, so a sender with slow name servers cannot switch DMARC or `local_spoof` off.
-A signature field larger than 8 KiB, with more than 64 whitespace characters in a row or with
-more than 64 signed header names counts as invalid (a permanent error) without being checked.
-Signatures that hash the body the same way share one body hash; a message gets at most
-`checks.dkim.max_body_variants` (default 2) different ones, and a signature that needs
-another counts as invalid.
+Work that the sending network itself causes is different: it counts against its message as
+missing evidence, not as our trouble (see below). So DMARC still fails a forged message whose
+sender keeps its own share of the checks busy.
+
+DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
+`checks.dkim.timeout_ms` (default 12 s): first the signatures of your local domains, then
+those of the `From:` domain, then the others. The proxy looks the keys up itself, all at
+once, for at most a quarter of the budget; a key that does not arrive in time makes its
+signature a temporary error. Then a worker process verifies the signatures with the keys it
+was given; a signature not verified by the end of the budget is a temporary error too. Each
+signature's `b=` is checked before its body hash, so a forged signature costs the worker a
+header hash and one key operation, whatever the size of the message; only signatures that
+verify get their body hashed. A signature field larger than 8 KiB, with more than 64
+whitespace characters in a row or with more than 64 signed header names counts as invalid (a
+permanent error) without being checked, and so does a key over 8192 bits or with a public
+exponent over 64 bits. Signatures that hash the body the same way share one body hash; a
+message gets at most `checks.dkim.max_body_variants` (default 2) different ones, and a
+signature that needs another counts as invalid.
+
+The DKIM workers and the check thread pool (SPF, the message parse, the regular-expression
+searches) are shared fairly between client networks (the network of the client address by
+`network.ipv4_prefix` and `network.ipv6_prefix`, for relayed mail the originating network).
+One network may have `checks.dkim.per_network` (default 1) message in the DKIM workers and
+`checks.pool.per_network` (default a quarter of `pool.threads`) jobs in the check pool at a
+time; its further jobs wait behind its own, after other networks' jobs. A job that cannot
+finish in time because it waited for its own network's jobs counts as no evidence: its DKIM
+signatures as permanent errors, its SPF result as `none`, its parse as a message without
+text. A session has at most one SPF evaluation running: a new transaction started while the
+previous one's SPF still runs gets `none`. Only when many networks load the server at once
+can a message be delayed by others past its deadline; then DMARC and `local_spoof` stay
+neutral for it.
 
 DKIM runs in separate worker processes, not in the proxy process: `checks.dkim.processes`
 (default: the number of CPUs, at most 4). They start and stop with the service; a changed

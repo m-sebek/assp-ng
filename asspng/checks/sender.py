@@ -159,7 +159,9 @@ class LocalSpoofCheck:
     evidence is neutral (our failure must never score, as in ruling R27): DKIM not evaluated
     (off, exempt, pool busy, timeout), SPF not evaluated for the envelope domain (off, exempt,
     a relayed message without an originating address), or a temporary SPF or DKIM error for
-    the domain. The check therefore needs ``spf`` and ``dkim`` on."""
+    the domain. The check therefore needs ``spf`` and ``dkim`` on. Work the sending network's
+    own load held back is evidence, not missing (ruling R33): DKIM ``permerror``, SPF
+    ``none`` and the parse's header view of the ``From:`` addresses."""
 
     name = "local_spoof"
     phases = frozenset({Phase.HEADER})

@@ -6,7 +6,11 @@ the while, so in a thread of the proxy one 50 MiB message froze every session fo
 ``checks.dkim.processes`` workers (``asspng.auth.dkim_worker``) are started through
 multiprocessing's fork server (forking the multi-threaded proxy itself is unsafe), each with
 a driver thread of its own: at most ``processes`` jobs run, at most ``pool.queue`` more wait,
-and a job beyond that is refused at once (``PoolBusy``: DKIM is not evaluated). The driver
+and a job beyond that is refused at once (``PoolBusy``: DKIM is not evaluated). A client
+network has at most ``checks.dkim.per_network`` jobs in the workers; its further jobs wait
+behind its own, never in front of other networks' (ruling R33, ``asspng.checks.pool``), and
+one its own network held back past its deadline has its unverified signatures counted as
+``permerror`` (no evidence) instead of not evaluated. The driver
 thread reads the message from the reader opened on the event loop (ruling R7b) and writes it
 to the worker's pipe in chunks, so the event loop never copies or pickles it, together with
 the signatures to verify (ranked by the proxy, ruling R28b) and their key records (looked up

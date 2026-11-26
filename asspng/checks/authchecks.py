@@ -291,7 +291,9 @@ class DmarcCheck:
     (``reject`` refuses the message, ``quarantine`` marks it). It fails only on evidence:
     with ``spf`` or ``dkim`` not evaluated (off, exempt, busy, timed out) the result is
     ``temperror``, which is neutral, as it is when the ``_dmarc`` queries do not answer
-    within the check's timeout."""
+    within the check's timeout. Work the sending network's own load held back counts as
+    evaluated without evidence (ruling R33: SPF ``none``, DKIM ``permerror``, the parse's
+    header view, which still names the author domain), so DMARC fails then."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
