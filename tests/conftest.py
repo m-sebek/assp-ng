@@ -119,12 +119,3 @@ def _no_real_spf_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     import spf  # type: ignore[import-untyped]
 
     monkeypatch.setattr(spf, "DNSLookup", lambda *args, **kwargs: [])
-
-
-@pytest.fixture(autouse=True)
-def _no_real_dkim_dns(monkeypatch: pytest.MonkeyPatch) -> None:
-    """DKIM resolves its keys synchronously through ``asspng.auth.dkim.txt_lookup``: every key
-    is missing unless a test passes its own ``dnsfunc`` or patches ``txt_lookup`` again."""
-    import asspng.auth.dkim
-
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lambda name, timeout=5: None)

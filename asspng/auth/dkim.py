@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""DKIM verification (RFC 6376) with dkimpy. Everything here blocks: the proxy runs it in its
-DKIM worker processes (``asspng.auth.dkim_pool``, ruling R31), never on the event loop or in
-one of its threads, because dkimpy holds the GIL for its whole linear work in C.
+"""DKIM verification (RFC 6376) with dkimpy. The verification blocks: the proxy runs it in
+its DKIM worker processes (``asspng.auth.dkim_pool``, ruling R31), never on the event loop or
+in one of its threads, because dkimpy holds the GIL for its whole linear work in C. What the
+proxy does itself, on the event loop, is cheap and bounded: ``header_signatures`` reads the
+signature fields from the header block and names their keys (ruling R33).
 
 Result mapping per signature (dkimpy swallows key lookup failures into ``False``, so the DNS
 function is wrapped to learn what happened):
@@ -9,7 +11,7 @@ function is wrapped to learn what happened):
 - ``pass``: the signature verifies.
 - ``fail``: the key was found and valid but the signature does not match (body hash
   mismatch, or the signed headers altered).
-- ``temperror``: the DNS function raised (timeout, SERVFAIL, resolver failure), or the job's
+- ``temperror``: the key lookup failed (timeout, SERVFAIL, resolver failure), or the job's
   deadline passed before the signature was verified.
 - ``permerror``: no key record (NXDOMAIN or no TXT record), a key name that is not a valid
   domain name, a malformed key record (``KeyFormatError``), a key shorter than the minimum
@@ -17,23 +19,19 @@ function is wrapped to learn what happened):
   ``ParameterError``), an unknown key type, a body variant over the limit (below), or any
   other ``DKIMException``.
 
-The key lookup is our own (``resolve_txt``): dkimpy's swallows SERVFAIL into "no key", which
-would turn our resolver's trouble into a definitive ``permerror``. dkimpy logs to a logger of
-its own that writes nothing: its messages carry sender-chosen text (the ``s=`` and ``d=``
-tags), and one per message would flood the log.
+The workers never do DNS (ruling R33): the proxy looks the keys up asynchronously and hands
+the job a ``KeyTable`` (a record, None for no record; a name missing from it was not answered
+in time). dkimpy's own lookup is never used: it swallows SERVFAIL into "no key", which would
+turn our resolver's trouble into a definitive ``permerror``. dkimpy logs to a logger of its
+own that writes nothing: its messages carry sender-chosen text (the ``s=`` and ``d=`` tags),
+and one per message would flood the log.
 
-A job has one deadline for all its signatures (re-review N1): the sender writes the ``d=`` and
-``s=`` of every signature, so its own name servers answer the key lookups and can make them
-hang. Each lookup gets at most the time left; the signatures not reached in time are
-``temperror``; the job always returns one result per signature it considered, so slow
-name servers cannot turn a message's DKIM into "not evaluated". The caller ranks the
-signatures (ruling R28b): those of our local domains first (their keys live in our own DNS),
-then those aligned with the ``From:`` domain (in the author domain's DNS), then the rest. A
-forger controls neither of the first two groups' name servers, so its slow signatures can
-only push out signatures of the third group, which neither DMARC nor ``local_spoof`` reads.
-A signature field over the size bounds (ruling R29, ``MAX_SIGNATURE_BYTES`` and the others
-below) is ``permerror`` and never reaches dkimpy, whose tag regexes are quadratic in a run of
-folding whitespace.
+A job has one deadline for all its signatures; those not verified by then are ``temperror``.
+The caller ranks the signatures (ruling R28b): those of our local domains first (their keys
+live in our own DNS), then those aligned with the ``From:`` domain (in the author domain's
+DNS), then the rest. A signature field over the size bounds (ruling R29,
+``MAX_SIGNATURE_BYTES`` and the others below) is ``permerror`` and never reaches dkimpy,
+whose tag regexes are quadratic in a run of folding whitespace.
 
 Memory and CPU are linear in the message (ruling R31). ``split_message`` splits only the
 header into lines; the body stays a slice of the message. The body hash is ours
@@ -51,7 +49,7 @@ import base64
 import logging
 import re
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -60,7 +58,6 @@ import dkim.canonicalization  # type: ignore[import-untyped]
 import dkim.util  # type: ignore[import-untyped]
 import dns.exception
 import dns.name
-import dns.resolver
 
 from asspng.auth.results import DkimSignature
 
@@ -178,6 +175,98 @@ def rfc822_parse(message: bytes) -> tuple[list[list[bytes]], bytes]:
 
 dkim.canonicalization.strip_trailing_whitespace = strip_trailing_whitespace
 dkim.rfc822_parse = rfc822_parse
+
+
+# --- the signatures of a header block, on the event loop (ruling R33) ----------------------
+
+# At most this many DKIM-Signature fields of a message are considered, in header order; the
+# rest are ignored, as if absent (genuine messages carry a handful). Ignoring a field never
+# helps a forger: DMARC and local_spoof act on the evidence of the fields considered.
+MAX_SIGNATURE_FIELDS = 64
+# The same view of the header as ``split_message``, with C-level searches instead of a Python
+# loop over every line (that loop took about 39 ms on a 256 KiB header of minimal fields).
+# A line starts at the start of the header or after a LF; "From " lines (mbox) are no field
+# and are skipped, so a continuation line after one belongs to the field before it.
+_SIG_START = re.compile(rb"(?:\A|(?<=\n))dkim-signature:", re.IGNORECASE)
+_FIELD_END = re.compile(rb"\n(?![ \t]|From )")  # the break before the next field (or end)
+_FROM_LINE = re.compile(rb"(?<=\n)From [^\n]*(?:\n|\Z)")
+# dkimpy raises for a continuation line before any field (IndexError) and for a line that is
+# neither a field, a continuation nor a "From " line (MessageFormatError).
+_LEADING_CONTINUATION = re.compile(rb"(?:From [^\n]*\n)*[ \t]")
+_BAD_LINE = re.compile(rb"(?:\A|(?<=\n))(?![ \t]|[\x21-\x7e]+?:|From |\Z)")
+
+
+def signature_fields(message: bytes | bytearray) -> list[bytes] | None:
+    """The values of the first ``MAX_SIGNATURE_FIELDS`` DKIM-Signature fields of
+    ``message`` (or of its header block alone) exactly as ``split_message`` gives them;
+    None when ``split_message`` raises (dkimpy then verifies nothing). Linear in the header,
+    in C except for one step per signature field."""
+    if _LEADING_BREAK.match(message) is not None:
+        return []
+    empty = _EMPTY_LINE.search(message)
+    head = bytes(message) if empty is None else bytes(message[:empty.start() + 1])
+    if _LEADING_CONTINUATION.match(head) is not None or _BAD_LINE.search(head) is not None:
+        return None
+    fields: list[bytes] = []
+    for start in _SIG_START.finditer(head):
+        if len(fields) == MAX_SIGNATURE_FIELDS:
+            break
+        end = _FIELD_END.search(head, start.end())
+        raw = head[start.end():len(head) if end is None else end.end()]
+        if b"\nFrom " in raw:
+            raw = _FROM_LINE.sub(b"", raw)
+        value = _line_breaks(raw)
+        fields.append(value if value.endswith(b"\n") else value + b"\r\n")
+    return fields
+
+
+@dataclass(frozen=True)
+class HeaderSignature:
+    """One DKIM-Signature field of a header block. ``index`` is its place among the
+    message's signature fields (the worker verifies it by that index); ``key`` is the name
+    of its key in the job's ``KeyTable`` (None: the field names no key, dkimpy rejects it
+    before any lookup) and ``query`` the DNS name to look up ("" when ``key`` is not a valid
+    domain name: no key, without a query); ``over_bound``: ruling R29."""
+
+    index: int
+    field: bytes
+    domain: str
+    selector: str
+    key: str | None
+    query: str
+    over_bound: bool
+
+
+def _key_name(field: bytes) -> tuple[str | None, str]:
+    """``(key, query)`` of a field (see ``HeaderSignature``), as dkimpy names the key:
+    ``s=`` + ``._domainkey.`` + ``d=`` + ``.`` from its own tag parse."""
+    try:
+        tags = dkim.util.parse_tag_value(field)
+    except Exception:
+        return None, ""
+    selector, domain = tags.get(b"s"), tags.get(b"d")
+    if selector is None or domain is None:
+        return None, ""
+    name = selector + b"._domainkey." + domain + b"."
+    try:
+        text = name.decode("ascii")
+        dns.name.from_text(text)
+    except (UnicodeDecodeError, dns.exception.DNSException):
+        return key_table_name(name), ""
+    return key_table_name(name), text[:-1]
+
+
+def header_signatures(header: bytes | bytearray) -> list[HeaderSignature]:
+    """The DKIM-Signature fields of a header block, as the worker sees them (none when
+    dkimpy could not parse the header). A field over the R29 bounds is marked and its tags
+    are parsed only when it is no longer than ``MAX_SIGNATURE_BYTES``."""
+    found: list[HeaderSignature] = []
+    for index, field in enumerate(signature_fields(header) or ()):
+        over = _over_bound(field)
+        domain, selector = _bounded_tags(field)
+        key, query = _key_name(field) if not over else (None, "")
+        found.append(HeaderSignature(index, field, domain, selector, key, query, over))
+    return found
 
 
 # --- the body hash (ruling R31) --------------------------------------------------------------
@@ -359,32 +448,32 @@ def _quiet_logger() -> logging.Logger:
 _QUIET = _quiet_logger()
 
 
-def resolve_txt(name: bytes, timeout: float = 5) -> bytes | None:
-    """dkimpy's DNS function: the key record at ``name``, the strings of its first TXT record
-    joined. It runs in the worker. ``None`` (no key: ``permerror``) when the name does not
-    exist, has no TXT record or is not a valid domain name (the signature's ``s=`` and ``d=``
-    are the sender's). Every other failure raises, so the signature is a ``temperror``:
-    SERVFAIL from every server, a timeout, no resolver configuration, a socket error."""
-    try:
-        qname = dns.name.from_text(name.decode("ascii"))
-    except (UnicodeDecodeError, dns.exception.DNSException):
-        return None
-    try:
-        answer = dns.resolver.resolve(qname, "TXT", lifetime=timeout, search=False,
-                                      raise_on_no_answer=False)
-    except dns.resolver.NXDOMAIN:
-        return None
-    for rdata in answer.rrset or ():
-        return b"".join(rdata.strings)
-    return None
+# --- the key table (ruling R33) -----------------------------------------------------------
+
+# The key records the proxy looked up for a job, by ``key_table_name``: the record's text, or
+# None when the name has no record (NXDOMAIN, no TXT record, or not a valid domain name). A
+# name missing from the table was not answered in time: the signature is a temperror.
+KeyTable = Mapping[str, bytes | None]
 
 
-# The key lookup dkimpy uses; tests replace it (the autouse fixture in tests/conftest.py).
-txt_lookup: Callable[..., bytes | None] = resolve_txt
+def key_table_name(name: bytes) -> str:
+    """The table name of the key name dkimpy asks for (``s=`` + ``._domainkey.`` + ``d=`` +
+    ``.``): lower case without dkimpy's final dot, every byte kept (latin-1), so two names
+    that differ are never one entry."""
+    if name.endswith(b"."):
+        name = name[:-1]
+    return name.lower().decode("latin-1")
 
 
-def default_dns(name: bytes, timeout: float = 5) -> bytes | None:
-    return txt_lookup(name, timeout=timeout)  # looked up at call time: tests patch it
+def table_lookup(keys: KeyTable) -> Callable[..., bytes | None]:
+    """dkimpy's DNS function over ``keys``; it never queries anything. A name not in the
+    table raises, so the signature is a ``temperror``."""
+    def lookup(name: bytes, timeout: float = 5) -> bytes | None:
+        try:
+            return keys[key_table_name(name)]
+        except KeyError:
+            raise TimeoutError("the key lookup was not answered in time") from None
+    return lookup
 
 
 def _tags(header: bytes) -> tuple[str, str]:
@@ -396,6 +485,19 @@ def _tags(header: bytes) -> tuple[str, str]:
     domain = tags.get(b"d", b"").decode("ascii", "replace").strip().lower()
     selector = tags.get(b"s", b"").decode("ascii", "replace").strip()
     return domain, selector
+
+
+_MAX_LABEL_TAGS = 64  # a genuine signature has about a dozen tags
+
+
+def _bounded_tags(field: bytes) -> tuple[str, str]:
+    """``_tags`` of a field of at most ``_MAX_LABEL_TAGS`` tags; ("", "") for one with more.
+    dkimpy's tag parse is a C split per tag plus a few Python steps per tag: bounding the
+    tags bounds its cost on the event loop, whatever the field's size (a field over the R29
+    bounds is permerror unseen, its tags only label the result)."""
+    if field.count(b";") > _MAX_LABEL_TAGS:
+        return "", ""
+    return _tags(field)
 
 
 def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
@@ -445,14 +547,17 @@ class Signatures:
 
 def parse_signatures(message: bytes | bytearray, *, timeout_s: float,
                      max_body_variants: int = DEFAULT_BODY_VARIANTS) -> Signatures | None:
-    """The message's signatures; None when the message cannot be parsed (no signatures)."""
+    """The message's first ``MAX_SIGNATURE_FIELDS`` signatures, the fields and tags that
+    ``header_signatures`` gives the proxy; None when the message cannot be parsed (no
+    signatures)."""
     try:
         d = _Verifier(message, max_body_variants=max_body_variants, logger=_QUIET,
                       minkey=_MIN_KEY_BITS, timeout=min(timeout_s, _QUERY_TIME_S))
         fields = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
     except Exception:
         return None
-    return Signatures(d, fields, [_tags(field) for field in fields])
+    fields = fields[:MAX_SIGNATURE_FIELDS]
+    return Signatures(d, fields, [_bounded_tags(field) for field in fields])
 
 
 def signature_order(tags: list[tuple[str, str]], priority: Callable[[str], int] | None,
@@ -469,8 +574,12 @@ def verify_signatures(found: Signatures, order: list[int],
                       lookup: Callable[..., bytes | None], deadline: float,
                       report: Callable[[int, str], None]) -> None:
     """Verify the signatures at ``order`` and ``report(position, result)`` each as soon as it
-    is known; those not reached by ``deadline`` (``time.monotonic``) are not reported."""
+    is known; those not reached by ``deadline`` (``time.monotonic``) are not reported, nor
+    is an index the message does not have (the proxy and the worker read the same fields,
+    so that cannot happen)."""
     for pos, idx in enumerate(order):
+        if not 0 <= idx < len(found.fields):
+            continue
         if _over_bound(found.fields[idx]):  # never passed to dkimpy (ruling R29)
             report(pos, "permerror")
             continue
@@ -484,7 +593,7 @@ def verify_signatures(found: Signatures, order: list[int],
 
 
 def verify_dkim(message: bytes | bytearray, *, max_signatures: int, timeout_s: float,
-                dnsfunc: Callable[..., bytes | None] | None = None,
+                dnsfunc: Callable[..., bytes | None],
                 priority: Callable[[str], int] | None = None,
                 deadline: float | None = None,
                 progress: list[DkimSignature] | None = None,
@@ -494,10 +603,11 @@ def verify_dkim(message: bytes | bytearray, *, max_signatures: int, timeout_s: f
     ``priority`` in header order. ``max_signatures`` applies after the ordering. All share
     one ``deadline`` (``time.monotonic``; default ``timeout_s`` from now): a key lookup gets
     at most the time left, and a signature not verified when it passes is ``temperror``.
-    ``progress``, when given, holds the results as they are found (``temperror`` until
-    verified). Never raises; an unparseable message gives an empty list. The worker
-    processes run the same steps (``asspng.auth.dkim_worker``)."""
-    lookup = dnsfunc if dnsfunc is not None else default_dns
+    ``dnsfunc`` answers the key lookups (dkimpy's DNS function). ``progress``, when given,
+    holds the results as they are found (``temperror`` until verified). Never raises; an
+    unparseable message gives an empty list. The in-process reference of what the proxy and
+    its worker processes do together (``asspng.auth.dkim_pool``)."""
+    lookup = dnsfunc
     end = time.monotonic() + timeout_s if deadline is None else deadline
     found = parse_signatures(message, timeout_s=timeout_s, max_body_variants=max_body_variants)
     if found is None:

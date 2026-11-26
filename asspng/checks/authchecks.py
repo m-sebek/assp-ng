@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Sequence
 from typing import cast
 
+from asspng.auth.dkim import HeaderSignature, KeyTable, header_signatures, signature_order
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.auth.spf import check_spf_pooled
@@ -19,7 +20,7 @@ from asspng.checks.base import (
     wait_budget,
 )
 from asspng.checks.lookups import Lookups
-from asspng.checks.message import ParsedMessage, parsed
+from asspng.checks.message import ParsedMessage, header_block, parsed
 from asspng.checks.relay import ip_for
 from asspng.checks.sender import sender_domains, signer_covers
 from asspng.checks.services import CheckServices
@@ -97,18 +98,30 @@ class SpfCheck:
         return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
 
 
+# The share of the DKIM budget that the key lookups may take, counted from the prefetch (the
+# parse that orders the signatures included); the job is submitted once every lookup is in, or
+# when it is over. The rest of the budget is the worker's (ruling R33).
+DKIM_KEYS_SHARE = 0.25
+
+
 class DkimCheck:
     """DKIM is verified in the DKIM worker processes (ruling R31) over a private reader of
-    the whole message. Any passing
-    signature earns ``bonus_pass``; signatures but none passing score ``fail``, unless every
-    one of them has a temporary error (ruling R27: neutral, logged ``temperror``); no
-    signature is neutral. The job has one deadline, the check's timeout less a margin from
-    the prefetch, and verifies the signatures covering a local domain first, then those
-    aligned with the ``From:`` domain (the author domain as DMARC reads it), then the rest
-    (ruling R28b), so a sender's slow signatures cannot leave the result unset; a signature
-    over the size bounds is ``permerror`` unseen (ruling R29), and so is one that needs a
-    body variant beyond ``checks.dkim.max_body_variants`` (ruling R31). A full pool or an
-    unreadable message leaves it unset (neutral)."""
+    the whole message. Any passing signature earns ``bonus_pass``; signatures but none
+    passing score ``fail``, unless every one of them has a temporary error (ruling R27:
+    neutral, logged ``temperror``); no signature is neutral.
+
+    At the HEADER prefetch the check reads the signature fields from the header block on
+    the event loop (ruling R33), ranks them (ruling R28b: those covering a local domain,
+    then those aligned with the ``From:`` domain as DMARC reads it, then the rest; at most
+    ``checks.dkim.max_signatures``) and looks their keys up through the session's lookups
+    and the core resolver. The job goes to a worker once the lookups are in, or when
+    ``DKIM_KEYS_SHARE`` of the budget is over, with the records as data: a lookup that did
+    not answer is a ``temperror`` signature and holds no worker. A signature over the size
+    bounds is ``permerror`` unseen (ruling R29), and so is one that needs a body variant
+    beyond ``checks.dkim.max_body_variants`` (ruling R31). The job ends two margins before
+    the check's budget; the signatures it did not verify by then are ``temperror``. A full
+    pool, a job that could not start before its deadline or an unreadable message leaves
+    the result unset (neutral)."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})
@@ -119,19 +132,25 @@ class DkimCheck:
             return
         if ctx.txn is None:
             return
-        dkim = ctx.services.dkim
-        buffer = ctx.txn.message
+        txn = ctx.txn
+        buffer = txn.message
         if buffer is None:
             return
         limit = cast(int, ctx.config.get("checks.dkim.max_signatures"))
         variants = cast(int, ctx.config.get("checks.dkim.max_body_variants"))
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
         services = ctx.services
+        lookups = ctx.lookups
 
         async def compute() -> list[DkimSignature] | None:
             # The job ends two margins before the check's budget and the wait for it one
-            # margin before (re-review M1, as the regex checks do); the parse wait counts.
-            deadline = time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
+            # margin before (re-review M1, as the regex checks do); the parse wait and the
+            # key lookups count.
+            started = time.monotonic()
+            deadline = started + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
+            found = header_signatures(header_block(txn))  # on the event loop (R33)
+            if not found:
+                return []
             parse_s = timeout_s / 2  # the parse only orders the signatures (re-review M2)
             try:
                 async with asyncio.timeout(parse_s):
@@ -141,12 +160,18 @@ class DkimCheck:
             priority = _signature_priority(
                 services, _author_of(message) if message is not None else None,
                 sender_domains(ctx, message.from_addresses if message is not None else ()))
+            order = signature_order([(s.domain, s.selector) for s in found], priority, limit)
+            chosen = [found[idx] for idx in order]
+            keys = await _dkim_keys(lookups, services.dns, txn.number, chosen,
+                                    started + timeout_s * DKIM_KEYS_SHARE)
+            if not any(_needs_worker(sig, keys) for sig in chosen):
+                return [DkimSignature(sig.domain, sig.selector, "permerror") for sig in chosen]
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
-            return await dkim.verify(reader, max_signatures=limit,
-                                     max_body_variants=variants,
-                                     timeout_s=timeout_s, priority=priority, deadline=deadline)
+            return await services.dkim.verify(
+                reader, signatures=[(sig.index, sig.domain, sig.selector) for sig in chosen],
+                keys=keys, max_body_variants=variants, timeout_s=timeout_s, deadline=deadline)
 
-        ctx.lookups.start(f"t{ctx.txn.number}:dkim", compute)
+        lookups.start(f"t{txn.number}:dkim", compute)
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None:
@@ -173,6 +198,53 @@ class DkimCheck:
         return CheckResult(True, msg_score=cast(int, ctx.setting("checks.dkim.score_fail")),
                            ip_score=cast(int, ctx.setting("checks.dkim.ip_score_fail")),
                            reason="DKIM signature invalid")
+
+
+def _needs_worker(sig: HeaderSignature, keys: KeyTable) -> bool:
+    """Whether only a worker can tell the signature's result: not when it is over the R29
+    bounds, names no key, or its key has no record (each a permerror whatever dkimpy says)."""
+    if sig.over_bound or sig.key is None:
+        return False
+    return not (sig.key in keys and keys[sig.key] is None)
+
+
+async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
+                     signatures: Sequence[HeaderSignature], until: float
+                     ) -> dict[str, bytes | None]:
+    """The key records of ``signatures`` (ruling R33), looked up through ``lookups`` (so each
+    query shows in the debug tap) until all are in or ``until`` (``time.monotonic``) passed.
+    A record is the first TXT value; no record (NXDOMAIN, no TXT record) or a name that is
+    not a domain name is None, without a query for the latter. A lookup that failed or did
+    not answer in time is left out: the worker then has no answer, which is a temperror."""
+    keys: dict[str, bytes | None] = {}
+    waiting: dict[str, asyncio.Future[object]] = {}
+    for sig in signatures:
+        if sig.over_bound or sig.key is None or sig.key in keys or sig.key in waiting:
+            continue
+        if not sig.query:
+            keys[sig.key] = None
+            continue
+        key = f"t{number}:dns:TXT:{sig.query}"
+        lookups.start_dns(key, dns, sig.query, "TXT")
+        waiting[sig.key] = asyncio.ensure_future(lookups.get(key))
+    if not waiting:
+        return keys
+    try:
+        await asyncio.wait(waiting.values(), timeout=max(0.0, until - time.monotonic()))
+    finally:
+        for task in waiting.values():
+            task.cancel()  # the wait only: the query itself ends with the transaction
+    for name, task in waiting.items():
+        if not task.done() or task.cancelled() or task.exception() is not None:
+            continue
+        answer = task.result()
+        if not isinstance(answer, Answer):
+            continue
+        if answer.status == "ok" and answer.values:
+            keys[name] = answer.values[0].encode("utf-8", "surrogateescape")
+        elif answer.status in ("ok", "nxdomain", "nodata"):
+            keys[name] = None
+    return keys
 
 
 class _LookupsDns:

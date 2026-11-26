@@ -8,9 +8,10 @@ multiprocessing's fork server (forking the multi-threaded proxy itself is unsafe
 a driver thread of its own: at most ``processes`` jobs run, at most ``pool.queue`` more wait,
 and a job beyond that is refused at once (``PoolBusy``: DKIM is not evaluated). The driver
 thread reads the message from the reader opened on the event loop (ruling R7b) and writes it
-to the worker's pipe in chunks, so the event loop never copies or pickles it; it ranks the
-signatures the worker reports (ruling R28b), and collects each result as the worker reports
-it. A job has a hard deadline: a worker still busy then is killed (the results it reported
+to the worker's pipe in chunks, so the event loop never copies or pickles it, together with
+the signatures to verify (ranked by the proxy, ruling R28b) and their key records (looked up
+by the proxy: the workers never do DNS, ruling R33), and collects each result as the worker
+reports it. A job has a hard deadline: a worker still busy then is killed (the results it reported
 count, the rest are ``temperror``) and replaced, so the pool never shrinks.
 
 Memory: each busy worker holds one message (at most ``max_message_size``) plus a few MiB
@@ -26,12 +27,12 @@ import os
 import queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from multiprocessing.connection import Connection
 from typing import BinaryIO, Protocol
 
-from asspng.auth.dkim import signature_order
-from asspng.auth.dkim_worker import DnsTable, process_main
+from asspng.auth.dkim import KeyTable
+from asspng.auth.dkim_worker import process_main
 from asspng.auth.results import DkimSignature
 from asspng.checks.base import WAIT_MARGIN_S, wait_budget
 from asspng.checks.pool import CheckPool, PoolBusy
@@ -74,10 +75,10 @@ def _fork_server() -> multiprocessing.context.ForkServerContext:
 class ProcessWorker:
     """A worker process, forked by multiprocessing's fork server."""
 
-    def __init__(self, dns_table: DnsTable | None) -> None:
+    def __init__(self) -> None:
         context = _fork_server()
         self.conn, child = context.Pipe(duplex=True)
-        self._process = context.Process(target=process_main, args=(child, dns_table),
+        self._process = context.Process(target=process_main, args=(child,),
                                         name="asspng-dkim", daemon=True)
         try:
             self._process.start()
@@ -121,7 +122,10 @@ class ProcessWorker:
                 self._process.close()
 
 
-WorkerFactory = Callable[[DnsTable | None], Worker]
+WorkerFactory = Callable[[], Worker]
+
+# The signatures of a job: (index of the field, d=, s=) in the order to verify them.
+JobSignatures = Sequence[tuple[int, str, str]]
 
 
 class _MessageUnreadable(Exception):
@@ -189,10 +193,11 @@ class _Slot:
         if worker is not None:
             worker.stop(STOP_WAIT_S)
 
-    def run(self, reader: BinaryIO, max_signatures: int, max_body_variants: int,
-            timeout_s: float, priority: Callable[[str], int] | None, end: float,
+    def run(self, reader: BinaryIO, signatures: JobSignatures, keys: KeyTable,
+            max_body_variants: int, timeout_s: float, end: float,
             progress: list[DkimSignature]) -> list[DkimSignature] | None:
-        """One job on this slot's worker (see ``DkimPool.verify``)."""
+        """One job on this slot's worker (see ``DkimPool.verify``); ``progress`` holds a
+        ``temperror`` per signature, replaced as the worker reports results."""
         try:
             size = _message_size(reader)
         except (OSError, ValueError):
@@ -211,35 +216,29 @@ class _Slot:
         timer = threading.Timer(max(0.0, end + KILL_GRACE_S - time.monotonic()), kill)
         timer.daemon = True
         timer.start()
-        seen = False
         try:
             conn = worker.conn
-            conn.send(("job", size, max_body_variants, float(timeout_s), float(end)))
+            conn.send(("job", size, max_body_variants, float(timeout_s), float(end),
+                       [index for index, _, _ in signatures], dict(keys)))
             _send_message(conn, reader, size)
-            kind, found = conn.recv()
-            if kind != "tags":
-                raise EOFError
-            tags: list[tuple[str, str]] = [(str(d), str(s)) for d, s in found]
-            order = signature_order(tags, priority, max_signatures)
-            conn.send(("order", order))
-            # one extend of a ready list: the event loop reading ``progress`` sees all or none
-            progress.extend([DkimSignature(*tags[idx], "temperror") for idx in order])
-            seen = True
             while True:
                 report = conn.recv()
                 if report[0] == "done":
                     return list(progress)
                 _, pos, result = report
-                domain, selector = tags[order[pos]]
+                _, domain, selector = signatures[pos]
                 progress[pos] = DkimSignature(domain, selector, str(result))
+        except _MessageUnreadable:
+            self.discard(worker)
+            return None
         except Exception as exc:
             if killed.is_set():
                 _log.info("a DKIM worker process overran its job's deadline and was replaced")
-            elif not isinstance(exc, _MessageUnreadable) and not self._pool.closed:
+            elif not self._pool.closed:
                 _log.warning("a DKIM worker process failed (%s) and was replaced",
                              type(exc).__name__)
             self.discard(worker)
-            return list(progress) if seen else None
+            return list(progress)
         finally:
             timer.cancel()
 
@@ -247,19 +246,15 @@ class _Slot:
 class DkimPool:
     """``processes`` DKIM worker processes behind a bounded queue (see the module text).
 
-    ``dns_table`` is for tests only: a static table of key records the workers answer key
-    lookups from (``asspng.auth.dkim_worker.DnsTable``); production passes none and the
-    workers use the real resolver. ``worker`` makes the workers (tests: in-process ones).
-    ``on_overflow`` hears of every job refused because the pool and its queue are full."""
+    ``worker`` makes the workers (tests: in-process ones). ``on_overflow`` hears of every
+    job refused because the pool and its queue are full."""
 
     def __init__(self, processes: int, queue_size: int, *,
                  on_overflow: Callable[[], None] = lambda: None,
-                 dns_table: DnsTable | None = None,
                  worker: WorkerFactory = ProcessWorker) -> None:
         processes = max(1, processes)
         self.closed = False
         self._factory = worker
-        self._dns_table = dns_table
         self._drivers = CheckPool(processes, queue_size, on_overflow, name="asspng-dkim")
         self._slots = [_Slot(self) for _ in range(processes)]
         self._idle: queue.SimpleQueue[_Slot] = queue.SimpleQueue()
@@ -267,7 +262,7 @@ class DkimPool:
             self._idle.put(slot)
 
     def new_worker(self) -> Worker:
-        return self._factory(self._dns_table)
+        return self._factory()
 
     def start(self) -> None:
         """Start every worker; raises when one cannot start."""
@@ -292,47 +287,53 @@ class DkimPool:
             slot.stop()
         self._drivers.close()
 
-    def _job(self, reader: BinaryIO, max_signatures: int, max_body_variants: int,
-             timeout_s: float, priority: Callable[[str], int] | None, end: float,
-             progress: list[DkimSignature]) -> list[DkimSignature] | None:
+    def _job(self, reader: BinaryIO, signatures: JobSignatures, keys: KeyTable,
+             max_body_variants: int, timeout_s: float, end: float,
+             progress: list[DkimSignature], begun: threading.Event
+             ) -> list[DkimSignature] | None:
         """A driver thread's job: there is a driver thread per slot, so one is idle."""
         try:
             if self.closed or time.monotonic() >= end:
                 return None  # it waited past its deadline: not evaluated
+            begun.set()
             slot = self._idle.get_nowait()
             try:
-                return slot.run(reader, max_signatures, max_body_variants, timeout_s,
-                                priority, end, progress)
+                return slot.run(reader, signatures, keys, max_body_variants, timeout_s, end,
+                                progress)
             finally:
                 self._idle.put(slot)
         finally:
             reader.close()
 
-    async def verify(self, reader: BinaryIO, *, max_signatures: int, max_body_variants: int,
-                     timeout_s: float, priority: Callable[[str], int] | None = None,
+    async def verify(self, reader: BinaryIO, *, signatures: JobSignatures, keys: KeyTable,
+                     max_body_variants: int, timeout_s: float,
                      deadline: float | None = None) -> list[DkimSignature] | None:
-        """Verify the message of ``reader`` (opened on the event loop; the pool reads it
-        and closes it) as ``asspng.auth.dkim.verify_dkim`` does, in a worker process.
+        """Verify the ``signatures`` of the message of ``reader`` (opened on the event loop;
+        the pool reads it and closes it) in a worker process, with the key records
+        ``keys`` the proxy looked up (ruling R33). ``signatures`` are ``(index, d=, s=)`` in
+        the order to verify them (``asspng.auth.dkim.header_signatures``, ranked and capped).
 
         The job's ``deadline`` (``time.monotonic``) is by default ``timeout_s`` less two
         margins from now; the wait for it ends a margin after it, so one margin before
-        ``timeout_s`` (re-review M1). When the wait ends first, the results found so far
-        count and the rest are ``temperror``. ``None`` (not evaluated) only when the pool
-        and its queue are full, the job never got far enough to see the signatures, or the
-        message cannot be read."""
+        ``timeout_s`` (re-review M1). One result per signature: those not verified when the
+        job or the wait ends are ``temperror``. ``None`` (not evaluated) only when the pool
+        and its queue are full, the job did not start before its deadline, or the message
+        cannot be read."""
         end = (time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
                if deadline is None else deadline)
-        progress: list[DkimSignature] = []
+        progress = [DkimSignature(domain, selector, "temperror")
+                    for _, domain, selector in signatures]
+        begun = threading.Event()
         try:
             return await self._drivers.run(
-                self._job, reader, max_signatures, max_body_variants, timeout_s, priority,
-                end, progress, timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()))
+                self._job, reader, signatures, keys, max_body_variants, timeout_s, end,
+                progress, begun, timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()))
         except PoolBusy:
             reader.close()
             return None
         except asyncio.TimeoutError:
             reader.close()
-            return list(progress) if progress else None
+            return list(progress) if begun.is_set() else None
         except BaseException:
             reader.close()
             raise

@@ -118,8 +118,7 @@ class Env:
     async def start(self, write: bool = True) -> Application:
         if write:
             self.write()
-        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns(),
-                               dkim_dns={})
+        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
         await self.app.start()
         return self.app
 

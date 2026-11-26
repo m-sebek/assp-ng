@@ -7,7 +7,6 @@ import asyncio
 import time
 from collections.abc import Mapping, Sequence
 
-import dkim  # type: ignore[import-untyped]
 import spf  # type: ignore[import-untyped]
 
 from asspng.net.dns import PtrResult
@@ -20,13 +19,14 @@ def _key(name: str, rdtype: str) -> tuple[str, str]:
 
 
 class FakeDns(Dns):
-    """Answers from a table; unknown names are NXDOMAIN. Every query waits ``delay_s`` first.
+    """Answers from a table; unknown names are NXDOMAIN. Every query waits ``delay_s`` first,
+    a query for a name in ``delays`` (lower case, no final dot) that many seconds instead (a
+    name server that never answers: a large value).
 
-    pyspf and the DKIM key lookup resolve synchronously in the check pool, through their own
-    hooks: ``spf_lookup`` (for ``spf.DNSLookup``) and ``dkim_txt`` (for
-    ``asspng.auth.dkim.txt_lookup``) answer them from the same table, so one ``FakeDns``
-    serves every check. Like a real
-    resolver they wait at most their ``timeout``: a ``delay_s`` above it is a DNS timeout.
+    pyspf resolves synchronously in the check pool, through its own hook: ``spf_lookup`` (for
+    ``spf.DNSLookup``) answers from the same table, so one ``FakeDns`` serves every check (the
+    DKIM key lookups go through ``query``, ruling R33). Like a real resolver it waits at most
+    its ``timeout``: a delay above it is a DNS timeout.
     """
 
     def __init__(
@@ -38,15 +38,20 @@ class FakeDns(Dns):
             _key(n, t): v for (n, t), v in records.items()
         }
         self.delay_s = delay_s
+        self.delays: dict[str, float] = {}
         self.calls: list[tuple[str, str]] = []
+
+    def _delay(self, name: str) -> float:
+        return self.delays.get(name.rstrip(".").lower(), self.delay_s)
 
     def set(self, name: str, rdtype: str, answer: Answer | Sequence[str]) -> None:
         self._records[_key(name, rdtype)] = answer
 
     async def query(self, name: str, rdtype: str) -> Answer:
         self.calls.append((name, rdtype))
-        if self.delay_s:
-            await asyncio.sleep(self.delay_s)
+        delay = self._delay(name)
+        if delay:
+            await asyncio.sleep(delay)
         return self._answer(name, rdtype)
 
     def _answer(self, name: str, rdtype: str) -> Answer:
@@ -58,11 +63,12 @@ class FakeDns(Dns):
         return Answer("ok", tuple(found))
 
     def _blocking(self, name: str, rdtype: str, timeout: float) -> Answer | None:
-        """The answer for a blocking resolver; None when ``delay_s`` exceeds ``timeout``."""
+        """The answer for a blocking resolver; None when the delay exceeds ``timeout``."""
         self.calls.append((name, rdtype))
-        if self.delay_s:
-            time.sleep(min(self.delay_s, timeout))
-            if self.delay_s > timeout:
+        delay = self._delay(name)
+        if delay:
+            time.sleep(min(delay, timeout))
+            if delay > timeout:
                 return None
         return self._answer(name, rdtype)
 
@@ -83,14 +89,6 @@ class FakeDns(Dns):
             else:  # A, AAAA, PTR
                 found.append(((name, qtype), value))
         return found
-
-    def dkim_txt(self, name: bytes, timeout: float = 5) -> bytes | None:
-        """``asspng.auth.dkim.txt_lookup``: the first TXT value of ``name``, None without one; a
-        timeout or an ``error`` answer raises ``dkim.DnsTimeoutError``."""
-        answer = self._blocking(name.decode("ascii", "replace"), "TXT", timeout)
-        if answer is None or answer.status == "error":
-            raise dkim.DnsTimeoutError("DNS timeout" if answer is None else "DNS error")
-        return answer.values[0].encode("utf-8") if answer.values else None
 
 
 class FakePtrResolver:

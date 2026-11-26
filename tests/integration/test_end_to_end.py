@@ -556,8 +556,7 @@ async def test_sigterm_during_start_stops_cleanly(env: Env,
     """C3: the handlers are installed first; a stop signal cancels the start."""
     slow = SlowStart(monkeypatch)
     env.write()
-    app = Application(env.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns(),
-                      dkim_dns={})
+    app = Application(env.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
     env.app = app
     starting = asyncio.create_task(app.start())
     await asyncio.wait_for(slow.reached.wait(), 5)
@@ -574,8 +573,7 @@ async def test_sighup_during_start_reloads_once_serving(env: Env,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     slow = SlowStart(monkeypatch)
     env.write()
-    app = Application(env.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns(),
-                      dkim_dns={})
+    app = Application(env.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
     env.app = app
     starting = asyncio.create_task(app.start())
     await asyncio.wait_for(slow.reached.wait(), 5)
@@ -594,8 +592,7 @@ async def test_sighup_during_start_reloads_once_serving(env: Env,
 async def test_missing_default_toml_refuses_start(env: Env) -> None:
     env.write()
     (env.etc / "default.toml").unlink()
-    app = Application(env.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns(),
-                      dkim_dns={})
+    app = Application(env.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
     with pytest.raises(ConfigError) as info:
         await app.start()
     assert any("default.toml" in error and "assp-ng config init" in error
@@ -609,7 +606,7 @@ async def test_start_guards(env: Env) -> None:
     env.write()
     wrong_name = env.etc / "proxy.toml"
     (env.etc / "assp-ng.toml").rename(wrong_name)
-    app = Application(wrong_name, dns=FakeDns(), dkim_dns={})
+    app = Application(wrong_name, dns=FakeDns())
     with pytest.raises(RuntimeError, match="not been started"):
         app.config
     assert await app.reload() is False  # nothing to reload yet

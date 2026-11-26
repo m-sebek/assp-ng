@@ -18,7 +18,6 @@ from typing import Any, cast
 import pytest
 import spf  # type: ignore[import-untyped]
 
-import asspng.auth.dkim
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import Check, CheckContext
@@ -285,9 +284,9 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     ``tls`` store's context) and any ``SessionDeps`` field (``resolver``, ``tls``,
     ``domains``, ``backend_factory``...).
     Without ``services`` the checks get ``dns`` (default: a ``FakeDns`` without records, so
-    every name is NXDOMAIN), which also answers pyspf and dkimpy, a check pool of
-    ``pool.threads`` and ``pool.queue``, ``dkim`` or a DKIM pool of two thread workers (whose
-    key lookups ``dns`` answers too), the system's public suffix list, the ``domains`` and
+    every name is NXDOMAIN), which also answers pyspf and the DKIM key lookups, a check pool
+    of ``pool.threads`` and ``pool.queue``, ``dkim`` or a DKIM pool of two thread workers,
+    the system's public suffix list, the ``domains`` and
     the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health events to
     ``Proxy.health``.
     """
@@ -343,9 +342,9 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
                              on_overflow=lambda: health.record("pool_overflow"))
             pools.append(pool)
             dns = dns or FakeDns()
-            # pyspf and dkimpy resolve through their own hooks: give them the same records
+            # pyspf resolves through its own hook: give it the same records (the DKIM key
+            # lookups use the checks' resolver, ruling R33)
             monkeypatch.setattr(spf, "DNSLookup", dns.spf_lookup)
-            monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", dns.dkim_txt)
             dkim = dkim or thread_pool(2, cast(int, snap.system["pool.queue"]),
                                        on_overflow=lambda: health.record("dkim_pool_overflow"))
             dkim_pools.append(dkim)

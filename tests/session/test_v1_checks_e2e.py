@@ -18,10 +18,10 @@ import shutil
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
+from typing import Any
 
 import dkim  # type: ignore[import-untyped]
 import dkim.canonicalization  # type: ignore[import-untyped]
-import dns.exception
 import pytest
 
 import asspng
@@ -285,17 +285,12 @@ SLOW = "slow.attacker.example"  # a domain whose name servers never answer key l
 
 
 def slow_signatures(monkeypatch: pytest.MonkeyPatch, proxy: Proxy) -> None:
-    """Key lookups under ``SLOW`` hang until their lifetime ends, as dnspython's would; the
-    others keep the fake DNS of the proxy."""
+    """Key lookups under ``SLOW`` never answer; the others keep the fake DNS of the proxy
+    (the DKIM key lookups are the proxy's own, ruling R33)."""
     fake = proxy.deps.services.dns
     assert isinstance(fake, FakeDns)
-
-    def lookup(name: bytes, timeout: float = 5) -> bytes | None:
-        if SLOW.encode() in name:
-            time.sleep(timeout)
-            raise dns.exception.Timeout()
-        return fake.dkim_txt(name, timeout)
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lookup)
+    for selector in ("a", "b"):
+        fake.delays[f"{selector}._domainkey.{SLOW}"] = 3600.0
 
 
 def signed_by_slow(message: bytes, forged_by: str | None = None) -> bytes:
@@ -489,7 +484,7 @@ async def test_a_50_mib_message_is_verified_without_stalling_other_sessions(
     message in a thread of the proxy. In a worker process it does not: B's EHLO is answered
     at once while A's message is checked, and A's signature passes."""
     _, txt = bank_key()
-    pool = process_pool({f"{SELECTOR}._domainkey.{OTHER}": txt})
+    pool = process_pool()
     dns = FakeDns({**records(), (f"{SELECTOR}._domainkey.{OTHER}", "TXT"): [txt.decode()]})
     proxy = await start(OTHER_PEER, dns=dns, dkim=pool)
     proxy.fake.replies["DATA"] = QUEUED  # type: ignore[attr-defined]  # no 50 MiB copy
@@ -544,8 +539,7 @@ async def test_forged_local_signatures_cannot_cut_the_evidence(
     are hashed; the other signatures are permerror."""
     layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
     _, txt = bank_key()
-    pool = process_pool({f"{OURS}._domainkey.{LOCAL}": txt,
-                         f"{SELECTOR}._domainkey.{BANK}": txt})
+    pool = process_pool()
     dns = FakeDns({**records(), (f"{OURS}._domainkey.{LOCAL}", "TXT"): [txt.decode()]})
     proxy = await start(OTHER_PEER, dns=dns, dkim=pool,
                         config={"checks.dkim.max_signatures": 8},
@@ -578,13 +572,12 @@ async def test_dmarc_waits_for_a_slow_dkim_result(
     job that takes longer than DMARC's budget still gives DMARC its evidence."""
     layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
     proxy = await start(OTHER_PEER)
-    fake = proxy.deps.services.dns
-    assert isinstance(fake, FakeDns)
+    real = asspng.auth.dkim._verify_one
 
-    def slow(name: bytes, timeout: float = 5) -> bytes | None:
-        time.sleep(3.3)  # longer than DMARC's budget, within DKIM's
-        return fake.dkim_txt(name, timeout)
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", slow)
+    def slow(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
+        time.sleep(3.3)  # longer than DMARC's budget, within DKIM's (a thread worker)
+        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
+    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", slow)
     helo, sender = f"mx.{OTHER}", f"service@{BANK}"
     await greylist_round(proxy, fake_clock, helo, sender)
     message = forged_signature(BANK, selector=SELECTOR) + plain(sender)

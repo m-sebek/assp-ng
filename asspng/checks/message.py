@@ -18,9 +18,10 @@ from typing import TYPE_CHECKING, BinaryIO
 
 
 from asspng.checks.base import wait_budget
+from asspng.smtp.headers import split_header
 
 if TYPE_CHECKING:
-    from asspng.checks.base import CheckContext
+    from asspng.checks.base import CheckContext, TransactionInfo
 
 PARSE_TIMEOUT_S = 1.0
 _UNFOLD = re.compile(r"\r?\n[ \t]+")
@@ -167,6 +168,23 @@ def normalize_subject(subject: str) -> str:
         text = text[prefixes.end():].lstrip()
     text = _DIGITS.sub("#", text[:_SUBJECT_KEY_CHARS].lower())
     return _SPACE.sub(" ", text).strip()
+
+
+HEADER_BLOCK_BYTES = 256 * 1024  # the session's header limit (asspng.proxy.session_data)
+
+
+def header_block(txn: TransactionInfo) -> bytes:
+    """The transaction's header block: the one the session read at the end of DATA, or else
+    (a check run without a session) read from the buffered message. Message content: never
+    logged."""
+    if txn.header or txn.message is None:
+        return txn.header
+    try:
+        head = txn.message.read_head(HEADER_BLOCK_BYTES)
+    except (OSError, ValueError):
+        return b""
+    txn.header = split_header(head)[0]
+    return txn.header
 
 
 async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:

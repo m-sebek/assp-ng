@@ -165,6 +165,7 @@ async def _process(session: Session, txn: TransactionInfo, buffer: MessageBuffer
         await _refuse(session, txn, "rejected", R_HEADER_TOO_LARGE, sink.size)
         return
     txn.message = buffer
+    txn.header = header  # read by the checks on the event loop (DKIM signatures, ruling R33)
     if session._info.relay:  # the HEADER lookups are for the originating address (spec 5.4)
         _note_origin(session, txn, header)
     session._deps.engine.prefetch(Phase.HEADER, session._check_context())

@@ -23,17 +23,20 @@ from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase
 from asspng.checks.pool import CheckPool
 from asspng.checks.sender import sender_domains
 from asspng.domains.index import DomainEntry, DomainIndex
+from asspng.net.lookup import Answer
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
 from tests.support.dkim_keys import rsa_key, sign
-from tests.support.dkim_workers import thread_pool
+from tests.support.dkim_workers import thread_pool, verify_message
+from tests.support.fake_dns import FakeDns
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
 
 MSG = (b"From: a@example.com\r\nTo: b@example.net\r\nSubject: hi\r\n"
        b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nHello world\r\n")
 PRIV, TXT = rsa_key(2048)
 PSL = PublicSuffixList.parse("com\nnet\norg\nexample\n")
+SIGNED = sign(MSG, "example.com", "sel", PRIV)
 
 
 @pytest.fixture
@@ -70,7 +73,27 @@ def env(etc_dir: Path, clock: FakeClock, pool: CheckPool, tmp_path: Path, messag
 
 
 def key_dns(monkeypatch: pytest.MonkeyPatch, txt: bytes | None = TXT) -> None:
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lambda name, timeout=5: txt)
+    """Every DKIM key name answers ``txt`` (None: NXDOMAIN) through the check's resolver."""
+    real = FakeDns._answer
+
+    def answer(self: FakeDns, name: str, rdtype: str) -> Answer:
+        if rdtype == "TXT" and "._domainkey." in name:
+            return Answer("ok", (txt.decode(),)) if txt is not None else Answer("nxdomain")
+        return real(self, name, rdtype)
+    monkeypatch.setattr(FakeDns, "_answer", answer)
+
+
+def held(monkeypatch: pytest.MonkeyPatch, marker: bytes, release: threading.Event) -> None:
+    """In thread workers, verifying a signature whose field holds ``marker`` waits for
+    ``release`` (as a long body hash would)."""
+    real = asspng.auth.dkim._verify_one
+
+    def wait(d: Any, idx: int, dnsfunc: Any, deadline: float) -> str:
+        sigs = [value for name, value in d.headers if name.lower() == b"dkim-signature"]
+        if marker in sigs[idx]:
+            release.wait(5)
+        return real(d, idx, dnsfunc, deadline)  # type: ignore[no-any-return]
+    monkeypatch.setattr(asspng.auth.dkim, "_verify_one", wait)
 
 
 async def run(e: DnsblEnv) -> CheckResult:
@@ -157,17 +180,14 @@ async def test_reader_is_private_and_closed(
 async def test_pool_busy_is_neutral_and_closes_reader(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
     release = threading.Event()
-
-    def blocked(name: bytes, timeout: float = 5) -> bytes:
-        release.wait(5)
-        return TXT
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", blocked)
+    held(monkeypatch, b"s=blocker;", release)
     busy = thread_pool(1, 0)
     DKIM_POOLS.append(busy)
-    first = asyncio.ensure_future(busy.verify(
-        io.BytesIO(sign(MSG, "example.com", "s", PRIV)), max_signatures=5,
-        max_body_variants=2, timeout_s=10.0))
+    first = asyncio.ensure_future(verify_message(
+        busy, sign(MSG, "example.com", "blocker", PRIV),
+        {"blocker._domainkey.example.com": TXT}, timeout_s=10.0))
     await asyncio.sleep(0.05)
     try:
         e, buf = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
@@ -188,20 +208,13 @@ async def test_timeout_is_neutral_but_evaluated(etc_dir: Path, fake_clock: FakeC
                                                 monkeypatch: pytest.MonkeyPatch) -> None:
     """A job out of time records its signatures as temperror (neutral, ruling R27); since
     re-review N1 it never leaves the result unset, which DMARC would read as no evidence."""
-    release = threading.Event()
-
-    def slow(name: bytes, timeout: float = 5) -> bytes:
-        release.wait(2)
-        return TXT
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", slow)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
                **{"checks.dkim.timeout_ms": 300})
-    try:
-        assert await run(e) == NEUTRAL
-        assert e.txn.auth.dkim == [DkimSignature("example.com", "s", "temperror")]
-        assert e.txn.log["dkim"] == "temperror"
-    finally:
-        release.set()
+    e.dns.set("s._domainkey.example.com", "TXT", [TXT.decode()])
+    e.dns.delays["s._domainkey.example.com"] = 2.0
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dkim == [DkimSignature("example.com", "s", "temperror")]
+    assert e.txn.log["dkim"] == "temperror"
 
 
 async def test_nothing_prefetched_is_neutral(etc_dir: Path, fake_clock: FakeClock,
@@ -214,11 +227,10 @@ async def test_temperror_only_is_neutral(etc_dir: Path, fake_clock: FakeClock, p
                                          tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Ruling R27: our resolver's trouble with every key scores nothing (no message or IP
     score), but the signatures stay recorded for DMARC and the header."""
-    def unreachable(name: bytes, timeout: float = 5) -> bytes:
-        raise OSError("resolver unreachable")
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", unreachable)
     signed = sign(sign(MSG, "example.com", "a", PRIV), "example.org", "b", PRIV)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+    for name in ("a._domainkey.example.com", "b._domainkey.example.org"):
+        e.dns.set(name, "TXT", Answer("error"))  # our resolver's trouble
     assert await run(e) == NEUTRAL
     assert [s.result for s in e.txn.auth.dkim or []] == ["temperror", "temperror"]
     assert e.txn.log["dkim"] == "temperror"
@@ -227,13 +239,10 @@ async def test_temperror_only_is_neutral(etc_dir: Path, fake_clock: FakeClock, p
 async def test_temperror_with_a_failing_signature_still_fails(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    def lookup(name: bytes, timeout: float = 5) -> bytes:
-        if name.startswith(b"down."):
-            raise OSError("resolver unreachable")
-        return TXT
-    monkeypatch.setattr(asspng.auth.dkim, "txt_lookup", lookup)
     signed = sign(sign(MSG, "example.com", "down", PRIV), "example.com", "up", PRIV)
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed.replace(b"Hello", b"Jello"))
+    e.dns.set("down._domainkey.example.com", "TXT", Answer("error"))
+    e.dns.set("up._domainkey.example.com", "TXT", [TXT.decode()])
     r = await run(e)
     assert r.hit and (r.msg_score, r.ip_score) == (5, 0)
     assert sorted(s.result for s in e.txn.auth.dkim or []) == ["fail", "temperror"]
@@ -241,9 +250,11 @@ async def test_temperror_with_a_failing_signature_still_fails(
 
 
 async def test_unreadable_message_is_not_evaluated(
-        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """A read error is "not evaluated" (None), never "no signatures" ([]): DMARC and
     local_spoof must not take it as definitive."""
+    key_dns(monkeypatch)
     e, buf = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV))
 
     class Broken(io.BytesIO):
@@ -293,7 +304,8 @@ async def test_the_job_ends_two_margins_before_the_budget(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Re-review M1: the job's deadline is two margins, and the wait for it one margin,
     before the check's budget (as the regex checks do), so its results beat the engine."""
-    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG, **{"checks.dkim.timeout_ms": 1000})
+    key_dns(monkeypatch)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, SIGNED, **{"checks.dkim.timeout_ms": 1000})
     spy = Spy()
     assert e.ctx.services is not None
     monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
@@ -309,7 +321,11 @@ async def test_the_job_ends_two_margins_before_the_budget(
 async def test_the_limits_come_from_the_settings(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG)
+    key_dns(monkeypatch)
+    signed = MSG
+    for n in range(5):
+        signed = sign(signed, "example.com", f"s{n}", PRIV)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
     e.ctx.config = dataclasses.replace(e.ctx.config, system={
         **e.ctx.config.system, "checks.dkim.max_signatures": 3,
         "checks.dkim.max_body_variants": 4})
@@ -318,7 +334,7 @@ async def test_the_limits_come_from_the_settings(
     monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
     await run(e)
     [call] = spy.calls
-    assert (call["max_signatures"], call["max_body_variants"]) == (3, 4)
+    assert (len(call["signatures"]), call["max_body_variants"]) == (3, 4)
 
 
 async def test_the_parse_wait_is_bounded_by_half_the_budget(
@@ -333,7 +349,8 @@ async def test_the_parse_wait_is_bounded_by_half_the_budget(
         await asyncio.sleep(5)
         raise AssertionError("not reached")
     monkeypatch.setattr(authchecks, "parsed", slow_parse)
-    e, _ = env(etc_dir, fake_clock, pool, tmp_path, MSG, **{"checks.dkim.timeout_ms": 1000})
+    key_dns(monkeypatch)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, SIGNED, **{"checks.dkim.timeout_ms": 1000})
     spy = Spy()
     assert e.ctx.services is not None
     monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)

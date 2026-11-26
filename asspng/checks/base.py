@@ -156,6 +156,7 @@ class TransactionInfo:
     origin_ip: IPAddress | None = None
     origin_net: str = ""
     parsed: ParsedMessage | None = None
+    header: bytes = b""  # the message's header block, once it is buffered (HEADER phase)
 
 
 @dataclass

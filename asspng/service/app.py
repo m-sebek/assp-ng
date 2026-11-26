@@ -20,7 +20,7 @@ import logging
 import signal
 import sys
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -104,9 +104,8 @@ class Application:
     ``wait_closed()`` returns once it has stopped.
 
     ``backend_factory``, ``resolver`` and ``dns`` replace the SMTP backend, the PTR resolver and
-    the checks' DNS resolver (tests: no test may query real DNS); ``dkim_dns`` is a static
-    table of DKIM key records the DKIM worker processes answer their key lookups from
-    (tests only, see ``asspng.auth.dkim_worker.DnsTable``).
+    the checks' DNS resolver (tests: no test may query real DNS; the DKIM key lookups use it
+    too, the DKIM worker processes do no DNS).
     ``clock`` returns wall-clock seconds.
     """
 
@@ -143,11 +142,9 @@ class Application:
         backend_factory: Callable[[ListenerConfig], Backend] | None = None,
         resolver: PtrResolver | None = None,
         dns: Dns | None = None,
-        dkim_dns: Mapping[str, bytes | float] | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._config_path = config_path
-        self._dkim_dns = dkim_dns
         self._backend_factory = backend_factory
         self._resolver_override = resolver
         self._dns_override = dns
@@ -354,8 +351,7 @@ class Application:
         self._stack.callback(self._pool.close)
         self._dkim = DkimPool(config_int(config, "checks.dkim.processes"),
                               config_int(config, "pool.queue"),
-                              on_overflow=lambda: health.record("dkim_pool_overflow"),
-                              dns_table=self._dkim_dns)
+                              on_overflow=lambda: health.record("dkim_pool_overflow"))
         self._stack.callback(self._dkim.close)
         self._dkim.start()
         self._psl = PublicSuffixList.load()
