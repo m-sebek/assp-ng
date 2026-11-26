@@ -323,13 +323,21 @@ another counts as invalid.
 DKIM runs in separate worker processes, not in the proxy process: `checks.dkim.processes`
 (default: the number of CPUs, at most 4). They start and stop with the service; a changed
 count takes effect at the next restart. Plan the memory for them: each busy worker holds one
-message of up to `max_message_size` (default 50 MiB) plus a few MiB, about 100 MiB with the
-defaults (about 30 MiB idle), so the workers need up to `checks.dkim.processes` x
-(`max_message_size` + 50 MiB) at once. The packaged unit limits the whole service, workers
-included, with `MemoryHigh=384M` and `MemoryMax=512M`: with four workers busy on 50 MiB
-messages next to the proxy's own message buffers (`buffer.memory_total`, 128 MiB) that is
-tight. Raise both limits by that amount with `systemctl edit assp-ng-proxy`, or lower
-`checks.dkim.processes` or `max_message_size`.
+message of up to `max_message_size` (default 50 MiB) plus a few MiB, about 100 MiB at its
+peak with the defaults (about 30 MiB idle).
+
+The packaged unit limits the whole service, workers included, with `MemoryHigh=768M` and
+`MemoryMax=1G`. They are sized as
+
+    proxy plateau + checks.dkim.processes x about 100 MiB peak per worker
+
+The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
+refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) count
+in it. With four workers that is 360 + 4 x 100 = 760 MiB, the `MemoryHigh` value; `MemoryMax`
+leaves room above it before the kernel kills anything. A worker's peak grows with
+`max_message_size` (about `max_message_size` + 50 MiB). If you raise `max_message_size`,
+`memory.soft_limit_mb` or `checks.dkim.processes`, raise both limits by the same amount with
+`systemctl edit assp-ng-proxy`; on a small host lower `checks.dkim.processes` instead.
 
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).

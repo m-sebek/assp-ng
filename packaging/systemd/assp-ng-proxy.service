@@ -38,8 +38,8 @@ RuntimeDirectoryPreserve=restart
 RuntimeDirectoryMode=0750
 StateDirectoryMode=0750
 LogsDirectoryMode=0750
-MemoryHigh=384M
-MemoryMax=512M
+MemoryHigh=768M
+MemoryMax=1G
 LimitNOFILE=65536
 
 [Install]

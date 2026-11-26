@@ -41,8 +41,13 @@ The spec sets no throughput target. It sets these memory figures (8.2, 8.7):
 |---|---|
 | Concurrent sessions in the test | 500 |
 | `memory.soft_limit_mb` (new connections get `421 4.3.0` above it) | 360 MB |
-| systemd `MemoryHigh` | 384 MB |
-| systemd `MemoryMax` | 512 MB |
+| systemd `MemoryHigh` | 768 MB |
+| systemd `MemoryMax` | 1 GB |
+
+The spec's 384 MB and 512 MB covered the proxy process alone. Since DKIM runs in worker
+processes in the same unit (subproject 2a, ruling R31), the unit's limits are the proxy
+plateau plus `checks.dkim.processes` x about 100 MiB (ruling R32, see
+[installation](installation.md)); the proxy process's own figures above are unchanged.
 
 The peak RSS with 500 concurrent sessions must stay below the soft limit, and the RSS after the
 idle wait of the last round must not be higher than after the first round, beyond a few MiB of
