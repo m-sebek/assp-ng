@@ -140,6 +140,19 @@ def sender_domains(ctx: CheckContext, from_addresses: Sequence[str]) -> list[str
     return with_envelope(ctx, author_domains(from_addresses))
 
 
+def local_sender_domains(ctx: CheckContext, services: CheckServices) -> tuple[str, ...]:
+    """The local domains among the envelope sender domain and the author domains, in that
+    order, computed once per transaction: the DKIM ranking and ``local_spoof`` share them
+    (one ``is_local`` per author on the event loop, ruling R35)."""
+    txn = ctx.txn
+    assert txn is not None
+    if txn.local_domains is None:
+        index = services.domains()
+        txn.local_domains = tuple(domain for domain in with_envelope(ctx, authors_domains(txn))
+                                  if index.is_local(domain))
+    return txn.local_domains
+
+
 def with_envelope(ctx: CheckContext, from_domains: Sequence[str]) -> list[str]:
     """The normalised envelope sender domain (first) and the normalised ``from_domains``,
     each once."""
@@ -171,12 +184,9 @@ class LocalSpoofCheck:
         if services is None or txn is None:
             return NEUTRAL
         envelope = _domain(ctx)
-        index = services.domains()
         missing: list[str] = []
         # the authors come from the header block on the event loop (ruling R34)
-        for domain in with_envelope(ctx, authors_domains(txn)):
-            if not index.is_local(domain):
-                continue
+        for domain in local_sender_domains(ctx, services):
             status = self._status(ctx, services, domain, domain == envelope)
             if status == "forged":
                 return CheckResult(True, reason=f"unauthenticated local sender domain {domain}")

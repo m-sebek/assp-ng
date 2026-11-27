@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 _BAD_DOMAIN_CHARS = frozenset(' \t\r\n\0<>@",:;()\\')
@@ -37,11 +38,20 @@ class Address:
         return f"{self.local.lower()}@{normalize_domain(self.domain)}"
 
 
+# A name that is already normalised: lower-case ASCII letters, digits and hyphens in labels
+# of 1-63 characters, no trailing dot. normalize_domain returns it unchanged (Python's IDNA
+# codec leaves ASCII labels as they are), so it skips the codec: the checks normalise up to
+# tens of thousands of author domains of one message on the event loop (ruling R35).
+_NORMALISED = re.compile(r"(?:[a-z0-9-]{1,63}\.)*[a-z0-9-]{1,63}")
+
+
 def normalize_domain(domain: str) -> str:
     """Lowercase, convert labels to IDNA A-labels and drop a trailing dot.
 
     Address literals such as ``[192.0.2.1]`` are only lowercased.
     """
+    if len(domain) <= _MAX_DOMAIN and _NORMALISED.fullmatch(domain):
+        return domain
     domain = domain.lower()
     if domain.startswith("["):
         if not domain.endswith("]") or len(domain) < 3:

@@ -25,6 +25,12 @@ class PublicSuffixList:
         self._wildcards = wildcards  # rule minus the leading "*."
         self._exceptions = exceptions  # rule minus the leading "!"
         self._tlds = {r.rsplit(".", 1)[-1] for r in rules | wildcards | exceptions}
+        # Every suffix of every rule: a name's suffix outside this set cannot be extended to
+        # one that matches, so the search stops there (linear in the labels that matter).
+        self._stems: set[str] = set()
+        for rule in rules | wildcards | exceptions:
+            labels = rule.split(".")
+            self._stems.update(".".join(labels[i:]) for i in range(len(labels)))
 
     @classmethod
     def parse(cls, text: str) -> PublicSuffixList:
@@ -51,20 +57,27 @@ class PublicSuffixList:
         return cls.parse(path.read_text(encoding="utf-8"))
 
     def _suffix_len(self, labels: list[str]) -> int:
-        """Number of labels in the public suffix of the (non-empty) name."""
+        """Number of labels in the public suffix of the (non-empty) name: the longest
+        matching exception decides (its rule less one label), else the longest matching rule
+        or wildcard (``*.cand`` matches the name one label longer than ``cand``), else 1
+        (the implicit ``*`` rule). The suffixes are tried from the shortest and the search
+        stops at the first one no rule ends with."""
         n = len(labels)
         best = 1  # implicit "*" rule
-        for i in range(n):
-            cand = ".".join(labels[i:])
-            size = n - i
+        exception = 0
+        cand = ""
+        for size in range(1, n + 1):
+            label = labels[n - size]
+            cand = f"{label}.{cand}" if cand else label
+            if cand not in self._stems:
+                break
             if cand in self._exceptions:
-                return size - 1
+                exception = size
             if cand in self._rules:
                 best = max(best, size)
-            if i > 0 and cand in self._wildcards:
-                # "*.cand" matches the name one label longer
+            if size < n and cand in self._wildcards:
                 best = max(best, size + 1)
-        return best
+        return exception - 1 if exception else best
 
     def public_suffix(self, domain: str) -> str:
         labels = _labels(domain)

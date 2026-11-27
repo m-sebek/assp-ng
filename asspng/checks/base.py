@@ -188,6 +188,7 @@ class TransactionInfo:
     spf_ticket: Ticket | None = None  # the admission record of this transaction's SPF job
     authors: tuple[str, ...] | None = None  # the From: addresses (``message.authors``)
     author_domains: tuple[str, ...] | None = None  # their domains (``authors_domains``)
+    local_domains: tuple[str, ...] | None = None  # ``sender.local_sender_domains``
 
 
 @dataclass

@@ -24,7 +24,7 @@ from asspng.checks.lookups import Lookups
 from asspng.checks.message import authors_domains, header_block
 from asspng.checks.pool import Ticket
 from asspng.checks.relay import admission_net, ip_for
-from asspng.checks.sender import signer_covers, with_envelope
+from asspng.checks.sender import local_sender_domains
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer, Dns
 from asspng.smtp.replies import Reply
@@ -231,8 +231,9 @@ class DkimCheck:
             found = header_signatures(header_block(txn))  # on the event loop (R33)
             if not found:
                 return []
-            domains = authors_domains(txn)  # on the event loop, no parse to wait for (R34)
-            priority = _signature_priority(services, domains, with_envelope(ctx, domains))
+            # on the event loop, no parse to wait for (R34), linear (R35)
+            priority = _signature_priority(services, authors_domains(txn),
+                                           local_sender_domains(ctx, services))
             order = signature_order([(s.domain, s.selector) for s in found], priority, limit)
             chosen = [found[idx] for idx in order]
             keys = await _dkim_keys(lookups, services.dns, txn.number, chosen,
@@ -479,32 +480,55 @@ def _strictest(outcomes: Sequence[DmarcResult]) -> DmarcResult:
 
 
 def _signature_priority(services: CheckServices, authors: Sequence[str],
-                        domains: Sequence[str]) -> Callable[[str], int]:
+                        local: Sequence[str]) -> Callable[[str], int]:
     """The order in which DKIM verifies the signatures within its one deadline (ruling
     R28b), by ``d=``: 0 when it covers a local domain (a local domain itself, or a parent
-    of one of the message's local sender ``domains`` in the same organisational domain, as
+    of one of the message's ``local`` sender domains in the same organisational domain, as
     ``local_spoof`` reads it), 1 when it aligns (relaxed, as DMARC reads it) with any of the
     ``authors`` domains (ruling R34), 2 otherwise. The first two groups' keys live in our
-    own DNS and in the author domains', which a forger does not control."""
+    own DNS and in the author domains', which a forger does not control.
+
+    Linear on the event loop (ruling R35: a From: can name ten thousand authors, a header 64
+    signatures): one organisational domain per author, once and only when a signer is not
+    local; the covered names are the local domains and their parents within their
+    organisational domain (what ``signer_covers`` accepts), a set; a signer's rank is kept."""
     psl = services.psl
     index = services.domains()
-    local = [domain for domain in domains if index.is_local(domain)]
+    org_of: dict[str, str] = {}
 
-    def aligned(signer: str) -> bool:
-        org = psl.org_domain(signer)
-        if not org:
-            return False
-        # the organisational domain is the author's own or a parent of it: test only those
-        # (a From: can name thousands of domains, read on the event loop)
-        suffix = "." + org
-        return any((author == org or author.endswith(suffix)) and psl.org_domain(author) == org
-                   for author in authors)
+    def org_domain(name: str) -> str:
+        org = org_of.get(name)
+        if org is None:
+            org = org_of[name] = psl.org_domain(name)
+        return org
+
+    covered: set[str] = set()
+    for domain in local:
+        covered.add(domain)
+        org = org_domain(domain)
+        labels = domain.split(".")
+        for i in range(1, len(labels)):
+            parent = ".".join(labels[i:])
+            if parent != org and not parent.endswith("." + org):
+                break  # above the organisational domain: covers nothing (d=com)
+            covered.add(parent)
+    orgs: set[str] | None = None
+    ranks: dict[str, int] = {}
 
     def rank(signer: str) -> int:
-        if signer and (index.is_local(signer)
-                       or any(signer_covers(psl, signer, domain) for domain in local)):
-            return 0
-        if signer and aligned(signer):
-            return 1
-        return 2
+        nonlocal orgs
+        found = ranks.get(signer)
+        if found is not None:
+            return found
+        if not signer:
+            found = 2
+        elif index.is_local(signer) or signer.lower().rstrip(".") in covered:
+            found = 0
+        else:
+            if orgs is None:
+                orgs = {org_domain(author) for author in authors}
+            org = org_domain(signer)
+            found = 1 if org and org in orgs else 2
+        ranks[signer] = found
+        return found
     return rank

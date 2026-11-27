@@ -82,13 +82,14 @@ class DomainIndex:
             return False
         if name in self._exact:
             return True
-        if name.startswith("["):
+        if name.startswith("[") or not self._with_subdomains:
             return False
-        # Walk the parent labels: a.b.example.com -> b.example.com -> example.com -> com
-        labels = name.split(".")
-        for i in range(1, len(labels)):
-            if ".".join(labels[i:]) in self._with_subdomains:
+        # Walk the parents: a.b.example.com -> b.example.com -> example.com -> com
+        dot = name.find(".")
+        while dot != -1:
+            if name[dot + 1:] in self._with_subdomains:
                 return True
+            dot = name.find(".", dot + 1)
         return False
 
 

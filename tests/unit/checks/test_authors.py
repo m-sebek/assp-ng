@@ -123,16 +123,24 @@ def test_the_reader_is_linear_on_the_event_loop(shape: str) -> None:
     assert best < 0.1, (shape, best)  # also under the gate's coverage tracing
 
 
-def test_the_ascii_fast_path_normalises_as_normalize_domain() -> None:
+def test_the_fast_path_normalises_as_the_idna_codec() -> None:
+    """normalize_domain returns an already normalised ASCII name as it is (ruling R35: no
+    IDNA codec for tens of thousands of authors on the event loop). A trailing dot takes
+    the codec path, so both paths are compared."""
     from asspng.smtp.address import AddressError, normalize_domain
-    for raw in ("bank.example", "bank.example.", "a-b.c-d.example", "x" * 63 + ".example",
-                "x" * 64 + ".example", "a..b", ".a", "a.", "-a.example", "1.2.3.4",
-                ("a" * 60 + ".") * 5 + "example", "b\u00fccher.example"):
+    for raw in ("bank.example", "a-b.c-d.example", "x" * 63 + ".example", "x" * 64 + ".example",
+                "a..b", "-a.example", "1.2.3.4", "xn--bnk-qla.example.net",
+                ("a" * 60 + ".") * 5 + "example", ("a" * 60 + ".") * 4 + "e" * 9,
+                "b\u00fccher.example", "Bank.Example", "a_b.example"):
         try:
-            expected: tuple[str, ...] = (normalize_domain(raw),)
+            fast: str | None = normalize_domain(raw)
         except AddressError:
-            expected = ()
-        assert author_domains((f"x@{raw}",)) == tuple(d for d in expected if d), raw
+            fast = None
+        try:
+            codec: str | None = normalize_domain(raw + ".")
+        except AddressError:
+            codec = None
+        assert fast == codec, raw
 
 
 def _timed(header: bytes) -> float:

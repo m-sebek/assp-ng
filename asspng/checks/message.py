@@ -205,10 +205,6 @@ _STOP = r"\s<>()\[\]\",;:@\\"
 _CANDIDATE = re.compile(
     rf"(?:(?<![^{_STOP}])([^{_STOP}]*+)|)@([A-Za-z0-9][A-Za-z0-9.-]*)")
 _LOCAL_MAX = 64  # RFC 5321 4.5.3.1.1: a candidate keeps at most this much of its local part
-# A lower-case ASCII name whose labels have 1-63 characters: normalize_domain returns it as it
-# is (Python's IDNA codec leaves ASCII labels alone), so author_domains skips the call.
-_LDH = re.compile(r"(?:[a-z0-9-]{1,63}\.)*[a-z0-9-]{1,63}")
-_MAX_DOMAIN = 253
 
 
 def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
@@ -258,10 +254,6 @@ def author_domains(addresses: Sequence[str]) -> tuple[str, ...]:
         if not at or not raw or raw in seen:
             continue
         seen.add(raw)
-        plain = raw.removesuffix(".")
-        if _LDH.fullmatch(plain) and len(plain) <= _MAX_DOMAIN:
-            found[plain] = None  # what normalize_domain gives an ASCII name, in C
-            continue
         try:
             domain = normalize_domain(raw)
         except AddressError:

@@ -302,8 +302,8 @@ def test_signature_priority_local_then_aligned_then_others(
     index = DomainIndex([DomainEntry("example.com", False), DomainEntry("mail.ours.org", False)])
     e.ctx.services = dataclasses.replace(e.ctx.services, domains=lambda: index)
     e.txn.mail_from = Address("ceo", "mail.ours.org")
-    rank = _signature_priority(e.ctx.services, ["attacker.org"],
-                               sender_domains(e.ctx, ["boss@attacker.org"]))
+    local = [d for d in sender_domains(e.ctx, ["boss@attacker.org"]) if index.is_local(d)]
+    rank = _signature_priority(e.ctx.services, ["attacker.org"], local)
     assert [rank(d) for d in ("example.com", "ours.org", "mail.ours.org")] == [0, 0, 0]
     assert [rank(d) for d in ("attacker.org", "slow.attacker.org")] == [1, 1]
     assert [rank(d) for d in ("sub.example.com", "other.net", "org", "")] == [2, 2, 2, 2]
