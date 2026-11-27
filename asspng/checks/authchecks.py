@@ -44,13 +44,15 @@ class SpfCheck:
     known, so it is empty (ruling R21b: a null sender gets ``none``). Without an originating
     address SPF is skipped (neutral).
 
-    The job counts for the client network in the check pool (ruling R33), and a session has
-    at most one SPF job outstanding per network (a job outlives its transaction: ``RSET``
-    only stops waiting for it). pyspf gets its own time from the job's start
-    (``SPF_JOB_MARGINS`` less than the budget). Ruling R34: SPF is not evaluated (the
-    message is tempfailed in block or score mode) when the proxy could not run it: the
-    pool was full, the job had no thread in time to use pyspf's whole time before the
-    result is due, or the session's previous SPF job was still running."""
+    The job runs in the SPF lane (``CheckServices.spf_pool``, ruling R34: never in the
+    threads of the parse and the regex jobs) and counts for the client network there
+    (ruling R33). A session runs one SPF job at a time per network (a job outlives its
+    transaction: ``RSET`` only stops waiting for it): a new transaction waits for the
+    previous job, within its own budget, and then evaluates. pyspf gets its own time from
+    the job's start (``SPF_JOB_MARGINS`` less than the budget). SPF is not evaluated (the
+    message is tempfailed in block or score mode) when the proxy could not run it: the lane
+    was full, the job had no thread in time to use pyspf's whole time before the result is
+    due, or the session's previous job was still running when that time was over."""
 
     name = "spf"
     phases = frozenset({Phase.HEADER})
@@ -70,7 +72,7 @@ class SpfCheck:
             return
         sender = ctx.txn.mail_from
         address = f"{sender.local}@{sender.domain}" if sender is not None else ""
-        pool = ctx.services.pool
+        lane = ctx.services.spf_pool
         ip = str(origin)
         helo = "" if ctx.session.relay else ctx.session.helo or ""
         job_s = _spf_job_s(ctx)
@@ -79,12 +81,14 @@ class SpfCheck:
         txn = ctx.txn
 
         async def compute() -> SpfResult:
+            started = time.monotonic()
             previous = outstanding.get(net)
-            if previous is not None and not previous.done:  # our own serialisation (R34)
+            if previous is not None and not await _ended(previous, started + job_s):
                 raise Unevaluated("the session's previous SPF job was still running", "spf")
             ticket = outstanding[net] = txn.spf_ticket = Ticket()
-            return await check_spf_pooled(pool, ip, address, helo, job_s, net=net,
-                                          ticket=ticket)
+            return await check_spf_pooled(lane, ip, address, helo, job_s, net=net,
+                                          ticket=ticket,
+                                          start_s=started + job_s - time.monotonic())
 
         ctx.lookups.start(f"t{ctx.txn.number}:spf", compute)
 
@@ -148,6 +152,19 @@ class SpfCheck:
 # pyspf's own time is the SPF budget less this many margins, so that a job that starts at
 # once (at MAIL, or at HEADER for relayed mail) always ends before its result is due.
 SPF_JOB_MARGINS = 4
+_POLL_S = 0.01  # how often a transaction looks whether the previous SPF job ended
+
+
+async def _ended(ticket: Ticket, until: float) -> bool:
+    """Whether the job of ``ticket`` ends (it no longer counts for its network) by ``until``
+    (``time.monotonic``); the pool marks it from its thread, so this looks every
+    ``_POLL_S``."""
+    while not ticket.done:
+        left = until - time.monotonic()
+        if left <= 0:
+            return False
+        await asyncio.sleep(min(_POLL_S, left))
+    return True
 
 
 def _spf_job_s(ctx: CheckContext) -> float:

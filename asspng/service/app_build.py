@@ -85,7 +85,8 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
                    services)
 
 
-def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool, dkim: DkimPool,
+def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
+                   spf_pool: CheckPool, dkim: DkimPool,
                    psl: PublicSuffixList, domains: Callable[[], DomainIndex],
                    alert: Callable[[str, str], None],
                    health: Callable[[str], None],
@@ -93,9 +94,10 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool, dkim: D
                    ptr: PtrResolver,
                    droplist: DropList | None = None) -> CheckServices:
     """The check services of ``config`` around the application's DNS resolver, check pool,
-    DKIM worker pool, public suffix list and PTR resolver (they live as long as the
+    SPF pool, DKIM worker pool, public suffix list and PTR resolver (they live as long as the
     application)."""
-    return CheckServices(dns=dns, pool=pool, dkim=dkim, psl=psl, domains=domains,
+    return CheckServices(dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim, psl=psl,
+                         domains=domains,
                          hostname=config_text(config, "hostname"),
                          listener_addresses=listener_addresses(config.listeners),
                          alert=alert, health=health, regex=config.regex,

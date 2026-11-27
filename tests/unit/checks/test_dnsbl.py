@@ -64,7 +64,8 @@ class DnsblEnv(Env):
         self.ptr = FakePtrResolver()
         self.ctx.lookups = Lookups()
         self.ctx.services = CheckServices(
-            dns=dns, pool=cast(CheckPool, None), dkim=cast(DkimPool, None),
+            dns=dns, pool=cast(CheckPool, None), spf_pool=cast(CheckPool, None),
+            dkim=cast(DkimPool, None),
             psl=None,  # type: ignore[arg-type]
             domains=lambda: DomainIndex([]), hostname="mx.proxy.test",
             listener_addresses=frozenset(), alert=lambda e, m: self.alerts.append((e, m)),

@@ -311,7 +311,8 @@ def test_spool_change_needs_a_restart(etc_dir: Path) -> None:
 def test_restart_keys_are_system_settings() -> None:
     assert all(REGISTRY.get(key).level is Level.SYSTEM for key in RESTART_KEYS)
     # ruling R33: the pools' admission is built at start, with the pools
-    assert {"checks.dkim.per_network", "checks.pool.per_network"} <= RESTART_KEYS
+    assert {"checks.dkim.per_network", "checks.pool.per_network", "checks.spf.threads",
+            "checks.spf.queue", "checks.spf.per_network"} <= RESTART_KEYS
 
 
 def test_pin_restart_keys_keeps_the_running_values(etc_dir: Path) -> None:
@@ -370,8 +371,10 @@ def check_pool() -> Iterator[CheckPool]:
 
 
 def check_services(config: ConfigSnapshot, pool: CheckPool,
-                   ptr: FakePtrResolver | None = None) -> CheckServices:
-    return build_services(config, dns=FakeDns(), pool=pool, dkim=cast(DkimPool, None),
+                   ptr: FakePtrResolver | None = None,
+                   spf_pool: CheckPool | None = None) -> CheckServices:
+    return build_services(config, dns=FakeDns(), pool=pool, spf_pool=spf_pool or pool,
+                          dkim=cast(DkimPool, None),
                           psl=PublicSuffixList.parse("com\n"),
                           domains=lambda: DomainIndex([]), alert=lambda event, message: None,
                           health=lambda event: None,
@@ -390,7 +393,12 @@ def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: Chec
     config = dataclasses.replace(config, listeners=listeners,
                                  system={**config.system, "hostname": "mx.example"})
     resolver = FakePtrResolver()
-    services = check_services(config, check_pool, resolver)
+    lane = CheckPool(1, 0)
+    try:
+        services = check_services(config, check_pool, resolver, lane)
+    finally:
+        lane.close()
+    assert services.spf_pool is lane  # SPF's own lane (ruling R34)
     assert services.ptr is resolver  # the core's PTR resolver, for relayed mail (spec 5.4)
     assert services.hostname == "mx.example"
     assert services.listener_addresses == {ipaddress.ip_address("192.0.2.25"),

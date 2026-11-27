@@ -426,7 +426,7 @@ def spf_env(etc_dir: Path, clock: FakeClock, pool: CheckPool, sender: str = "a@e
             origin: str | None = ORIGIN) -> DnsblEnv:
     e = relay_env(etc_dir, clock, origin=origin)
     assert e.ctx.services is not None
-    e.ctx.services = dataclasses.replace(e.ctx.services, pool=pool)
+    e.ctx.services = dataclasses.replace(e.ctx.services, spf_pool=pool)  # the SPF lane
     e.session.helo = RELAY
     local, _, domain = sender.partition("@")
     e.txn.mail_from = Address(local, domain) if sender else None

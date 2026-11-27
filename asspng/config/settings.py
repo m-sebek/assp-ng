@@ -348,7 +348,7 @@ _add("pool.threads", "int", 8,
 _add("checks.pool.per_network", "int", 0,
      "Number of running jobs one client network (by network.ipv4_prefix and "
      "network.ipv6_prefix; for relayed mail the originating network) may have in the check "
-     "thread pool (SPF, the message parse, regular-expression searches); 0 means a quarter "
+     "thread pool (the message parse, regular-expression searches); 0 means a quarter "
      "of pool.threads, at least 1. Its further jobs wait behind its own, after other "
      "networks' jobs. A job that cannot run or finish in time, whoever's jobs held it back, "
      "is not evaluated, and the message is answered 451 (try again later) when a check "
@@ -357,6 +357,23 @@ _add("checks.pool.per_network", "int", 0,
 _add("pool.queue", "int", 64,
      "Number of jobs that may wait for a worker thread, and as many DKIM jobs for a DKIM "
      "worker process; further jobs are skipped. 0 allows no waiting jobs.", S, minimum=0)
+# Ruling R34: SPF has a lane of its own. pyspf blocks a thread for each DNS query it waits for
+# (up to the SPF budget when a sender's name servers do not answer), so it never shares the
+# threads the message parse and the regular-expression searches need (review B2).
+_add("checks.spf.threads", "int", 32,
+     "Number of worker threads that evaluate SPF (pyspf waits for DNS in its thread); they "
+     "never run the message parse or the regular-expression searches. Read at start: a "
+     "change needs a restart.", S, minimum=1)
+_add("checks.spf.queue", "int", 256,
+     "Number of SPF evaluations that may wait for an SPF thread; further ones are not "
+     "evaluated (the message is answered 451 when SPF, DMARC or local_spoof is in block or "
+     "score mode). Read at start: a change needs a restart.", S, minimum=0)
+_add("checks.spf.per_network", "int", 4,
+     "Number of SPF evaluations one client network (by network.ipv4_prefix and "
+     "network.ipv6_prefix; for relayed mail the originating network) may run in the SPF "
+     "threads at a time; its further ones wait behind its own, after other networks'. One "
+     "SMTP session runs one at a time. Read at start: a change needs a restart.",
+     S, minimum=1)
 
 # --- scoring and test mode ----------------------------------------------------
 _add("testmode", "bool", False,

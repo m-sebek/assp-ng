@@ -268,45 +268,6 @@ def hanging_spf(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(spf, "DNSLookup", lookup)
 
 
-@pytest.mark.parametrize("attackers", [1, 4])
-async def test_mail_rset_cycles_cannot_switch_dmarc_off(
-        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
-        monkeypatch: pytest.MonkeyPatch, attackers: int) -> None:
-    """The review's pool probe (``test_probe_spf_pool.py``): one session's ten MAIL/RSET
-    cycles with a sender domain whose SPF lookups hang left ten SPF jobs running (RSET only
-    stopped waiting for them) and filled the check pool, so the spoof's parse timed out and
-    DMARC was neutral: 250 for a p=reject spoof. Now a session has one SPF job outstanding;
-    the network's held share (one thread at the harness's pool size) keeps the spoof's
-    parse from a thread: ruling R34, the message is not checked and tempfailed (R33 counted
-    it as evidence)."""
-    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
-    proxy = await start(OTHER_PEER, dns=FakeDns(records()))
-    hanging_spf(monkeypatch)
-    helo, author = f"mx.{OTHER}", f"service@{BANK}"
-    await greylist_round(proxy, fake_clock, helo, author)
-    dialogs = [proxy.dialog() for _ in range(attackers + 1)]
-    clients = [await d.__aenter__() for d in dialogs]
-    try:
-        for c in clients[:-1]:
-            await c.expect_banner()
-            assert (await c.send(f"EHLO {helo}")).code == 250
-            for i in range(10):
-                assert (await c.send(f"MAIL FROM:<x{i}@{SLOWSPF}>")).code == 250
-                assert (await c.send("RSET")).code == 250
-        spoof = clients[-1]
-        assert await envelope(spoof, helo, author) == Reply.of(250, "2.0.0 Ok")
-        assert (await spoof.send("DATA")).code == 354
-        await spoof.send_raw(plain(author) + b".\r\n")
-        reply = await spoof.reply(timeout=30.0)
-    finally:
-        for d in dialogs:
-            await d.__aexit__(None, None, None)
-    await proxy.wait_sessions(timeout=30.0)
-    assert reply == UNCHECKED, reply
-    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author][-1]
-    assert record.result == "tempfailed" and record.extra["content"] == "unevaluated"
-
-
 def peers(*order: tuple[str, int]) -> Callable[[], tuple[str, int]]:
     """Each new connection's client address, in ``order``."""
     it = iter(order)

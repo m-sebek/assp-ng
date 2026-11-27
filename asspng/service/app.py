@@ -123,6 +123,7 @@ class Application:
     _resolver: PtrResolver
     _dns: Dns
     _pool: CheckPool
+    _spf_pool: CheckPool
     _dkim: DkimPool
     _psl: PublicSuffixList
     _droplist: DropList
@@ -341,8 +342,8 @@ class Application:
 
     def _build_check_support(self, config: ConfigSnapshot) -> None:
         """What every configuration's check services share: the DNS resolver of the checks,
-        the check thread pool and the DKIM worker processes (both closed on shutdown) and the
-        public suffix list."""
+        the check thread pool, the SPF thread pool and the DKIM worker processes (closed on
+        shutdown) and the public suffix list."""
         self._dns = self._dns_override or AsyncDns(config_seconds(config, "timeouts.dns"))
         health = self._health
         self._pool = CheckPool(config_int(config, "pool.threads"),
@@ -350,6 +351,12 @@ class Application:
                                on_overflow=lambda: health.record("pool_overflow"),
                                per_network=config_int(config, "checks.pool.per_network"))
         self._stack.callback(self._pool.close)
+        self._spf_pool = CheckPool(config_int(config, "checks.spf.threads"),
+                                   config_int(config, "checks.spf.queue"),
+                                   on_overflow=lambda: health.record("spf_pool_overflow"),
+                                   name="asspng-spf",
+                                   per_network=config_int(config, "checks.spf.per_network"))
+        self._stack.callback(self._spf_pool.close)
         self._dkim = DkimPool(config_int(config, "checks.dkim.processes"),
                               config_int(config, "pool.queue"),
                               per_network=config_int(config, "checks.dkim.per_network"),
@@ -363,7 +370,8 @@ class Application:
 
     def _check_services(self, config: ConfigSnapshot) -> CheckServices:
         """The check services of ``config`` (built for each runtime)."""
-        return build_services(config, dns=self._dns, pool=self._pool, dkim=self._dkim,
+        return build_services(config, dns=self._dns, pool=self._pool,
+                              spf_pool=self._spf_pool, dkim=self._dkim,
                               psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
                               health=self._health.record, droplist=self._droplist,

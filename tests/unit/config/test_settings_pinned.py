@@ -255,6 +255,9 @@ PINNED: list[tuple[str, object, Level]] = [
     ("checks.dkim.processes", min(4, os.cpu_count() or 1), S),
     ("checks.dkim.per_network", 1, S),  # ruling R33
     ("checks.pool.per_network", 0, S),  # ruling R33: 0 is a quarter of pool.threads
+    ("checks.spf.threads", 32, S),  # ruling R34: SPF's own lane
+    ("checks.spf.queue", 256, S),
+    ("checks.spf.per_network", 4, S),
 ]
 
 
@@ -282,7 +285,10 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     ("checks.dkim.per_network", ["client network", "451", "restart"],
      ["permanent error"]),  # ruling R34: no self-inflicted outcome
     ("checks.pool.per_network", ["client network", "pool.threads", "451", "restart"],
-     ["none", "without evidence"]),
+     ["none", "without evidence", "SPF"]),  # SPF has its own lane (ruling R34)
+    ("checks.spf.threads", ["SPF", "never", "restart"], []),
+    ("checks.spf.queue", ["SPF", "restart"], []),
+    ("checks.spf.per_network", ["client network", "SPF", "restart"], []),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

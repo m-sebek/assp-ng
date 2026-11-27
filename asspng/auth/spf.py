@@ -48,20 +48,21 @@ _RUN_SLACK_S = 0.5
 
 
 async def check_spf_pooled(pool: CheckPool, ip: str, sender: str, helo: str,
-                           timeout_s: float, *, net: str = "",
-                           ticket: Ticket | None = None) -> SpfResult:
-    """``check_spf`` in the pool, as a job of client network ``net`` (``ticket`` follows
-    it). The job must get a thread within ``timeout_s``; pyspf then has its own
-    ``timeout_s`` for its DNS work, so a DNS outcome (``temperror`` included) never depends
-    on how long the job waited. Raises ``Unevaluated`` (ruling R34: our own resources, not
-    DNS) when the pool is full or no thread was free in time; a job that ran past pyspf's
-    own limit is ``temperror``."""
+                           timeout_s: float, *, net: str = "", ticket: Ticket | None = None,
+                           start_s: float | None = None) -> SpfResult:
+    """``check_spf`` in ``pool`` (the SPF lane), as a job of client network ``net``
+    (``ticket`` follows it). The job must get a thread within ``start_s`` (default
+    ``timeout_s``); pyspf then has its own ``timeout_s`` for its DNS work, so a DNS outcome
+    (``temperror`` included) never depends on how long the job waited. Raises
+    ``Unevaluated`` (ruling R34: our own resources, not DNS) when the pool is full or no
+    thread was free in time; a job that ran past pyspf's own limit is ``temperror``."""
     domain, identity = spf_subject(sender, helo)
     job = partial(check_spf, ip, sender, helo, timeout_s=timeout_s)
     ticket = ticket if ticket is not None else Ticket()
+    start_s = timeout_s if start_s is None else max(0.0, start_s)
     try:
-        return await pool.run(job, timeout_s=2 * timeout_s + _RUN_SLACK_S, start_s=timeout_s,
-                              net=net, ticket=ticket)
+        return await pool.run(job, timeout_s=start_s + timeout_s + _RUN_SLACK_S,
+                              start_s=start_s, net=net, ticket=ticket)
     except PoolBusy:
         raise Unevaluated("the SPF thread pool is full", "spf") from None
     except asyncio.TimeoutError:

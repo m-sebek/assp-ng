@@ -286,10 +286,10 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     ``domains``, ``backend_factory``...).
     Without ``services`` the checks get ``dns`` (default: a ``FakeDns`` without records, so
     every name is NXDOMAIN), which also answers pyspf and the DKIM key lookups, a check pool
-    of ``pool.threads`` and ``pool.queue``, ``dkim`` or a DKIM pool of two thread workers,
-    the system's public suffix list, the ``domains`` and
-    the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health events to
-    ``Proxy.health``.
+    of ``pool.threads`` and ``pool.queue``, the SPF lane at its ``checks.spf.*`` sizes,
+    ``dkim`` or a DKIM pool of two thread workers, the system's public suffix list, the
+    ``domains`` and the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health
+    events to ``Proxy.health``.
     """
     servers: list[asyncio.Server] = []
     proxies: list[Proxy] = []
@@ -343,6 +343,11 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
                              on_overflow=lambda: health.record("pool_overflow"),
                              per_network=cast(int, snap.system["checks.pool.per_network"]))
             pools.append(pool)
+            spf_pool = CheckPool(cast(int, snap.system["checks.spf.threads"]),
+                                 cast(int, snap.system["checks.spf.queue"]),
+                                 on_overflow=lambda: health.record("spf_pool_overflow"),
+                                 per_network=cast(int, snap.system["checks.spf.per_network"]))
+            pools.append(spf_pool)
             dns = dns or FakeDns()
             # pyspf resolves through its own hook: give it the same records (the DKIM key
             # lookups use the checks' resolver, ruling R33)
@@ -353,7 +358,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
                 on_overflow=lambda: health.record("dkim_pool_overflow"))
             dkim_pools.append(dkim)
             services = CheckServices(
-                dns=dns, pool=pool, dkim=dkim, psl=public_suffixes(), domains=domains,
+                dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim, psl=public_suffixes(),
+                domains=domains,
                 hostname=str(snap.system["hostname"]),
                 listener_addresses=listener_addresses(snap.listeners),
                 alert=lambda event, message: alerts.append((event, message)),
