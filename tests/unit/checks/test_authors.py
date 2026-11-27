@@ -120,7 +120,19 @@ def test_the_reader_is_linear_on_the_event_loop(shape: str) -> None:
     and each domain is normalised once."""
     header = LOOP_SHAPES[shape][:LIMIT]
     best = min(_timed(header) for _ in range(3))
-    assert best < 0.08, (shape, best)
+    assert best < 0.1, (shape, best)  # also under the gate's coverage tracing
+
+
+def test_the_ascii_fast_path_normalises_as_normalize_domain() -> None:
+    from asspng.smtp.address import AddressError, normalize_domain
+    for raw in ("bank.example", "bank.example.", "a-b.c-d.example", "x" * 63 + ".example",
+                "x" * 64 + ".example", "a..b", ".a", "a.", "-a.example", "1.2.3.4",
+                ("a" * 60 + ".") * 5 + "example", "b\u00fccher.example"):
+        try:
+            expected: tuple[str, ...] = (normalize_domain(raw),)
+        except AddressError:
+            expected = ()
+        assert author_domains((f"x@{raw}",)) == tuple(d for d in expected if d), raw
 
 
 def _timed(header: bytes) -> float:
