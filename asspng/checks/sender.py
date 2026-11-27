@@ -16,7 +16,7 @@ from asspng.checks.base import (
     Unevaluated,
     wait_budget,
 )
-from asspng.checks.message import authors
+from asspng.checks.message import author_domains, authors_domains
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer
 from asspng.smtp.address import AddressError, normalize_domain
@@ -137,19 +137,15 @@ def _dkim_covers(services: CheckServices, sig: DkimSignature, domain: str) -> bo
 
 def sender_domains(ctx: CheckContext, from_addresses: Sequence[str]) -> list[str]:
     """The normalised envelope sender domain (first) and ``From:`` domains, each once."""
+    return with_envelope(ctx, author_domains(from_addresses))
+
+
+def with_envelope(ctx: CheckContext, from_domains: Sequence[str]) -> list[str]:
+    """The normalised envelope sender domain (first) and the normalised ``from_domains``,
+    each once."""
     envelope = _domain(ctx)
-    domains: list[str] = [] if envelope is None else [envelope]
-    for address in from_addresses:
-        _, at, raw = address.rpartition("@")
-        if not at or not raw:
-            continue
-        try:
-            domain = normalize_domain(raw)
-        except AddressError:
-            continue
-        if domain and not domain.startswith("[") and domain not in domains:
-            domains.append(domain)
-    return domains
+    domains = dict.fromkeys(([] if envelope is None else [envelope]) + list(from_domains))
+    return list(domains)
 
 
 class LocalSpoofCheck:
@@ -175,10 +171,10 @@ class LocalSpoofCheck:
         if services is None or txn is None:
             return NEUTRAL
         envelope = _domain(ctx)
-        addresses = authors(txn)  # from the header block on the event loop (ruling R34)
         index = services.domains()
         missing: list[str] = []
-        for domain in sender_domains(ctx, addresses):
+        # the authors come from the header block on the event loop (ruling R34)
+        for domain in with_envelope(ctx, authors_domains(txn)):
             if not index.is_local(domain):
                 continue
             status = self._status(ctx, services, domain, domain == envelope)

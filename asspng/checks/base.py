@@ -187,6 +187,7 @@ class TransactionInfo:
     held_ip: list[tuple[int, str, str]] = field(default_factory=list)
     spf_ticket: Ticket | None = None  # the admission record of this transaction's SPF job
     authors: tuple[str, ...] | None = None  # the From: addresses (``message.authors``)
+    author_domains: tuple[str, ...] | None = None  # their domains (``authors_domains``)
 
 
 @dataclass

@@ -21,10 +21,10 @@ from asspng.checks.base import (
     wait_budget,
 )
 from asspng.checks.lookups import Lookups
-from asspng.checks.message import author_domains, authors, header_block
+from asspng.checks.message import authors_domains, header_block
 from asspng.checks.pool import Ticket
 from asspng.checks.relay import admission_net, ip_for
-from asspng.checks.sender import sender_domains, signer_covers
+from asspng.checks.sender import signer_covers, with_envelope
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer, Dns
 from asspng.smtp.replies import Reply
@@ -231,9 +231,8 @@ class DkimCheck:
             found = header_signatures(header_block(txn))  # on the event loop (R33)
             if not found:
                 return []
-            addresses = authors(txn)  # on the event loop, no parse to wait for (R34)
-            priority = _signature_priority(services, author_domains(addresses),
-                                           sender_domains(ctx, addresses))
+            domains = authors_domains(txn)  # on the event loop, no parse to wait for (R34)
+            priority = _signature_priority(services, domains, with_envelope(ctx, domains))
             order = signature_order([(s.domain, s.selector) for s in found], priority, limit)
             chosen = [found[idx] for idx in order]
             keys = await _dkim_keys(lookups, services.dns, txn.number, chosen,
@@ -392,7 +391,7 @@ class DmarcCheck:
         dns = ctx.services.dns
         number = txn.number
 
-        domains = author_domains(authors(txn))  # on the event loop (ruling R34)
+        domains = authors_domains(txn)  # on the event loop (ruling R34)
         if len(domains) <= MAX_AUTHOR_DOMAINS:
             for domain in domains:  # start the author queries now; the evaluation reuses them
                 name = f"_dmarc.{domain}"
@@ -406,7 +405,7 @@ class DmarcCheck:
         # domain's evaluation waits for up to two sequential TXT queries.
         budget_s = wait_budget(cast(int, ctx.setting("checks.dmarc.timeout_ms")) / 1000)
         deadline = asyncio.get_running_loop().time() + budget_s
-        domains = author_domains(authors(txn))
+        domains = authors_domains(txn)
         if not domains:
             outcome = DmarcResult("permerror", "", "")
         elif len(domains) > MAX_AUTHOR_DOMAINS:
@@ -490,13 +489,22 @@ def _signature_priority(services: CheckServices, authors: Sequence[str],
     psl = services.psl
     index = services.domains()
     local = [domain for domain in domains if index.is_local(domain)]
-    orgs = {psl.org_domain(author) for author in authors}
+
+    def aligned(signer: str) -> bool:
+        org = psl.org_domain(signer)
+        if not org:
+            return False
+        # the organisational domain is the author's own or a parent of it: test only those
+        # (a From: can name thousands of domains, read on the event loop)
+        suffix = "." + org
+        return any((author == org or author.endswith(suffix)) and psl.org_domain(author) == org
+                   for author in authors)
 
     def rank(signer: str) -> int:
         if signer and (index.is_local(signer)
                        or any(signer_covers(psl, signer, domain) for domain in local)):
             return 0
-        if signer and psl.org_domain(signer) in orgs:
+        if signer and aligned(signer):
             return 1
         return 2
     return rank

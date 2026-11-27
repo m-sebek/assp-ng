@@ -197,8 +197,14 @@ FALLBACK_FROM_FIELDS = 64  # more From: fields are scanned, too
 # pattern starts with that LF, so the search jumps from LF to LF).
 _FROM_VALUE = re.compile(rb"\nfrom:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
 # An address candidate: "@" and a domain, with the word before it as the local part (empty
-# when the local part is quoted or absent: the domain is what names the author).
-_CANDIDATE = re.compile(r"([^\s<>()\[\]\",;:@\\]*)@([A-Za-z0-9][A-Za-z0-9.-]*)")
+# when the local part is quoted or absent, or the "@" follows another address: the domain is
+# what names the author). Linear: a local part is only tried from the start of its run (the
+# lookbehind) and taken whole (possessive), so a long run without "@" is read once, not once
+# per position (that was quadratic: 40 KiB took 7 s).
+_STOP = r"\s<>()\[\]\",;:@\\"
+_CANDIDATE = re.compile(
+    rf"(?:(?<![^{_STOP}])([^{_STOP}]*+)|)@([A-Za-z0-9][A-Za-z0-9.-]*)")
+_LOCAL_MAX = 64  # RFC 5321 4.5.3.1.1: a candidate keeps at most this much of its local part
 
 
 def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
@@ -216,7 +222,7 @@ def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
             listed = ()
         if listed:
             return listed
-    return tuple(f"{m.group(1)}@{m.group(2).lower()}"
+    return tuple(f"{(m.group(1) or '')[-_LOCAL_MAX:]}@{m.group(2).lower()}"
                  for m in _CANDIDATE.finditer("\n".join(values)))
 
 
@@ -238,19 +244,30 @@ def authors(txn: TransactionInfo) -> tuple[str, ...]:
 
 def author_domains(addresses: Sequence[str]) -> tuple[str, ...]:
     """The distinct normalised domains of ``addresses``, in order; addresses without a
-    domain, with an address literal or a domain that does not normalise are left out."""
-    found: list[str] = []
+    domain, with an address literal or a domain that does not normalise are left out. Each
+    distinct domain is normalised once (linear on the event loop)."""
+    seen: set[str] = set()
+    found: dict[str, None] = {}
     for address in addresses:
         _, at, raw = address.rpartition("@")
-        if not at or not raw:
+        raw = raw.lower()
+        if not at or not raw or raw in seen:
             continue
+        seen.add(raw)
         try:
             domain = normalize_domain(raw)
         except AddressError:
             continue
-        if domain and not domain.startswith("[") and domain not in found:
-            found.append(domain)
+        if domain and not domain.startswith("["):
+            found[domain] = None
     return tuple(found)
+
+
+def authors_domains(txn: TransactionInfo) -> tuple[str, ...]:
+    """``author_domains`` of the transaction's authors, computed once."""
+    if txn.author_domains is None:
+        txn.author_domains = author_domains(authors(txn))
+    return txn.author_domains
 
 
 async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:

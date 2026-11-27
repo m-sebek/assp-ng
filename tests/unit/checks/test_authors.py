@@ -13,6 +13,8 @@ import time
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
+
 from asspng.checks.message import (
     FALLBACK_FROM_BYTES,
     author_addresses,
@@ -93,15 +95,35 @@ def test_the_reader_is_cached_on_the_transaction() -> None:
     assert authors(cast(Any, txn)) == ("a@b.example",)
 
 
-def test_the_reader_is_cheap_on_the_event_loop() -> None:
-    for header in (b"a:\r\n" * 60000 + b"From: " + b"(" * 3000 + b"x@y.example\r\n",
-                   b"From: " + b"a@b.example, " * 18000 + b"\r\n",
-                   b"From: x@y.example\r\n" * 13000):
-        best = min(_timed(header) for _ in range(3))
-        assert best < 0.03, (best, header[:20])
+def test_an_address_glued_to_another_still_names_its_domain() -> None:
+    """``x@evil.example@bank.example`` does not parse; the scan reads both domains."""
+    assert author_domains(author_addresses(b"From: x@evil.example@bank.example\r\n")) == (
+        "evil.example", "bank.example")
+
+
+LIMIT = 256 * 1024  # the session's header limit
+LOOP_SHAPES = {
+    "fields": b"a:\r\n" * 60000 + b"From: " + b"(" * 3000 + b"x@y.example\r\n",
+    "one domain": b"From: " + b"a@b.example, " * 20000 + b"\r\n",
+    "fields of one address": b"From: x@y.example\r\n" * 13000,
+    "a run without @": b"From: (" + b"x" * (LIMIT - 30) + b") a@b.example\r\n",
+    "runs without @": b"From: " + (b"y" * 4000 + b" ") * 60 + b"\r\n",
+    "glued": b"From: a" + b"@b" * (LIMIT // 3) + b"\r\n",
+    "distinct domains": b"From: " + b"".join(b"a@d%d.ex," % n for n in range(22000)) + b"\r\n",
+}
+
+
+@pytest.mark.parametrize("shape", list(LOOP_SHAPES))
+def test_the_reader_is_linear_on_the_event_loop(shape: str) -> None:
+    """The scan above the bound runs on the event loop over up to 256 KiB: every shape is
+    linear (a run of local-part characters without an "@" was quadratic: 40 KiB took 7 s),
+    and each domain is normalised once."""
+    header = LOOP_SHAPES[shape][:LIMIT]
+    best = min(_timed(header) for _ in range(3))
+    assert best < 0.08, (shape, best)
 
 
 def _timed(header: bytes) -> float:
     started = time.perf_counter()
-    author_addresses(header)
+    author_domains(author_addresses(header))
     return time.perf_counter() - started
