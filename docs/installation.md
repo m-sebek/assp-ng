@@ -154,6 +154,24 @@ Then make `/etc/resolv.conf` use it (`nameserver 127.0.0.1`; on a host where DHC
 `systemd-resolved` manages the file, configure that service instead of editing the file) and
 check with `dig +short 2.0.0.127.zen.spamhaus.org @127.0.0.1`.
 
+**Size the resolver for the busiest moment.** The checks of one SMTP session may keep up to
+about 40 queries outstanding at once: the DKIM keys of up to `checks.dkim.max_signatures` (5)
+signatures, two `_dmarc` queries per author domain (up to 10), one per DNS blocklist and
+allowlist zone (7 by default), the sender domain's MX, A and AAAA, the PTR lookups, and one per
+running SPF evaluation (at most `checks.spf.threads`, 32, in all). With one author it is about
+20. At `limits.instance.concurrent` (500) that is up to 20 000 outstanding queries. A resolver
+that runs out of room drops or delays everyone's queries; those count as DNS trouble
+(temporary errors), so DMARC and `local_spoof` then stay neutral for the messages concerned.
+For a busy server give unbound more room than Debian's defaults (1024 queries per thread,
+4096 outgoing ports per thread):
+
+```
+server:
+    num-threads: 2
+    num-queries-per-thread: 4096
+    outgoing-range: 8192
+```
+
 **The first step after installation** is to let ASSP-NG check every configured DNSBL and RWL
 zone against its documented test entries (`127.0.0.2` must be listed, `127.0.0.1` must not):
 
@@ -304,24 +322,40 @@ score. It is a recipient-level setting, so you can choose it per installation
 dmarc.action = "policy"
 ```
 
-DMARC fails only on evidence, so it needs the `spf` and `dkim` checks on: when either is off
-or exempt for the recipient, or could not finish because of our own trouble (a DNS error, a
-full check or DKIM pool, other clients' load), the result is `temperror`, which adds no score
-and never rejects. The same holds for `local_spoof`: a local sender domain counts as forged
-only when DKIM was evaluated without a valid signature for it and, for the envelope domain,
-SPF was evaluated and did not pass. This is fail-open by design: ASSP-NG never rejects mail
-because it could not finish its own work.
+DMARC is evaluated for every author domain: the domains of every address in the `From:`
+fields, read from the message header (with a long or malformed `From:`, every `name@domain`
+in it counts). It passes only when every author domain passes, and the strictest policy of a
+failing one applies; more than 10 author domains fail with the `reject` policy. A message
+without any author address is a permanent error that adds the `none` score (0).
 
-Work that the sending network itself causes is different: it counts against its message as
-missing evidence, not as our trouble (see below). So DMARC still fails a forged message whose
-sender keeps its own share of the checks busy.
+DMARC fails only on evidence, so it needs the `spf` and `dkim` checks on: when either is off
+or exempt for the recipient, or has a temporary error because of DNS trouble, the result is
+`temperror`, which adds no score and never rejects. The same holds for `local_spoof`: a local
+sender domain counts as forged only when DKIM was evaluated without a valid signature for it
+and, for the envelope domain, SPF was evaluated and did not pass.
+
+When ASSP-NG cannot check a message because of its own resources (no thread or DKIM worker
+in time, a full pool, a job that did not finish within its budget), it neither accepts the
+message as if it were checked nor rejects it: it answers `451 4.3.0 Message could not be
+checked now, try again later`, and the sending server retries later (as Postfix does with
+`milter_default_action = tempfail`). This happens only when a check that needs the missing
+result is in `block` or `score` mode for the recipient (by default SPF, DKIM, DMARC,
+`local_spoof` and the content checks are); `monitor`, `test`, `off`, `testmode`, trusted
+networks and authenticated users never get it, and a tempfailed message adds no penalty-box
+score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=unevaluated`, the
+log has one INFO line per check with the client network and the reason, and the health
+endpoint counts `unevaluated_<check>`. Seeing these regularly means the server is short of
+threads, workers or CPU for its load.
 
 DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
-`checks.dkim.timeout_ms` (default 12 s): first the signatures of your local domains, then
-those of the `From:` domain, then the others. The proxy looks the keys up itself, all at
+`checks.dkim.timeout_ms` (default 15 s, twice the slowest legitimate message measured on a CPU
+shared with another busy process): first the signatures of your local domains, then those
+aligned with an author domain, then the others. The proxy looks the keys up itself, all at
 once, for at most a quarter of the budget; a key that does not arrive in time makes its
 signature a temporary error. Then a worker process verifies the signatures with the keys it
-was given; a signature not verified by the end of the budget is a temporary error too. Each
+was given. When the budget ends before a signature of your local domains or of an author
+domain is verified, the message is tempfailed (451, above); another signature not verified
+in time is a temporary error. Each
 signature's `b=` is checked before its body hash, so a forged signature costs the worker a
 header hash and one key operation, whatever the size of the message; only signatures that
 verify get their body hashed. A signature field larger than 8 KiB, with more than 64
@@ -331,18 +365,23 @@ exponent over 64 bits. Signatures that hash the body the same way share one body
 message gets at most `checks.dkim.max_body_variants` (default 2) different ones, and a
 signature that needs another counts as invalid.
 
-The DKIM workers and the check thread pool (SPF, the message parse, the regular-expression
-searches) are shared fairly between client networks (the network of the client address by
-`network.ipv4_prefix` and `network.ipv6_prefix`, for relayed mail the originating network).
-One network may have `checks.dkim.per_network` (default 1) message in the DKIM workers and
-`checks.pool.per_network` (default a quarter of `pool.threads`) jobs in the check pool at a
-time; its further jobs wait behind its own, after other networks' jobs. A job that cannot
-finish in time because it waited for its own network's jobs counts as no evidence: its DKIM
-signatures as permanent errors, its SPF result as `none`, its parse as a message without
-text. A session has at most one SPF evaluation running: a new transaction started while the
-previous one's SPF still runs gets `none`. Only when many networks load the server at once
-can a message be delayed by others past its deadline; then DMARC and `local_spoof` stay
-neutral for it.
+SPF runs in threads of its own: `checks.spf.threads` (default 32), with `checks.spf.queue`
+(default 256) evaluations waiting, so senders whose name servers do not answer never take the
+threads of the message parse and the regular-expression searches (`pool.threads`, default 8).
+The DKIM workers, the check thread pool and the SPF threads are shared fairly between client
+networks (the network of the client address by `network.ipv4_prefix` and
+`network.ipv6_prefix`, for relayed mail the originating network). One network may have
+`checks.dkim.per_network` (default 1) message in the DKIM workers, `checks.pool.per_network`
+(default a quarter of `pool.threads`) jobs in the check pool and `checks.spf.per_network`
+(default 4) SPF evaluations at a time; its further jobs wait behind its own, after other
+networks' jobs, and its waiting DKIM jobs go smallest message first, so a forwarder's small
+message is not held behind its large ones. A session runs one SPF evaluation at a time: a new
+transaction waits for the previous one's SPF (within its own SPF budget) and then evaluates.
+The measured cost of overloading the server: four IPv4 addresses (or four IPv6 /64s) whose
+connections keep their DKIM jobs busy with large messages of their own, or eight with hanging
+SPF, or four keeping the check pool busy, can make other networks' messages miss their
+budget. Those messages are tempfailed and delivered when their senders retry; none is let
+through unchecked.
 
 DKIM runs in separate worker processes, not in the proxy process: `checks.dkim.processes`
 (default: the number of CPUs, at most 4). They start and stop with the service; a changed
@@ -353,12 +392,15 @@ peak with the defaults (about 30 MiB idle).
 The packaged unit limits the whole service, workers included, with `MemoryHigh=768M` and
 `MemoryMax=1G`. They are sized as
 
-    proxy plateau + checks.dkim.processes x about 100 MiB peak per worker
+    proxy plateau + fork server (about 40 MiB)
+        + checks.dkim.processes x about 100 MiB peak per worker
 
 The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
 refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) count
-in it. With four workers that is 360 + 4 x 100 = 760 MiB, the `MemoryHigh` value; `MemoryMax`
-leaves room above it before the kernel kills anything. A worker's peak grows with
+in it. The fork server (multiprocessing's, which starts the workers) holds about 40 MiB. With
+four workers that is 360 + 40 + 4 x 100 = 800 MiB at the full-load peak, a little above
+`MemoryHigh`: the kernel then slows the service down briefly while it reclaims memory;
+`MemoryMax` leaves over 200 MiB above it before the kernel kills anything. A worker's peak grows with
 `max_message_size` (about `max_message_size` + 50 MiB). If you raise `max_message_size`,
 `memory.soft_limit_mb` or `checks.dkim.processes`, raise both limits by the same amount with
 `systemctl edit assp-ng-proxy`; on a small host lower `checks.dkim.processes` instead.

@@ -170,13 +170,11 @@ def test_a_key_too_small_hashes_after_its_verified_b_tag(altered: bool) -> None:
 
 def test_a_b_tag_that_cannot_verify_raises_without_a_body_hash(
         body_hashes: list[tuple[object, ...]]) -> None:
-    """The one result that differs from dkimpy, by design: a forged Ed25519 b= that is not
-    64 bytes long makes the key operation raise (an RSA b= never does: dkimpy refuses a b=
-    that is not base64 before, and the RSA check returns False). dkimpy hashes the body
-    first and says fail when bh= mismatches; here the body is not hashed for a b= that
-    cannot verify, and the signature is permerror. Both are definitive results: neither is
-    a pass nor a temperror, for DMARC and local_spoof alike. With a matching bh= dkimpy says
-    permerror too."""
+    """A result that differs from dkimpy, by design: a forged Ed25519 b= that is not 64
+    bytes long makes the key operation raise. dkimpy hashes the body first and says fail
+    when bh= mismatches; here the body is not hashed for a b= that cannot verify, and the
+    signature is permerror. Both are definitive results: neither is a pass nor a temperror,
+    for DMARC and local_spoof alike. With a matching bh= dkimpy says permerror too."""
     from tests.unit.auth.test_dkim_variants import ed_key
     lookup = table({b"ed._domainkey.example.com.": ed_key()[1]})
 
@@ -185,6 +183,28 @@ def test_a_b_tag_that_cannot_verify_raises_without_a_body_hash(
     assert our_results(ed(b"AAAA"), lookup) == ["permerror"]
     assert dkimpy_results(ed(b"AAAA"), lookup) == ["fail"]
     assert our_results(ed(right_bh(MSG)), lookup) == dkimpy_results(ed(right_bh(MSG)), lookup)
+    assert body_hashes == []
+
+
+@pytest.mark.parametrize("algorithm", [b"rsa-sha256", b"ed25519-sha256"])
+@pytest.mark.parametrize("b_tag", [b"A===", b"AAAAA===", b"QUJD" * 64 + b"A==="])
+def test_a_b_tag_with_bad_base64_padding_raises_without_a_body_hash(
+        body_hashes: list[tuple[object, ...]], algorithm: bytes, b_tag: bytes) -> None:
+    """Review M1: the deviation is not Ed25519's alone. A forged b= (RSA or Ed25519) with
+    invalid base64 padding passes dkimpy's tag validation and raises in the header step
+    (``b64decode``): permerror here without a body hash, where dkimpy says fail on a
+    mismatching bh=. Both are definitive; with a matching bh= the results are equal."""
+    from tests.unit.auth.test_dkim_variants import ed_key
+    txt = ed_key()[1] if algorithm.startswith(b"ed") else key()[1]
+    lookup = table({b"pad._domainkey.example.com.": txt})
+
+    def padded(bh: bytes) -> bytes:
+        field = forged(b"pad", bh=bh, algorithm=algorithm).replace(b"b=AAAA", b"b=" + b_tag)
+        return field + MSG
+    assert our_results(padded(b"AAAA"), lookup) == ["permerror"]
+    assert dkimpy_results(padded(b"AAAA"), lookup) == ["fail"]
+    assert our_results(padded(right_bh(MSG)), lookup) == \
+        dkimpy_results(padded(right_bh(MSG)), lookup)
     assert body_hashes == []
 
 
