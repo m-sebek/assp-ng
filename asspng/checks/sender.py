@@ -14,10 +14,9 @@ from asspng.checks.base import (
     CheckResult,
     Phase,
     Unevaluated,
-    check_budget,
     wait_budget,
 )
-from asspng.checks.message import parsed
+from asspng.checks.message import authors
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer
 from asspng.smtp.address import AddressError, normalize_domain
@@ -160,11 +159,12 @@ class LocalSpoofCheck:
     evidence is neutral (our failure must never score, as in ruling R27): DKIM not evaluated
     (off, exempt, pool busy, timeout), SPF not evaluated for the envelope domain (off, exempt,
     a relayed message without an originating address), or a temporary SPF or DKIM error for
-    the domain. The check therefore needs ``spf`` and ``dkim`` on. Ruling R34: evidence
-    missing because the proxy could not evaluate SPF, DKIM or the ``From:`` addresses with
-    its own resources is not neutral: the check is then not evaluated (the message is
-    tempfailed in block or score mode), unless a definitive hit or an authenticating pass
-    decides."""
+    the domain. The check therefore needs ``spf`` and ``dkim`` on. Ruling R34: the
+    ``From:`` addresses come from the header block on the event loop (``message.authors``;
+    any author counts), and evidence missing because the proxy could not evaluate SPF or
+    DKIM with its own resources is not neutral: the check is then not evaluated (the
+    message is tempfailed in block or score mode), unless a definitive hit or an
+    authenticating pass decides."""
 
     name = "local_spoof"
     phases = frozenset({Phase.HEADER})
@@ -175,8 +175,7 @@ class LocalSpoofCheck:
         if services is None or txn is None:
             return NEUTRAL
         envelope = _domain(ctx)
-        # a parse that could not run raises Unevaluated (ruling R34): From: is unknown
-        addresses = (await parsed(ctx, check_budget(ctx, self.name))).from_addresses
+        addresses = authors(txn)  # from the header block on the event loop (ruling R34)
         index = services.domains()
         missing: list[str] = []
         for domain in sender_domains(ctx, addresses):

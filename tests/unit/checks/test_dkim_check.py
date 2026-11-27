@@ -16,7 +16,6 @@ import pytest
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
-from asspng.checks import authchecks
 from asspng.checks.authchecks import DkimCheck, _signature_priority
 from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
@@ -158,8 +157,9 @@ async def test_reader_is_private_and_closed(
         return r
     buf.open_reader = spy  # type: ignore[method-assign]
     await run(e)
-    # one reader for the parse (the author domain orders the signatures), one for DKIM
-    assert opened_on == [loop_thread] * 2 and len(readers) == 2
+    # one reader, for DKIM: the authors that order the signatures come from the header
+    # block on the event loop, not from the parse (ruling R34)
+    assert opened_on == [loop_thread] and len(readers) == 1
     assert all(r.closed for r in readers)
 
 
@@ -302,13 +302,16 @@ def test_signature_priority_local_then_aligned_then_others(
     index = DomainIndex([DomainEntry("example.com", False), DomainEntry("mail.ours.org", False)])
     e.ctx.services = dataclasses.replace(e.ctx.services, domains=lambda: index)
     e.txn.mail_from = Address("ceo", "mail.ours.org")
-    rank = _signature_priority(e.ctx.services, "attacker.org",
+    rank = _signature_priority(e.ctx.services, ["attacker.org"],
                                sender_domains(e.ctx, ["boss@attacker.org"]))
     assert [rank(d) for d in ("example.com", "ours.org", "mail.ours.org")] == [0, 0, 0]
     assert [rank(d) for d in ("attacker.org", "slow.attacker.org")] == [1, 1]
     assert [rank(d) for d in ("sub.example.com", "other.net", "org", "")] == [2, 2, 2, 2]
-    no_author = _signature_priority(e.ctx.services, None, [])
+    no_author = _signature_priority(e.ctx.services, [], [])
     assert [no_author(d) for d in ("example.com", "attacker.org")] == [0, 2]
+    # ruling R34: a signature is rank 1 when it aligns with any author domain
+    two = _signature_priority(e.ctx.services, ["attacker.org", "bank.net"], [])
+    assert [two(d) for d in ("attacker.org", "mail.bank.net", "other.net")] == [1, 1, 2]
 
 
 class Spy:
@@ -363,24 +366,28 @@ async def test_the_limits_come_from_the_settings(
     assert (len(call["signatures"]), call["max_body_variants"]) == (3, 4)
 
 
-async def test_the_parse_wait_is_bounded_by_half_the_budget(
-        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+async def test_the_key_lookups_never_wait_for_the_parse(
+        etc_dir: Path, fake_clock: FakeClock, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """Re-review M2: a slow parse (it only orders the signatures) may use at most half of
-    the DKIM budget; verification then starts in header order with the time left."""
-    budgets: list[float] = []
-
-    async def slow_parse(ctx: Any, budget_s: float = 1.0) -> Any:
-        budgets.append(budget_s)
-        await asyncio.sleep(5)
-        raise AssertionError("not reached")
-    monkeypatch.setattr(authchecks, "parsed", slow_parse)
+    """Ruling R34 (review M2's first point): the authors that rank the signatures come from
+    the header block on the event loop, so the key lookups start at HEADER and the job is
+    submitted at once, even while the check pool (which runs the parse) is full."""
     key_dns(monkeypatch)
-    e, _ = env(etc_dir, fake_clock, pool, tmp_path, SIGNED, **{"checks.dkim.timeout_ms": 1000})
-    spy = Spy()
-    assert e.ctx.services is not None
-    monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
-    started = time.monotonic()
-    assert await run(e) == NEUTRAL
-    assert budgets == [0.5]
-    assert spy.at and spy.at[0] - started < 0.8  # after about 0.5 s, not after the parse
+    busy = CheckPool(1, 0)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e, _ = env(etc_dir, fake_clock, busy, tmp_path, SIGNED,
+                   **{"checks.dkim.timeout_ms": 1000})
+        spy = Spy()
+        assert e.ctx.services is not None
+        monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
+        started = time.monotonic()
+        assert await run(e) == NEUTRAL
+        assert spy.at and spy.at[0] - started < 0.1
+        assert e.txn.parsed is None and busy.overflows == 0
+    finally:
+        release.set()
+        await blocker
+        busy.close()

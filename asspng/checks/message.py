@@ -13,6 +13,7 @@ import email.policy
 import asyncio
 import email.utils
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from email.message import Message
 from typing import TYPE_CHECKING, BinaryIO
@@ -20,7 +21,8 @@ from typing import TYPE_CHECKING, BinaryIO
 
 from asspng.checks.base import Unevaluated, wait_budget
 from asspng.checks.pool import PoolBusy
-from asspng.checks.relay import admission_net, received_values
+from asspng.checks.relay import admission_net
+from asspng.smtp.address import AddressError, normalize_domain
 from asspng.smtp.headers import split_header
 
 if TYPE_CHECKING:
@@ -67,9 +69,9 @@ def _decode_subject(value: str) -> str:
     return _readable(text)
 
 
-def _from_addresses(values: list[str]) -> tuple[str, ...]:
+def _listed_addresses(values: Sequence[str]) -> tuple[str, ...]:
     found: list[str] = []
-    for _name, addr in email.utils.getaddresses(values):
+    for _name, addr in email.utils.getaddresses(list(values)):
         addr = addr.strip()
         if not addr:
             continue
@@ -143,14 +145,10 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
         values.setdefault(name.lower(), []).append(value)
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
     body_text, charsets = _walk(msg, max(0, max_body_bytes))
-    try:
-        from_addresses = _from_addresses(values.get("from", []))
-    except Exception:  # malformed address list
-        from_addresses = ()
     return ParsedMessage(
         fields=fields,
         subject=subject,
-        from_addresses=from_addresses,
+        from_addresses=from_addresses(values.get("from", [])),
         from_fields=len(values.get("from", [])),
         received=tuple(values.get("received", [])),
         body_text=body_text,
@@ -190,39 +188,69 @@ def header_block(txn: TransactionInfo) -> bytes:
     return txn.header
 
 
-# A From: value longer than this (all From: fields together) is not given to getaddresses on
-# the event loop: on 256 KiB of adversarial text it took up to 0.4 s here (scratchpad
-# r33/getaddr_cost.py), on 4 KiB about 6 ms. A longer one is read for its addresses only.
+# ``From:`` values longer than this (all fields together) are not given to getaddresses: on
+# 256 KiB of adversarial text it took up to 0.4 s here (scratchpad r33/getaddr_cost.py), on
+# 4 KiB about 6 ms. Longer ones are scanned for their address candidates instead.
 FALLBACK_FROM_BYTES = 4096
-FALLBACK_FROM_FIELDS = 64  # more From: fields are read for their addresses only, too
+FALLBACK_FROM_FIELDS = 64  # more From: fields are scanned, too
 # A From: field's value with its continuation lines, over the header with a LF in front (the
 # pattern starts with that LF, so the search jumps from LF to LF).
 _FROM_VALUE = re.compile(rb"\nfrom:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
-_ADDRESS = re.compile(rb"([^\s<>()\[\]\",;:@\\]+)@([A-Za-z0-9][A-Za-z0-9.-]*)")
+# An address candidate: "@" and a domain, with the word before it as the local part (empty
+# when the local part is quoted or absent: the domain is what names the author).
+_CANDIDATE = re.compile(r"([^\s<>()\[\]\",;:@\\]*)@([A-Za-z0-9][A-Za-z0-9.-]*)")
 
 
-def header_view(header: bytes) -> ParsedMessage:
-    """The ``From:`` and ``Received`` fields of a header block. On the event loop and
-    bounded: the
-    ``From:`` fields counted and their addresses read as ``parse_message`` reads them (a
-    value longer than ``FALLBACK_FROM_BYTES`` is read for its ``local@domain`` forms only),
-    and the ``Received`` fields (for the mail loop); no subject, field list or text, so the
-    content checks find nothing. More than ``FALLBACK_FROM_FIELDS`` ``From:`` fields are read
-    for their ``local@domain`` forms too. Message content: never logged."""
-    raws = [m.group(1) for m in _FROM_VALUE.finditer(b"\n" + header)]
-    if len(raws) <= FALLBACK_FROM_FIELDS and sum(map(len, raws)) <= FALLBACK_FROM_BYTES:
-        values = [_unfold(raw.decode("ascii", "surrogateescape")) for raw in raws]
+def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
+    """The addresses of raw ``From:`` field values, domains in lower case: the one author
+    extraction of the checks (ruling R34). Up to ``FALLBACK_FROM_FIELDS`` fields of at most
+    ``FALLBACK_FROM_BYTES`` together are read as address lists (``getaddresses``); longer
+    values, and lists that do not parse (Python's strict ``getaddresses`` then gives
+    nothing), are scanned for ``local@domain`` candidates, and every candidate counts, also
+    one in a comment or a display name: no padding can hide an author. Linear in the
+    values' length. Message content: never logged."""
+    if len(values) <= FALLBACK_FROM_FIELDS and sum(map(len, values)) <= FALLBACK_FROM_BYTES:
         try:
-            addresses = _from_addresses(values)
+            listed = _listed_addresses([_unfold(value) for value in values])
         except Exception:  # malformed address list
-            addresses = ()
-    else:
-        addresses = tuple(
-            f"{m.group(1).decode('ascii', 'replace')}@{m.group(2).decode('ascii').lower()}"
-            for m in _ADDRESS.finditer(b"\n".join(raws)))
-    return ParsedMessage(fields=(), subject="", from_addresses=addresses,
-                         from_fields=len(raws), received=tuple(received_values(header)),
-                         body_text="", charsets=(), header_text="")
+            listed = ()
+        if listed:
+            return listed
+    return tuple(f"{m.group(1)}@{m.group(2).lower()}"
+                 for m in _CANDIDATE.finditer("\n".join(values)))
+
+
+def author_addresses(header: bytes) -> tuple[str, ...]:
+    """The author addresses (every ``From:`` field) of a header block, read on the event
+    loop with ``from_addresses``: bounded by the session's header limit and linear (ruling
+    R34: DMARC, local_spoof and the DKIM ranking never wait for the pooled parse)."""
+    return from_addresses([m.group(1).decode("ascii", "surrogateescape")
+                           for m in _FROM_VALUE.finditer(b"\n" + header)])
+
+
+def authors(txn: TransactionInfo) -> tuple[str, ...]:
+    """The transaction's author addresses (``author_addresses`` of its header block), read
+    once and kept on the transaction."""
+    if txn.authors is None:
+        txn.authors = author_addresses(header_block(txn))
+    return txn.authors
+
+
+def author_domains(addresses: Sequence[str]) -> tuple[str, ...]:
+    """The distinct normalised domains of ``addresses``, in order; addresses without a
+    domain, with an address literal or a domain that does not normalise are left out."""
+    found: list[str] = []
+    for address in addresses:
+        _, at, raw = address.rpartition("@")
+        if not at or not raw:
+            continue
+        try:
+            domain = normalize_domain(raw)
+        except AddressError:
+            continue
+        if domain and not domain.startswith("[") and domain not in found:
+            found.append(domain)
+    return tuple(found)
 
 
 async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:

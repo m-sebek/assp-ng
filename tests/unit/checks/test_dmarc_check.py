@@ -161,19 +161,82 @@ async def test_reply_names_the_normalised_domain(etc_dir: Path, fake_clock: Fake
 
 @pytest.mark.parametrize("header", [
     b"To: x@example.net\r\n",
-    b"From: a@example.com, b@example.com\r\n",
-    b"From: a@example.com\r\nFrom: b@example.com\r\n",
+    b"From: undisclosed-recipients:;\r\n",
     b"From: a@[192.0.2.1]\r\n"])
-async def test_no_single_author_is_permerror(etc_dir: Path, fake_clock: FakeClock,
-                                             pool: CheckPool, tmp_path: Path,
-                                             header: bytes) -> None:
+async def test_no_author_is_permerror(etc_dir: Path, fake_clock: FakeClock,
+                                      pool: CheckPool, tmp_path: Path,
+                                      header: bytes) -> None:
+    """No author domain at all keeps R31's permerror (spec 10: a known limit)."""
     e = env(etc_dir, fake_clock, pool, tmp_path, header=header,
             **{"checks.dmarc.score_none": 4})
     r = await run(e)
     assert r.hit and r.msg_score == 4 and not r.enforce
-    assert r.reason == "DMARC permerror: no single From: address"
+    assert r.reason == "DMARC permerror: no From: address"
     assert e.txn.auth.dmarc == DmarcResult("permerror", "", "")
     assert e.txn.log["dmarc"] == "permerror()"
+    assert e.dns.calls == []
+
+
+OTHER_TXT = "_dmarc.other.com"
+
+
+@pytest.mark.parametrize("header", [
+    b"From: a@example.com, x@other.com\r\n",
+    b"From: x@other.com\r\nFrom: a@example.com\r\n"],
+    ids=["two-addresses", "two-fields"])
+async def test_every_author_domain_is_evaluated_and_the_strictest_policy_applies(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        header: bytes) -> None:
+    """Ruling R34, RFC 7489 6.6.1 (review, out of scope of R33: a second author made DMARC
+    permerror, delivered under the policy action): each distinct author domain is
+    evaluated; the failing one with the strictest published policy decides."""
+    e = env(etc_dir, fake_clock, pool, tmp_path,
+            {(TXT, "TXT"): ["v=DMARC1; p=reject"], (OTHER_TXT, "TXT"): ["v=DMARC1; p=none"]},
+            header=header, **{"dmarc.action": "policy"})
+    r = await run(e)
+    assert r.hit and r.enforce
+    assert r.reply == Reply.of(550, "5.7.1 DMARC policy of example.com rejects this message")
+    assert e.txn.auth.dmarc == DmarcResult("fail", "example.com", "reject")
+    assert sorted(e.dns.calls) == [(TXT, "TXT"), (OTHER_TXT, "TXT")]
+
+
+async def test_dmarc_passes_only_when_every_author_domain_passes(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    records = {(TXT, "TXT"): ["v=DMARC1; p=reject"], (OTHER_TXT, "TXT"): ["v=DMARC1; p=none"]}
+    header = b"From: a@example.com, x@other.com\r\n"
+    e = env(etc_dir, fake_clock, pool, tmp_path, records, header=header,
+            **{"dmarc.action": "policy", "checks.dmarc.score_none": 2})
+    e.txn.auth.dkim = [DkimSignature("example.com", "s", "pass")]
+    r = await run(e)  # example.com passes, other.com fails its p=none
+    assert r.hit and not r.enforce and r.msg_score == 2
+    assert e.txn.auth.dmarc == DmarcResult("fail", "other.com", "none")
+    e = env(etc_dir, fake_clock, pool, tmp_path, records, header=header,
+            **{"dmarc.action": "policy"})
+    e.txn.auth.dkim = [DkimSignature("example.com", "s", "pass"),
+                       DkimSignature("other.com", "s", "pass")]
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dmarc is not None and e.txn.auth.dmarc.result == "pass"
+    e = env(etc_dir, fake_clock, pool, tmp_path, {(TXT, "TXT"): ["v=DMARC1; p=reject"]},
+            header=header, **{"dmarc.action": "policy"})
+    e.txn.auth.dkim = [DkimSignature("example.com", "s", "pass")]
+    assert await run(e) == NEUTRAL  # other.com publishes nothing: none, not pass
+    assert e.txn.auth.dmarc == DmarcResult("none", "other.com", "")
+
+
+async def test_too_many_author_domains_fail_as_reject(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """More than ``MAX_AUTHOR_DOMAINS`` distinct author domains are not looked up one by
+    one (each costs DNS queries): RFC 7489 6.6.1 lets the receiver reject such a message,
+    so it fails with the reject policy and no query is made."""
+    from asspng.checks.authchecks import MAX_AUTHOR_DOMAINS
+    many = ", ".join(f"a@d{n}.com" for n in range(MAX_AUTHOR_DOMAINS + 1))
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=none"),
+            header=f"From: {many}\r\n".encode(), **{"dmarc.action": "policy"})
+    r = await run(e)
+    assert r.hit and r.enforce
+    assert r.reply == Reply.of(550, "5.7.1 DMARC: too many author domains")
+    assert r.reason == f"DMARC fail: more than {MAX_AUTHOR_DOMAINS} author domains"
+    assert e.txn.auth.dmarc == DmarcResult("fail", "", "reject")
     assert e.dns.calls == []
 
 
@@ -194,19 +257,22 @@ async def test_prefetch_starts_the_author_query_once(
     assert e.dns.calls == [(TXT, "TXT")]
 
 
-async def test_an_author_that_could_not_be_read_is_not_evaluated(
+async def test_the_author_needs_no_thread(
         etc_dir: Path, fake_clock: FakeClock, tmp_path: Path) -> None:
-    """The parse that names the author could not run (a full pool): ruling R34, DMARC is not
-    evaluated (it was neutral) and stores nothing."""
+    """Ruling R34: the author is read from the header block on the event loop, so a full
+    check pool (it held the parse that named the author: neutral before R33, the header
+    view in R33) cannot keep DMARC from its evidence."""
     busy = CheckPool(1, 0)
     release = threading.Event()
     first = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
     await asyncio.sleep(0.05)
     try:
-        e = env(etc_dir, fake_clock, busy, tmp_path, record("v=DMARC1; p=reject"))
-        with pytest.raises(Unevaluated):
-            await run(e)
-        assert e.txn.auth.dmarc is None and "dmarc" not in e.txn.log
+        e = env(etc_dir, fake_clock, busy, tmp_path, record("v=DMARC1; p=reject"),
+                **{"dmarc.action": "policy"})
+        r = await run(e)
+        assert r.hit and r.enforce
+        assert e.txn.auth.dmarc == DmarcResult("fail", "example.com", "reject")
+        assert busy.overflows == 0
     finally:
         release.set()
         await first

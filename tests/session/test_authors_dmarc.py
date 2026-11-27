@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Ruling R34, section 4: DMARC for every author. The review (out of R33's scope, probe
+``test_probe_two_from.py``) delivered a p=reject spoof under the policy action when its
+``From:`` named a second address or it carried a second ``From:`` field: DMARC was permerror
+without a policy. Now every distinct author domain is evaluated (RFC 7489 6.6.1) and the
+strictest published policy applies; DMARC passes only when every author domain passes. The
+authors come from one bounded reader over the header block, also above its size bound."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from asspng.smtp.replies import Reply
+from tests.conftest import FakeClock
+from tests.session.test_exhaustion_routes import REJECTS
+from tests.session.test_v1_checks_e2e import (  # noqa: F401 (the start fixture)
+    BANK,
+    BANK_PEER,
+    OTHER,
+    OTHER_PEER,
+    QUEUED,
+    RCPT,
+    SELECTOR,
+    Start,
+    bank_key,
+    envelope,
+    greylist_round,
+    layer,
+    plain,
+    records,
+    start,
+)
+from tests.support.dkim_keys import sign
+from tests.support.fake_dns import FakeDns
+
+PAD = b"(" + b"x" * 5000 + b")"
+SHAPES = {
+    "control": lambda m: m,
+    "second-address": lambda m: m.replace(b"From: service@bank.example.net\r\n",
+                                          b"From: service@bank.example.net, x@y.example\r\n"),
+    "second-field": lambda m: b"From: x@y.example\r\n" + m,
+    "long-padded-from": lambda m: m.replace(
+        b"From: service@bank.example.net\r\n",
+        b"From: " + PAD + b" (x@y.example) service@bank.example.net " + PAD + b"\r\n"),
+}
+
+
+@pytest.mark.parametrize("shape", list(SHAPES))
+async def test_a_spoof_with_more_authors_is_rejected_by_the_strictest_policy(
+        start: Start, etc_dir: Path, fake_clock: FakeClock, shape: str) -> None:  # noqa: F811
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    proxy = await start(OTHER_PEER, dns=FakeDns(records()))
+    helo, author = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, author)
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, author) == Reply.of(250, "2.0.0 Ok")
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(SHAPES[shape](plain(author)) + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author][-1]
+    assert reply == REJECTS, (reply, record.extra)
+    assert record.extra["dmarc"] == "fail(reject)"
+
+
+async def test_a_message_whose_authors_all_pass_is_delivered(
+        start: Start, etc_dir: Path, fake_clock: FakeClock) -> None:  # noqa: F811
+    """Two author domains of the bank, both aligned with its signature: DMARC passes."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    dns = FakeDns({**records(), (f"_dmarc.mail.{BANK}", "TXT"): ["v=DMARC1; p=reject"]})
+    proxy = await start(BANK_PEER, dns=dns)
+    helo, sender = f"mail.{BANK}", f"statements@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    key, _ = bank_key()
+    message = plain(sender).replace(f"From: {sender}\r\n".encode(),
+                                    f"From: {sender}, alerts@mail.{BANK}\r\n".encode())
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender) == Reply.of(250, "2.0.0 Ok")
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(sign(message, BANK, SELECTOR, key) + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = proxy.maillog[-1]
+    assert reply == QUEUED, (reply, record.extra)
+    assert record.extra["dmarc"] == "pass(reject)"

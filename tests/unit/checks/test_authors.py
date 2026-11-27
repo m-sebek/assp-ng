@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Ruling R34, section 4: one author reader. DMARC, local_spoof and the DKIM ranking read the
+authors (RFC 5322 ``From:``) from the buffered header block on the event loop, never from the
+pooled parse, with one extraction function over the raw ``From:`` values (the parse uses it
+too). Up to ``FALLBACK_FROM_BYTES`` it parses the address list (``getaddresses``); above that
+bound, or when the list cannot be parsed, every ``local@domain`` candidate counts as an
+author (review M8: a long From: padded with comments, or an address with a quoted local
+part, no longer hides the author)."""
+from __future__ import annotations
+
+import io
+import time
+from types import SimpleNamespace
+from typing import Any, cast
+
+from asspng.checks.message import (
+    FALLBACK_FROM_BYTES,
+    author_addresses,
+    author_domains,
+    authors,
+    from_addresses,
+    parse_message,
+)
+
+ORDINARY = (b"Received: from a (a [1.2.3.4]) by mx.example.com; Thu, 19 Nov 2026\r\n"
+            b"From: Service <Service@Bank.Example.NET>\r\nTo: bob@example.com\r\n",
+            b"From: a@b.example,\r\n c@d.example\r\nSubject: x\r\n",
+            b"FROM: \"x@evil.example\" <ceo@bank.example>\r\n",
+            b"From: a@b.example\r\nfrom: c@d.example\r\n",
+            b"From: (comment @x.example) a@b.example\r\n",
+            b"Subject: no author\r\n")
+
+
+def test_the_reader_reads_ordinary_authors_as_the_parse_does() -> None:
+    for header in ORDINARY:
+        full = parse_message(io.BytesIO(header + b"\r\nbody\r\n"), 100)
+        assert author_addresses(header) == full.from_addresses, header
+
+
+def test_several_authors_are_all_read() -> None:
+    assert author_addresses(b"From: service@bank.example, x@y.example\r\n") == (
+        "service@bank.example", "x@y.example")
+    assert author_addresses(b"From: x@y.example\r\nFrom: service@bank.example\r\n") == (
+        "x@y.example", "service@bank.example")
+
+
+def test_above_the_bound_every_candidate_is_an_author() -> None:
+    """A From: over the bound padded with comments around the bank's address: the comment
+    addresses count too, so the bank is an author (review M8: the scan must not let the
+    padding choose the author)."""
+    pad = b"(" + b"x" * FALLBACK_FROM_BYTES + b")"
+    header = b"From: " + pad + b" (evil@attacker.example) service@bank.example " + pad + b"\r\n"
+    assert author_addresses(header) == ("evil@attacker.example", "service@bank.example")
+
+
+def test_a_quoted_local_part_above_the_bound_still_names_its_domain() -> None:
+    header = b"From: \"" + b"x" * FALLBACK_FROM_BYTES + b"\"@bank.example\r\n"
+    assert author_domains(author_addresses(header)) == ("bank.example",)
+
+
+def test_an_address_list_that_does_not_parse_is_scanned() -> None:
+    """Python's strict getaddresses gives nothing for a malformed list: its candidates then
+    count, so a malformed From: is not "no author"."""
+    for value, domains in ((b"x@evil.example, <broken@@bank.example>",
+                            ("evil.example", "bank.example")),
+                           (b"service@bank.example <>", ("bank.example",)),
+                           (b"<service@bank.example> x@evil.example",
+                            ("bank.example", "evil.example"))):
+        assert author_domains(author_addresses(b"From: " + value + b"\r\n")) == domains
+
+
+def test_no_author_at_all() -> None:
+    assert author_addresses(b"Subject: x\r\n") == ()
+    assert author_addresses(b"From: undisclosed-recipients:;\r\n") == ()
+    assert author_domains(("a@[192.0.2.1]", "nodomain", "b@")) == ()
+
+
+def test_author_domains_are_normalised_and_distinct() -> None:
+    assert author_domains(("a@Bank.Example.", "b@bank.example", "c@other.example")) == (
+        "bank.example", "other.example")
+
+
+def test_one_function_for_the_parse_and_the_reader() -> None:
+    long = "(" + "x" * FALLBACK_FROM_BYTES + ") a@b.example"
+    full = parse_message(io.BytesIO(f"From: {long}\r\n\r\nbody\r\n".encode()), 100)
+    assert full.from_addresses == from_addresses([long]) == ("a@b.example",)
+
+
+def test_the_reader_is_cached_on_the_transaction() -> None:
+    txn = SimpleNamespace(header=b"From: a@b.example\r\n", message=None, authors=None)
+    assert authors(cast(Any, txn)) == ("a@b.example",)
+    txn.header = b"From: c@d.example\r\n"
+    assert authors(cast(Any, txn)) == ("a@b.example",)
+
+
+def test_the_reader_is_cheap_on_the_event_loop() -> None:
+    for header in (b"a:\r\n" * 60000 + b"From: " + b"(" * 3000 + b"x@y.example\r\n",
+                   b"From: " + b"a@b.example, " * 18000 + b"\r\n",
+                   b"From: x@y.example\r\n" * 13000):
+        best = min(_timed(header) for _ in range(3))
+        assert best < 0.03, (best, header[:20])
+
+
+def _timed(header: bytes) -> float:
+    started = time.perf_counter()
+    author_addresses(header)
+    return time.perf_counter() - started

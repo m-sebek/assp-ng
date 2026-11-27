@@ -21,13 +21,12 @@ from asspng.checks.base import (
     wait_budget,
 )
 from asspng.checks.lookups import Lookups
-from asspng.checks.message import ParsedMessage, header_block, parsed
+from asspng.checks.message import author_domains, authors, header_block
 from asspng.checks.pool import Ticket
 from asspng.checks.relay import admission_net, ip_for
 from asspng.checks.sender import sender_domains, signer_covers
 from asspng.checks.services import CheckServices
 from asspng.net.lookup import Answer, Dns
-from asspng.smtp.address import AddressError, normalize_domain
 from asspng.smtp.replies import Reply
 
 _SCORED = {"fail": "fail", "softfail": "softfail", "neutral": "neutral",
@@ -190,8 +189,9 @@ class DkimCheck:
 
     At the HEADER prefetch the check reads the signature fields from the header block on
     the event loop (ruling R33), ranks them (ruling R28b: those covering a local domain,
-    then those aligned with the ``From:`` domain as DMARC reads it, then the rest; at most
-    ``checks.dkim.max_signatures``) and looks their keys up through the session's lookups
+    then those aligned with any author domain as DMARC reads it, then the rest; at most
+    ``checks.dkim.max_signatures``; the authors come from the header block too, never from
+    the pooled parse: ruling R34) and looks their keys up through the session's lookups
     and the core resolver. The job goes to a worker once the lookups are in, or when
     ``DKIM_KEYS_SHARE`` of the budget is over, with the records as data: a lookup that did
     not answer is a ``temperror`` signature and holds no worker. A signature over the size
@@ -225,22 +225,15 @@ class DkimCheck:
 
         async def compute() -> list[DkimSignature] | None:
             # The job ends two margins before the check's budget and the wait for it one
-            # margin before (re-review M1, as the regex checks do); the parse wait and the
-            # key lookups count.
+            # margin before (re-review M1, as the regex checks do); the key lookups count.
             started = time.monotonic()
             deadline = started + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
             found = header_signatures(header_block(txn))  # on the event loop (R33)
             if not found:
                 return []
-            parse_s = timeout_s / 2  # the parse only orders the signatures (re-review M2)
-            try:
-                async with asyncio.timeout(parse_s):
-                    message: ParsedMessage | None = await parsed(ctx, parse_s)
-            except Exception:  # parse failure, pool busy or timeout: From: is unknown
-                message = None
-            priority = _signature_priority(
-                services, _author_of(message) if message is not None else None,
-                sender_domains(ctx, message.from_addresses if message is not None else ()))
+            addresses = authors(txn)  # on the event loop, no parse to wait for (R34)
+            priority = _signature_priority(services, author_domains(addresses),
+                                           sender_domains(ctx, addresses))
             order = signature_order([(s.domain, s.selector) for s in found], priority, limit)
             chosen = [found[idx] for idx in order]
             keys = await _dkim_keys(lookups, services.dns, txn.number, chosen,
@@ -360,16 +353,30 @@ class _LookupsDns:
         return answer
 
 
+# More distinct author domains than this are not looked up one by one (each costs up to two
+# DNS queries): RFC 7489 6.6.1 lets a receiver reject a message with several authors, and
+# such a message fails with the reject policy (ruling R34; legitimate mail has one author).
+MAX_AUTHOR_DOMAINS = 10
+_STRICTNESS = {"reject": 3, "quarantine": 2, "none": 1, "": 0}
+R_TOO_MANY_AUTHORS = Reply.of(550, "5.7.1 DMARC: too many author domains")
+
+
 class DmarcCheck:
-    """DMARC (RFC 7489) for the ``From:`` domain, after SPF and DKIM. The ``_dmarc`` query
-    starts at HEADER, while the other checks run. ``dmarc.action`` says what a failure
-    leads to: ``score`` adds the score of the published policy; ``policy`` follows it
-    (``reject`` refuses the message, ``quarantine`` marks it). It fails only on evidence:
-    with ``spf`` or ``dkim`` not evaluated (off, exempt, no originating address) the result
-    is ``temperror``, which is neutral, as it is when the ``_dmarc`` queries do not answer
-    within the check's timeout. Ruling R34: when SPF or DKIM (or the author domain) could
-    not be evaluated because of the proxy's own resources and no aligned pass decides,
-    DMARC is not evaluated either (the message is tempfailed in score mode)."""
+    """DMARC (RFC 7489) for every author domain, after SPF and DKIM. The authors are read
+    from the header block on the event loop (``message.authors``, ruling R34), and the
+    ``_dmarc`` queries start at HEADER, while the other checks run. With several distinct
+    author domains (several addresses in ``From:``, several ``From:`` fields; RFC 7489
+    6.6.1, DMARCbis) each is evaluated: DMARC passes only when every one passes, and the
+    failing domain with the strictest published policy (reject, quarantine, none) decides.
+    More than ``MAX_AUTHOR_DOMAINS`` fail with the reject policy; no author at all is
+    ``permerror``. ``dmarc.action`` says what a failure leads to: ``score`` adds the score
+    of the published policy; ``policy`` follows it (``reject`` refuses the message,
+    ``quarantine`` marks it). It fails only on evidence: with ``spf`` or ``dkim`` not
+    evaluated (off, exempt, no originating address) the result is ``temperror``, which is
+    neutral, as it is when the ``_dmarc`` queries do not answer within the check's
+    timeout. Ruling R34: when SPF or DKIM could not be evaluated because of the proxy's own
+    resources and no aligned pass decides, DMARC is not evaluated either (the message is
+    tempfailed in score mode)."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
@@ -385,43 +392,40 @@ class DmarcCheck:
         dns = ctx.services.dns
         number = txn.number
 
-        async def compute() -> str | None:
-            domain = await _author_domain(ctx)
-            if domain is not None:  # start the author query now; the evaluation reuses it
+        domains = author_domains(authors(txn))  # on the event loop (ruling R34)
+        if len(domains) <= MAX_AUTHOR_DOMAINS:
+            for domain in domains:  # start the author queries now; the evaluation reuses them
                 name = f"_dmarc.{domain}"
                 lookups.start_dns(f"t{number}:dns:TXT:{name}", dns, name, "TXT")
-            return domain
-
-        lookups.start(f"t{number}:dmarc", compute)
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None or ctx.services is None:
             return NEUTRAL
         txn = ctx.txn
-        # The check ends itself a margin before the engine would (review I7): the author
-        # domain may wait for the parse, the evaluation for two sequential TXT queries.
+        # The check ends itself a margin before the engine would (review I7): each author
+        # domain's evaluation waits for up to two sequential TXT queries.
         budget_s = wait_budget(cast(int, ctx.setting("checks.dmarc.timeout_ms")) / 1000)
         deadline = asyncio.get_running_loop().time() + budget_s
-        try:
-            async with asyncio.timeout_at(deadline):
-                domain = await ctx.lookups.get(f"t{txn.number}:dmarc")
-        except Unevaluated:  # the author domain could not be read (ruling R34)
-            raise
-        except Exception:  # out of time
-            return NEUTRAL
-        if domain is None:
+        domains = author_domains(authors(txn))
+        if not domains:
             outcome = DmarcResult("permerror", "", "")
+        elif len(domains) > MAX_AUTHOR_DOMAINS:
+            outcome = DmarcResult("fail", "", "reject")
         else:
-            assert isinstance(domain, str)
+            dns = _LookupsDns(ctx.lookups, ctx.services.dns, txn.number)
+            psl, spf, dkim = ctx.services.psl, txn.auth.spf, txn.auth.dkim
+
+            async def one(domain: str) -> DmarcResult:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        return await evaluate_dmarc(dns, psl, domain, spf, dkim)
+                except TimeoutError:  # the _dmarc queries did not answer in time
+                    return DmarcResult("temperror", domain, "")
             try:
-                async with asyncio.timeout_at(deadline):
-                    outcome = await evaluate_dmarc(
-                        _LookupsDns(ctx.lookups, ctx.services.dns, txn.number),
-                        ctx.services.psl, domain, txn.auth.spf, txn.auth.dkim)
-            except TimeoutError:  # the _dmarc queries did not answer in time
-                outcome = DmarcResult("temperror", domain, "")
+                outcomes = await asyncio.gather(*(one(domain) for domain in domains))
             except Exception:  # a lookup that failed
                 return NEUTRAL
+            outcome = _strictest(outcomes)
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
         missing = [name for name in ("spf", "dkim") if name in txn.unevaluated]
@@ -442,9 +446,14 @@ class DmarcCheck:
         by_policy = action == "policy" and policy in ("reject", "quarantine")
         would = ("reject" if policy == "reject" else "mark") if by_policy else "score"
         if permerror:
-            reason = "DMARC permerror: no single From: address"
+            reason = "DMARC permerror: no From: address"
+        elif not outcome.domain:
+            reason = f"DMARC fail: more than {MAX_AUTHOR_DOMAINS} author domains"
         else:
             reason = f"DMARC fail for {outcome.domain}, policy {policy}, action {would}"
+        if by_policy and policy == "reject" and not outcome.domain:
+            return CheckResult(True, enforce=True, msg_score=msg, ip_score=ip_score,
+                               reason=reason, reply=R_TOO_MANY_AUTHORS)
         if by_policy and policy == "reject":
             text = f"5.7.1 DMARC policy of {outcome.domain} rejects this message"
             return CheckResult(True, enforce=True, msg_score=msg, ip_score=ip_score,
@@ -457,43 +466,37 @@ class DmarcCheck:
         return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
 
 
-def _signature_priority(services: CheckServices, author: str | None,
+def _strictest(outcomes: Sequence[DmarcResult]) -> DmarcResult:
+    """The result of several author domains (RFC 7489 6.6.1): a failure with the strictest
+    policy, else a temporary error, else a domain without a policy, else the first pass."""
+    failed = [o for o in outcomes if o.result == "fail"]
+    if failed:
+        return max(failed, key=lambda o: _STRICTNESS.get(o.policy, 0))
+    for result in ("temperror", "none"):
+        found = [o for o in outcomes if o.result == result]
+        if found:
+            return max(found, key=lambda o: _STRICTNESS.get(o.policy, 0))
+    return outcomes[0]
+
+
+def _signature_priority(services: CheckServices, authors: Sequence[str],
                         domains: Sequence[str]) -> Callable[[str], int]:
     """The order in which DKIM verifies the signatures within its one deadline (ruling
     R28b), by ``d=``: 0 when it covers a local domain (a local domain itself, or a parent
     of one of the message's local sender ``domains`` in the same organisational domain, as
-    ``local_spoof`` reads it), 1 when it aligns (relaxed, as DMARC reads it) with the
-    ``author`` domain, 2 otherwise. The first two groups' keys live in our own DNS and in
-    the author domain's, which a forger does not control."""
+    ``local_spoof`` reads it), 1 when it aligns (relaxed, as DMARC reads it) with any of the
+    ``authors`` domains (ruling R34), 2 otherwise. The first two groups' keys live in our
+    own DNS and in the author domains', which a forger does not control."""
     psl = services.psl
     index = services.domains()
     local = [domain for domain in domains if index.is_local(domain)]
-    org = psl.org_domain(author) if author is not None else None
+    orgs = {psl.org_domain(author) for author in authors}
 
     def rank(signer: str) -> int:
         if signer and (index.is_local(signer)
                        or any(signer_covers(psl, signer, domain) for domain in local)):
             return 0
-        if org is not None and psl.org_domain(signer) == org:
+        if signer and psl.org_domain(signer) in orgs:
             return 1
         return 2
     return rank
-
-
-async def _author_domain(ctx: CheckContext) -> str | None:
-    """The normalised domain of the single ``From:`` address, or None."""
-    return _author_of(await parsed(ctx))
-
-
-def _author_of(message: ParsedMessage) -> str | None:
-    """The normalised domain of the message's single ``From:`` address, or None."""
-    if message.from_fields != 1 or len(message.from_addresses) != 1:
-        return None
-    _, at, raw = message.from_addresses[0].rpartition("@")
-    if not at:
-        return None
-    try:
-        domain = normalize_domain(raw)
-    except AddressError:
-        return None
-    return None if not domain or domain.startswith("[") else domain

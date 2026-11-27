@@ -2,7 +2,9 @@
 """LocalSpoofCheck: a local domain in the envelope sender or From: needs SPF or DKIM."""
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -204,6 +206,26 @@ async def test_an_authenticating_pass_decides_without_the_missing_evidence(
     e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com", spf=None)
     e.txn.unevaluated["spf"] = "no SPF thread was free in time"
     assert (await run(e)).hit  # DKIM evaluated without a signature, From: is local
+
+
+async def test_the_from_addresses_need_no_thread(
+        etc_dir: Path, fake_clock: FakeClock, tmp_path: Path) -> None:
+    """Ruling R34: the authors come from the header block on the event loop; with the
+    check pool full a forged local From: still hits, and any author counts."""
+    busy = CheckPool(1, 0)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e = env(etc_dir, fake_clock, busy, tmp_path, "a@other.sk",
+                "x@other.sk, boss@example.com")
+        r = await run(e)
+        assert r.hit and r.reason == "unauthenticated local sender domain example.com"
+        assert busy.overflows == 0
+    finally:
+        release.set()
+        await blocker
+        busy.close()
 
 
 async def test_spf_not_evaluated_is_neutral_for_the_envelope_domain(

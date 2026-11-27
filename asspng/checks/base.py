@@ -186,6 +186,7 @@ class TransactionInfo:
     # message tempfailed as not checked adds none (its retry is checked again).
     held_ip: list[tuple[int, str, str]] = field(default_factory=list)
     spf_ticket: Ticket | None = None  # the admission record of this transaction's SPF job
+    authors: tuple[str, ...] | None = None  # the From: addresses (``message.authors``)
 
 
 @dataclass
