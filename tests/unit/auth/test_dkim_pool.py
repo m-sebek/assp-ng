@@ -213,6 +213,28 @@ async def test_a_networks_next_job_waits_behind_its_own_not_others(
         pool.close()
 
 
+async def test_a_networks_smallest_message_is_verified_first(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R34 (review B4): a network's waiting DKIM jobs go by message size, the
+    smallest first: a small genuine message is not cut behind its network's large ones."""
+    slow_verification(monkeypatch, 0.5, b"s=slow;")
+    pool = thread_pool(1, 8, per_network=1)
+    started: list[float] = []
+    try:
+        padding = b"x" * 200_000 + b"\r\n"
+        large = [asyncio.ensure_future(verify(pool, signed_by("slow", message=MSG + padding),
+                                              net="A", timeout_s=5.0)) for _ in range(3)]
+        await asyncio.sleep(0.1)
+        began = time.monotonic()
+        small = await verify(pool, signed_by("fast"), net="A", timeout_s=1.2)
+        started.append(time.monotonic() - began)
+        assert small == [DkimSignature("example.com", "fast", "pass")]
+        assert started[0] < 0.9  # after the running job only, not after all three
+        await asyncio.gather(*large)
+    finally:
+        pool.close()
+
+
 @pytest.mark.parametrize("holder", ["A", "B"], ids=["own-network", "other-network"])
 async def test_a_job_held_back_past_its_deadline_is_not_evaluated(
         monkeypatch: pytest.MonkeyPatch, holder: str) -> None:

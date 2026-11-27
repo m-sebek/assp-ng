@@ -8,7 +8,10 @@ Submissions beyond the bound raise ``PoolBusy`` at once.
 
 Each job belongs to a client network (``net``: the relay origin's network for relay sessions,
 else the session's). A network may hold at most ``per_network`` running jobs; its further
-jobs wait behind its own, never in front of other networks' jobs. When a thread frees, it
+jobs wait behind its own, never in front of other networks' jobs. A network's waiting jobs
+are served by their ``cost``, the cheapest first, equal costs in arrival order (ruling R34:
+the DKIM pool gives the message size, so a network's small message is not cut behind its
+large ones; jobs without a cost keep their arrival order). When a thread frees, it
 goes to the first network that may start a job: first the networks that run none and were
 not served since their jobs began to wait, in the order they began, then the others, least
 recently served first. So an attacking network's backlog delays another network's job by
@@ -21,8 +24,10 @@ tempfails the message instead of reading the missing result as a pass or a failu
 from __future__ import annotations
 
 import asyncio
+import bisect
 import collections
 import concurrent.futures
+import itertools
 import logging
 import threading
 import time
@@ -63,12 +68,17 @@ class _Job:
     fn: Callable[..., Any]
     args: tuple[object, ...]
     future: concurrent.futures.Future[Any]
+    order: tuple[int, int] = (0, 0)  # (cost, arrival): its place among its network's jobs
+
+
+def _order(job: _Job) -> tuple[int, int]:
+    return job.order
 
 
 @dataclass(eq=False)
 class _Net:
     running: int = 0
-    waiting: collections.deque[_Job] = field(default_factory=collections.deque)
+    waiting: list[_Job] = field(default_factory=list)  # by ``_Job.order``
 
 
 class _Admission:
@@ -82,6 +92,7 @@ class _Admission:
         self._limit = limit
         self._clock = clock
         self._unfinished = 0
+        self._arrivals = itertools.count()
         self._nets: dict[str, _Net] = {}
         # Networks with waiting jobs: those that run none and were not served since they
         # began to wait, in the order they began, then the others, least recently served
@@ -89,9 +100,9 @@ class _Admission:
         self._fresh: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._served: collections.OrderedDict[str, None] = collections.OrderedDict()
 
-    def submit(self, job: _Job, key: str) -> list[_Job] | None:
-        """Admit ``job`` for network ``key``; None when the pool is full. Returns the jobs
-        to start now."""
+    def submit(self, job: _Job, key: str, cost: int = 0) -> list[_Job] | None:
+        """Admit ``job`` of ``cost`` for network ``key``; None when the pool is full.
+        Returns the jobs to start now."""
         with self._lock:
             if self._unfinished >= self._limit:
                 return None
@@ -101,7 +112,8 @@ class _Admission:
             ticket = job.ticket
             ticket.net, ticket.submitted, ticket.started = key, now, None
             ticket.done = False
-            net.waiting.append(job)
+            job.order = (cost, next(self._arrivals))
+            bisect.insort(net.waiting, job, key=_order)
             if key not in self._fresh and key not in self._served:
                 # a network running jobs was served: it queues behind the others
                 (self._served if net.running else self._fresh)[key] = None
@@ -145,7 +157,7 @@ class _Admission:
             if key is None:
                 break
             net = self._nets[key]
-            job = net.waiting.popleft()
+            job = net.waiting.pop(0)
             self._fresh.pop(key, None)
             self._served.pop(key, None)
             if net.waiting:
@@ -192,8 +204,10 @@ class CheckPool:
         self.overflows = 0
 
     async def run(self, fn: Callable[..., T], *args: object, timeout_s: float, net: str = "",
-                  ticket: Ticket | None = None, start_s: float | None = None) -> T:
-        """``fn(*args)`` in a thread for network ``net``, waiting at most ``timeout_s``.
+                  ticket: Ticket | None = None, start_s: float | None = None,
+                  cost: int = 0) -> T:
+        """``fn(*args)`` in a thread for network ``net``, waiting at most ``timeout_s``;
+        ``cost`` orders it among its network's waiting jobs (the cheapest first).
         Raises ``PoolBusy`` when the pool is full, ``TimeoutError`` when the job did not
         finish in time (a job that did not start then never runs; one that did runs on and
         keeps its place), or did not start within ``start_s`` when that is given (it is
@@ -201,7 +215,7 @@ class CheckPool:
         ticket = ticket if ticket is not None else Ticket()
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
         job = _Job(ticket, fn, args, future)
-        start = self._admission.submit(job, net)
+        start = self._admission.submit(job, net, cost)
         if start is None:
             self.overflows += 1
             try:

@@ -327,6 +327,57 @@ async def test_another_networks_message_is_not_delayed_by_an_attacking_network(
     assert record.extra["dkim"] == f"pass({BANK})"
 
 
+def large_slow_signed(subject: str) -> bytes:
+    """A large message of the attacker's own domain (its DKIM job keeps a worker 1.5 s)."""
+    key, _ = bank_key()
+    body = plain(f"x@{SLOW}", subject) + b"filler line of the large message\r\n" * 6000
+    return sign(body, SLOW, "slow", key)
+
+
+async def test_a_forwarded_message_is_not_cut_behind_its_networks_large_ones(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review B4: a forwarder outside the bank's SPF (SPF fails there) delivers a genuine
+    bank message with its signature intact, behind three large messages of its own network
+    (each keeps the network's one DKIM share 1.5 s). Served in arrival order the bank's job
+    waited past its 3 s budget: R33 made its signature permerror (550), R34's 451 would
+    delay it again. Served smallest first (ruling R34) it runs after the job running now:
+    DKIM and DMARC pass, delivered."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n'
+          "checks.dkim.timeout_ms = 3000\n")
+    slow_verification(monkeypatch, 1.5, b"s=slow;")
+    pool = thread_pool(1, 64, per_network=1)
+    proxy = await start(OTHER_PEER, dkim=pool, dns=with_slow_key())
+    helo, author = f"mx.{OTHER}", f"service@{BANK}"
+    await greylist_round(proxy, fake_clock, helo, f"x@{SLOW}", "alice@example.com")
+    await greylist_round(proxy, fake_clock, helo, author)
+    key, _ = bank_key()
+    dialogs = [proxy.dialog() for _ in range(4)]
+    clients = [await d.__aenter__() for d in dialogs]
+    try:
+        for n, c in enumerate(clients[:3]):
+            assert await envelope(c, helo, f"x@{SLOW}", "alice@example.com") == \
+                Reply.of(250, "2.0.0 Ok")
+            assert (await c.send("DATA")).code == 354
+            await c.send_raw(large_slow_signed(f"large {n}") + b".\r\n")
+        await asyncio.sleep(0.3)  # the first large job runs, two wait
+        bank = clients[3]
+        assert await envelope(bank, helo, author) == Reply.of(250, "2.0.0 Ok")
+        assert (await bank.send("DATA")).code == 354
+        await bank.send_raw(sign(plain(author), BANK, SELECTOR, key) + b".\r\n")
+        reply = await bank.reply(timeout=30.0)
+        for c in clients[:3]:
+            await c.reply(timeout=30.0)
+    finally:
+        for d in dialogs:
+            await d.__aexit__(None, None, None)
+    await proxy.wait_sessions(timeout=30.0)
+    [record] = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author]
+    assert reply == QUEUED, (reply, record.extra)
+    assert record.extra["dkim"] == f"pass({BANK})" and record.extra["spf"] == "fail"
+    assert record.extra["dmarc"] == "pass(reject)"
+
+
 @pytest.mark.parametrize("held", [False, True], ids=["control", "own-network-held"])
 async def test_a_message_held_back_past_its_dkim_deadline_is_tempfailed(
         start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811

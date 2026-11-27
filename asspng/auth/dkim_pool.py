@@ -325,7 +325,8 @@ class DkimPool:
         the pool reads it and closes it) in a worker process, with the key records
         ``keys`` the proxy looked up (ruling R33). ``signatures`` are ``(index, d=, s=)`` in
         the order to verify them (``asspng.auth.dkim.header_signatures``, ranked and capped);
-        ``net`` is the client network the job counts for.
+        ``net`` is the client network the job counts for; among its network's waiting jobs
+        the smallest message goes first (ruling R34).
 
         The job's ``deadline`` (``time.monotonic``) is by default ``timeout_s`` less two
         margins from now; the wait for it ends a margin after it, so one margin before
@@ -342,10 +343,15 @@ class DkimPool:
         seen: set[int] = set()  # filled by the driver thread, after each progress entry
         begun = threading.Event()
         try:
+            size = _message_size(reader)  # a seek: the job's cost among its network's
+        except (OSError, ValueError):
+            size = 0  # the driver finds the reader broken: not evaluated
+        try:
             found = await self._drivers.run(
                 self._job, reader, signatures, keys, max_body_variants, timeout_s, end,
                 progress, seen, begun,
-                timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()), net=net)
+                timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()), net=net,
+                cost=size)
         except PoolBusy:
             reader.close()
             return None

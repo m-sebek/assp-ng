@@ -80,6 +80,47 @@ async def test_a_network_holds_at_most_its_share(gate: Gate) -> None:
         pool.close()
 
 
+async def test_a_networks_cheapest_waiting_job_goes_first(gate: Gate) -> None:
+    """Ruling R34 (review B4): within one network the waiting jobs are served by their
+    ``cost`` (the DKIM pool gives the message size), the cheapest first, equal costs in
+    arrival order; jobs without a cost keep their arrival order."""
+    pool = CheckPool(1, 16, per_network=1)
+    try:
+        jobs = [asyncio.ensure_future(pool.run(gate.job(name), timeout_s=5, net="A",
+                                               cost=cost))
+                for name, cost in (("run", 9), ("big", 50), ("small", 1), ("mid1", 10),
+                                   ("tiny", 0), ("mid2", 10))]
+        await until(lambda: gate.started == ["run"])
+        for _ in range(5):
+            running = gate.started[-1]
+            gate.open(running)
+            await until(lambda: gate.started[-1] != running or len(gate.started) == 6)
+        gate.open_all()
+        await asyncio.gather(*jobs)
+        assert gate.started == ["run", "tiny", "small", "mid1", "mid2", "big"]
+    finally:
+        pool.close()
+
+
+async def test_costs_never_reorder_the_networks(gate: Gate) -> None:
+    """Across networks the round robin stays: a cheap job of A does not pass B's turn."""
+    pool = CheckPool(1, 16, per_network=1)
+    try:
+        jobs = [asyncio.ensure_future(pool.run(gate.job(name), timeout_s=5, net=name[0],
+                                               cost=cost))
+                for name, cost in (("a0", 5), ("a1", 9), ("b0", 100), ("a2", 1))]
+        await until(lambda: gate.started == ["a0"])
+        for _ in range(3):
+            running = gate.started[-1]
+            gate.open(running)
+            await until(lambda: gate.started[-1] != running or len(gate.started) == 4)
+        gate.open_all()
+        await asyncio.gather(*jobs)
+        assert gate.started == ["a0", "b0", "a2", "a1"]
+    finally:
+        pool.close()
+
+
 async def test_networks_take_turns(gate: Gate) -> None:
     """Round robin: with one thread, an attacking network's queue never delays another
     network's job by more than the job running now."""
