@@ -5,6 +5,12 @@ Each check runs all its file searches in one job of the check pool, so a slow pa
 stalls the event loop (``RegexFile.search`` has a deadline and may release the GIL). Matched
 text and patterns never reach a reason or a log line; reasons name the file and the rule
 lines.
+
+Ruling R34: a check whose job could not run (a full pool, no thread in time), whose job
+waited for a thread and then had a rule file cut by the job's deadline, or whose message
+parse could not run, is not evaluated (maillog ``content=unevaluated``). A rule file that
+reaches its own deadline (``regex.search_timeout_ms``), or the job's deadline in a job that
+started at once, depends on the content: its matches so far count, as before.
 """
 from __future__ import annotations
 
@@ -19,9 +25,11 @@ from asspng.checks.base import (
     CheckResult,
     Mode,
     Phase,
+    Unevaluated,
     check_budget,
 )
 from asspng.checks.message import ParsedMessage, parsed
+from asspng.checks.pool import PoolBusy, Ticket
 from asspng.checks.regexfile import RegexFile, RegexHits, Rule
 from asspng.checks.relay import admission_net
 
@@ -32,27 +40,30 @@ Plan = list[tuple[str, tuple[str, ...]]]  # a rule file name and the texts it is
 
 
 def _search_files(jobs: tuple[Job, ...], timeout_s: float, max_hits: int,
-                  job_deadline: float) -> list[RegexHits]:
-    """Pool job: per file, the distinct rules hit in any of its texts (at most ``max_hits``).
-    Each file has one deadline for all its texts (spec 4.10: ``timeout_s`` per file and
-    message), and none goes past ``job_deadline`` (``time.monotonic``), so the job returns
-    before its caller stops waiting. A timeout ends that file's search; its hits so far
-    count."""
+                  job_deadline: float) -> tuple[list[RegexHits], bool]:
+    """Pool job: per file, the distinct rules hit in any of its texts (at most ``max_hits``),
+    and whether ``job_deadline`` cut a file before its own deadline. Each file has one
+    deadline for all its texts (spec 4.10: ``timeout_s`` per file and message), and none
+    goes past ``job_deadline`` (``time.monotonic``), so the job returns before its caller
+    stops waiting. A timeout ends that file's search; its hits so far count."""
     found: list[RegexHits] = []
+    cut = False
     for rule_file, texts in jobs:
         rules: dict[int, Rule] = {}
         timed_out = False
         timeout_line: int | None = None
-        deadline = min(time.monotonic() + timeout_s, job_deadline)
+        own = time.monotonic() + timeout_s
+        deadline = min(own, job_deadline)
         for text in texts:
             hits = rule_file.search(text, deadline=deadline, max_hits=max_hits)
             for rule in hits.rules:
                 rules.setdefault(rule.line, rule)
             if hits.timed_out:
                 timed_out, timeout_line = True, hits.timeout_line
+                cut = cut or job_deadline < own
                 break
         found.append(RegexHits(tuple(rules.values())[:max_hits], timed_out, timeout_line))
-    return found
+    return found, cut
 
 
 class _RegexCheck:
@@ -61,6 +72,7 @@ class _RegexCheck:
     name: str
     phases: frozenset[Phase]
     exempt = frozenset({"trusted", "authenticated"})
+    files: tuple[str, ...] = ()  # the rule files ``_plan`` may name
 
     def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
         raise NotImplementedError
@@ -70,7 +82,9 @@ class _RegexCheck:
         services = ctx.services
         started = time.monotonic()
         check_s = check_budget(ctx, self.name)
-        message = await parsed(ctx, check_s)
+        if not any(services.regex.get(name).rules for name in self.files):
+            return NEUTRAL  # nothing to search: the parse is not needed
+        message = await parsed(ctx, check_s)  # Unevaluated when it could not run (R34)
         plan = [(name, texts) for name, texts in self._plan(ctx, message) if texts]
         jobs = tuple((services.regex.get(name), texts) for name, texts in plan)
         if not any(rule_file.rules for rule_file, _ in jobs):
@@ -81,10 +95,20 @@ class _RegexCheck:
         # end the check, and the wait for it ends one margin before; only a job that never
         # got a thread still times out.
         engine_end = started + check_s
-        results = await services.pool.run(
-            _search_files, jobs, timeout_s, max_hits, engine_end - 2 * WAIT_MARGIN_S,
-            timeout_s=max(0.0, engine_end - WAIT_MARGIN_S - time.monotonic()),
-            net=admission_net(ctx))
+        ticket = Ticket()
+        try:
+            results, cut = await services.pool.run(
+                _search_files, jobs, timeout_s, max_hits, engine_end - 2 * WAIT_MARGIN_S,
+                timeout_s=max(0.0, engine_end - WAIT_MARGIN_S - time.monotonic()),
+                net=admission_net(ctx), ticket=ticket)
+        except PoolBusy:
+            raise Unevaluated("the check pool is full", "content") from None
+        except TimeoutError:
+            raise Unevaluated("the regex job got no thread in time", "content") from None
+        waited = (ticket.started or ticket.submitted) - ticket.submitted
+        if cut and waited > WAIT_MARGIN_S:  # the time it waited for a thread was missing
+            raise Unevaluated("the regex job started late and its deadline cut a rule file",
+                              "content")
         found = [(name, hits) for (name, _), hits in zip(plan, results)]
         for name, hits in found:
             if hits.timed_out:
@@ -120,6 +144,7 @@ class RegexBlackCheck(_RegexCheck):
 
     name = "regex_black"
     phases = frozenset({Phase.BODY})
+    files = ("black",)
 
     def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
         return [("black", (message.header_text + "\n" + message.body_text,))]
@@ -131,6 +156,7 @@ class RegexBombCheck(_RegexCheck):
 
     name = "regex_bomb"
     phases = frozenset({Phase.BODY})
+    files = ("bomb", "suspicious", "charsets")
 
     def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
         text = (message.header_text + "\n" + message.body_text,)
@@ -143,6 +169,7 @@ class RegexHeaderCheck(_RegexCheck):
 
     name = "regex_header"
     phases = frozenset({Phase.HEADER})
+    files = ("header", "subject", "sender")
 
     def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:
         senders = list(message.from_addresses)

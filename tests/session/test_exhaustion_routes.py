@@ -6,6 +6,9 @@ probed three routes through the whole proxy; each probe is a regression test her
 - The busy DKIM pool (C1): tiny messages whose key lookups hang held every DKIM worker.
 - The CPU route (C2): forged signatures cost a body hash each, cut by CPU contention.
 - The shared check pool: one session's MAIL/RSET cycles with hanging SPF filled it.
+
+Ruling R34: what the proxy still cannot evaluate because of its own resources tempfails the
+message (451 4.3.0) instead of failing open or counting as evidence.
 """
 from __future__ import annotations
 
@@ -53,6 +56,7 @@ from tests.support.fake_dns import FakeDns
 SLOW = "slow.attacker.example"  # its name servers never answer
 HANG_S = 3600.0
 REJECTS = Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+UNCHECKED = Reply.of(451, "4.3.0 Message could not be checked now, try again later")
 
 
 def hanging_keys() -> FakeDns:
@@ -272,9 +276,9 @@ async def test_mail_rset_cycles_cannot_switch_dmarc_off(
     cycles with a sender domain whose SPF lookups hang left ten SPF jobs running (RSET only
     stopped waiting for them) and filled the check pool, so the spoof's parse timed out and
     DMARC was neutral: 250 for a p=reject spoof. Now a session has one SPF job outstanding;
-    with four such sessions (the network's other connections) the spoof waits for its own
-    network's share, which is self-inflicted: SPF none and the header view of the message,
-    so DMARC fails."""
+    the network's held share (one thread at the harness's pool size) keeps the spoof's
+    parse from a thread: ruling R34, the message is not checked and tempfailed (R33 counted
+    it as evidence)."""
     layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
     proxy = await start(OTHER_PEER, dns=FakeDns(records()))
     hanging_spf(monkeypatch)
@@ -298,12 +302,9 @@ async def test_mail_rset_cycles_cannot_switch_dmarc_off(
         for d in dialogs:
             await d.__aexit__(None, None, None)
     await proxy.wait_sessions(timeout=30.0)
-    assert reply == REJECTS, reply
-    record = [r for r in proxy.maillog if r.txn is not None and r.result == "rejected"][-1]
-    assert record.extra["dmarc"] == "fail(reject)"
-    # with four sessions the spoof's own SPF job waits for its network: none when it never
-    # gets to run in time, fail when one of the network's jobs ends just before
-    assert record.extra["spf"] in (("fail",) if attackers == 1 else ("fail", "none"))
+    assert reply == UNCHECKED, reply
+    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author][-1]
+    assert record.result == "tempfailed" and record.extra["content"] == "unevaluated"
 
 
 def peers(*order: tuple[str, int]) -> Callable[[], tuple[str, int]]:
@@ -366,14 +367,14 @@ async def test_another_networks_message_is_not_delayed_by_an_attacking_network(
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["control", "own-network-held"])
-async def test_a_message_held_back_by_its_own_network_has_no_dkim_evidence(
+async def test_a_message_held_back_past_its_dkim_deadline_is_tempfailed(
         start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
         monkeypatch: pytest.MonkeyPatch, held: bool) -> None:
-    """Ruling R33's self-inflicted rule end to end: a network whose own DKIM job keeps its
-    share (one job, 2 s) past the next message's deadline (1 s) gets that message counted
-    as no evidence (every signature permerror). Here the next message carries a genuine
-    bank signature from a server outside the bank's SPF: with no DKIM evidence DMARC fails
-    the bank's p=reject (550); without the held share (control) it passes."""
+    """A network whose own DKIM job keeps its share (one job, 2 s) past the next message's
+    deadline (1 s). R33 counted that message as no evidence (every signature permerror),
+    so a genuine bank signature from a server outside the bank's SPF failed DMARC (550,
+    review B4). Ruling R34: DKIM is not evaluated and the message is tempfailed; without
+    the held share (control) it passes."""
     layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n'
           "checks.dkim.timeout_ms = 1000\n")
     layer(etc_dir, "user.d", "alice@example.com", "checks.dkim.timeout_ms = 5000\n")
@@ -400,8 +401,8 @@ async def test_a_message_held_back_by_its_own_network_has_no_dkim_evidence(
     await proxy.wait_sessions(timeout=30.0)
     [record] = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author]
     if held:
-        assert reply == REJECTS, reply
-        assert record.extra["dkim"] == "fail" and record.extra["dmarc"] == "fail(reject)"
+        assert reply == UNCHECKED, reply
+        assert record.extra["dkim"] == "unevaluated" and record.result == "tempfailed"
     else:
         assert reply == QUEUED, reply
         assert record.extra["dkim"] == f"pass({BANK})"

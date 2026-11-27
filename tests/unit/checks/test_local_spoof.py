@@ -10,7 +10,7 @@ import pytest
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, SpfResult
-from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, CheckResult, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
 from asspng.checks.sender import LocalSpoofCheck
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -171,6 +171,39 @@ async def test_dkim_not_evaluated_is_neutral(etc_dir: Path, fake_clock: FakeCloc
     domain and for a From: domain alike."""
     e = env(etc_dir, fake_clock, pool, tmp_path, sender, from_header, spf("fail"), dkim=None)
     assert await run(e) == NEUTRAL
+
+
+@pytest.mark.parametrize("sender,from_header", [
+    ("a@example.com", None), ("a@other.sk", "a@example.com")])
+async def test_dkim_the_proxy_could_not_evaluate_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path, sender: str,
+        from_header: str | None) -> None:
+    """Ruling R34: DKIM missing because of the proxy's own resources (recorded by the
+    engine) is no neutral evidence for a local domain: the check is not evaluated."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, sender, from_header, spf("fail"), dkim=None)
+    e.txn.unevaluated["dkim"] = "no worker in time"
+    with pytest.raises(Unevaluated, match="example.com"):
+        await run(e)
+
+
+async def test_spf_the_proxy_could_not_evaluate_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf=None)
+    e.txn.unevaluated["spf"] = "no SPF thread was free in time"
+    with pytest.raises(Unevaluated):
+        await run(e)
+
+
+async def test_an_authenticating_pass_decides_without_the_missing_evidence(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """SPF passed for the envelope domain: DKIM's missing evidence cannot change that; a
+    definitive forgery of another local domain still hits."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, "pass", dkim=None)
+    e.txn.unevaluated["dkim"] = "no worker in time"
+    assert await run(e) == NEUTRAL
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com", spf=None)
+    e.txn.unevaluated["spf"] = "no SPF thread was free in time"
+    assert (await run(e)).hit  # DKIM evaluated without a signature, From: is local
 
 
 async def test_spf_not_evaluated_is_neutral_for_the_envelope_domain(

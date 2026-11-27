@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 from collections.abc import Mapping
 from typing import Any
 
@@ -12,7 +13,8 @@ import spf  # type: ignore[import-untyped]
 
 from asspng.auth import spf as asspf
 from asspng.auth.results import SpfResult
-from asspng.checks.pool import CheckPool, PoolBusy
+from asspng.checks.base import Unevaluated
+from asspng.checks.pool import CheckPool, PoolBusy, Ticket
 
 Zone = Mapping[tuple[str, str], list[Any]]
 
@@ -106,7 +108,8 @@ def test_uppercase_result_is_normalised(monkeypatch: pytest.MonkeyPatch) -> None
     assert check("a@example.com").result == "permerror"
 
 
-async def test_pool_busy_is_temperror() -> None:
+async def test_a_full_pool_is_not_evaluated() -> None:
+    """Ruling R34: a full pool is our own resource, not DNS trouble: Unevaluated (spf)."""
     pool = CheckPool(1, 0)
     release = threading.Event()
     first = asyncio.ensure_future(pool.run(lambda: release.wait(5), timeout_s=10))
@@ -114,8 +117,59 @@ async def test_pool_busy_is_temperror() -> None:
     try:
         with pytest.raises(PoolBusy):
             await pool.run(asspf.check_spf, "192.0.2.1", "a@example.com", "h", timeout_s=1)
-        result = await asspf.check_spf_pooled(pool, "192.0.2.1", "a@example.com", "h", 1)
-        assert result == SpfResult("temperror", "example.com", "mailfrom")
+        with pytest.raises(Unevaluated) as info:
+            await asspf.check_spf_pooled(pool, "192.0.2.1", "a@example.com", "h", 1)
+        assert info.value.field == "spf"
+    finally:
+        release.set()
+        await first
+        pool.close()
+
+
+async def test_no_thread_in_time_is_not_evaluated() -> None:
+    pool = CheckPool(1, 4)
+    release = threading.Event()
+    first = asyncio.ensure_future(pool.run(lambda: release.wait(5), timeout_s=10, net="B"))
+    await asyncio.sleep(0.05)
+    try:
+        ticket = Ticket()
+        started = time.monotonic()
+        with pytest.raises(Unevaluated, match="no SPF thread"):
+            await asspf.check_spf_pooled(pool, "192.0.2.1", "a@example.com", "h", 0.2,
+                                         net="A", ticket=ticket)
+        assert time.monotonic() - started < 0.5  # withdrawn after its start time
+        assert ticket.done and ticket.started is None
+    finally:
+        release.set()
+        await first
+        pool.close()
+
+
+async def test_pyspf_gets_its_own_time_from_the_jobs_start(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job that waited for a thread still gets pyspf's whole time: its DNS outcome does
+    not depend on the wait. One that overruns pyspf's own limit is temperror."""
+    pool = CheckPool(1, 4)
+    release = threading.Event()
+    first = asyncio.ensure_future(pool.run(lambda: release.wait(5), timeout_s=10, net="B"))
+    limits: list[float] = []
+
+    def check2(**kwargs: float) -> tuple[str, str]:
+        limits.append(kwargs["timeout"])
+        time.sleep(0.25)  # its DNS answers within its own time
+        return "pass", ""
+    monkeypatch.setattr(spf, "check2", check2)
+    try:
+        await asyncio.sleep(0.05)
+        job = asyncio.ensure_future(asspf.check_spf_pooled(
+            pool, "192.0.2.1", "a@example.com", "h", 0.4, net="A"))
+        await asyncio.sleep(0.3)  # it waited 0.3 of its 0.4 s for a thread
+        release.set()
+        assert await job == SpfResult("pass", "example.com", "mailfrom")
+        assert limits == [0.4]
+        monkeypatch.setattr(spf, "check2", lambda **k: (time.sleep(1.6), ("pass", ""))[1])
+        assert await asspf.check_spf_pooled(pool, "192.0.2.1", "a@example.com", "h", 0.4) \
+            == SpfResult("temperror", "example.com", "mailfrom")
     finally:
         release.set()
         await first

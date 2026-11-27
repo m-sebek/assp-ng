@@ -45,7 +45,11 @@ async def run_ss(e: DnsblEnv, subject: str, fields: tuple[str, ...] = ("Subject"
 
 
 async def run_loop(e: DnsblEnv, received: tuple[str, ...]) -> Any:
-    message(e, received=received)
+    """The mail loop check over a header block with these ``Received`` values; it reads
+    them from the header block itself, never from the pooled parse (ruling R34)."""
+    e.txn.parsed = None
+    e.txn.header = b"Subject: hi\r\n" + b"".join(
+        b"Received: " + value.encode() + b"\r\n" for value in received)
     return await MailLoopCheck().run(e.ctx, Phase.HEADER)
 
 
@@ -180,6 +184,18 @@ async def test_loop_hostname_matching(etc_dir: Path, fake_clock: FakeClock) -> N
     assert not (await run_loop(e, ("from a by mx.proxy.test.evil with SMTP",) * 10)).hit
     assert not (await run_loop(e, ("from a by x.mx.proxy.test with SMTP",) * 10)).hit
     assert not (await run_loop(e, ("from mx.proxy.test with SMTP",) * 10)).hit
+
+
+async def test_loop_needs_no_thread(etc_dir: Path, fake_clock: FakeClock) -> None:
+    """The check runs for every session (trusted and authenticated too): read on the
+    event loop, it never waits for the check pool, so it is never "not evaluated"."""
+    e = env(etc_dir, fake_clock)
+    assert e.ctx.services is not None
+    e.ctx.services.pool = cast(Any, None)  # any use of the pool would fail
+    folded = b"Received: from a\r\n\tby mx.proxy.test with SMTP; x\r\n"
+    e.txn.parsed, e.txn.header = None, b"Subject: hi\r\n" + folded * 10
+    r = await MailLoopCheck().run(e.ctx, Phase.HEADER)
+    assert r.hit and r.reason == "mail loop: 10 Received fields name this host"
 
 
 async def test_loop_max_own_setting(etc_dir: Path, fake_clock: FakeClock) -> None:

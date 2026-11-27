@@ -12,7 +12,7 @@ from typing import Any, cast
 
 import pytest
 
-from asspng.checks.base import Mode, Phase
+from asspng.checks.base import NEUTRAL, Mode, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
 from asspng.checks.regexchecks import RegexBlackCheck, RegexBombCheck, RegexHeaderCheck
 from asspng.checks.message import ParsedMessage
@@ -232,10 +232,10 @@ async def test_timeout_in_one_file_keeps_the_other_hits(
     assert "aaaa" not in line[0]
 
 
-async def test_pool_timeout_of_a_queued_job_propagates(
+async def test_a_queued_job_that_never_gets_a_thread_is_not_evaluated(
         etc_dir: Path, fake_clock: FakeClock) -> None:
-    """A job that never gets a thread within the check's budget: the engine counts the
-    TimeoutError as a timeout."""
+    """A job that never gets a thread within the check's budget (it was a timeout, neutral):
+    ruling R34, not evaluated."""
     busy = CheckPool(1, 1)
     release = threading.Event()
     blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
@@ -244,8 +244,66 @@ async def test_pool_timeout_of_a_queued_job_propagates(
         e = env(etc_dir, fake_clock, busy, library(black="x\n"),
                 policy={"checks.regex_black.timeout_ms": 200})
         message(e, body="x")
-        with pytest.raises(TimeoutError):
+        with pytest.raises(Unevaluated, match="no thread in time") as info:
             await RegexBlackCheck().run(e.ctx, Phase.BODY)
+        assert info.value.field == "content"
+    finally:
+        release.set()
+        await blocker
+        busy.close()
+
+
+async def test_a_full_pool_is_not_evaluated(etc_dir: Path, fake_clock: FakeClock) -> None:
+    busy = CheckPool(1, 0)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e = env(etc_dir, fake_clock, busy, library(black="x\n"))
+        message(e, body="x")
+        with pytest.raises(Unevaluated, match="pool is full"):
+            await RegexBlackCheck().run(e.ctx, Phase.BODY)
+    finally:
+        release.set()
+        await blocker
+        busy.close()
+
+
+async def test_a_job_that_waited_and_was_cut_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The job got its thread late and the job's deadline cut a rule file before that
+    file's own deadline: the time it waited is what was missing (ruling R34). The same cut
+    in a job that started at once depends on the content: its hits count (next test)."""
+    busy = CheckPool(1, 2)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    e = env(etc_dir, fake_clock, busy, library(black=f"aaaaab\n{SLOW}\n"),
+            policy={"checks.regex_black.timeout_ms": 400}, **{"regex.search_timeout_ms": 1500})
+    message(e, body=SLOW_BODY)
+    try:
+        check = asyncio.ensure_future(RegexBlackCheck().run(e.ctx, Phase.BODY))
+        await asyncio.sleep(0.15)
+        release.set()  # the job starts 0.15 s late and its deadline cuts black.txt
+        with pytest.raises(Unevaluated, match="started late"):
+            await check
+    finally:
+        release.set()
+        await blocker
+        busy.close()
+
+
+async def test_a_check_without_rules_needs_no_parse(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    busy = CheckPool(1, 0)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    try:
+        e = env(etc_dir, fake_clock, busy, library(header="x\n"))
+        e.txn.parsed = None  # the parse would find the pool full
+        for check in (RegexBlackCheck(), RegexBombCheck()):
+            assert await check.run(e.ctx, Phase.BODY) == NEUTRAL
     finally:
         release.set()
         await blocker

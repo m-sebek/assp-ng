@@ -4,19 +4,20 @@ in the proxy process. dkimpy does its linear work on the message in C and holds 
 the while, so in a thread of the proxy one 50 MiB message froze every session for seconds.
 
 ``checks.dkim.processes`` workers (``asspng.auth.dkim_worker``) are started through
-multiprocessing's fork server (forking the multi-threaded proxy itself is unsafe), each with
-a driver thread of its own: at most ``processes`` jobs run, at most ``pool.queue`` more wait,
-and a job beyond that is refused at once (``PoolBusy``: DKIM is not evaluated). A client
-network has at most ``checks.dkim.per_network`` jobs in the workers; its further jobs wait
-behind its own, never in front of other networks' (ruling R33, ``asspng.checks.pool``), and
-one its own network held back past its deadline has its unverified signatures counted as
-``permerror`` (no evidence) instead of not evaluated. The driver
-thread reads the message from the reader opened on the event loop (ruling R7b) and writes it
-to the worker's pipe in chunks, so the event loop never copies or pickles it, together with
-the signatures to verify (ranked by the proxy, ruling R28b) and their key records (looked up
-by the proxy: the workers never do DNS, ruling R33), and collects each result as the worker
-reports it. A job has a hard deadline: a worker still busy then is killed (the results it reported
-count, the rest are ``temperror``) and replaced, so the pool never shrinks.
+multiprocessing's fork server (forking the multi-threaded proxy itself is unsafe), each with a
+driver thread of its own: at most ``processes`` jobs run, at most ``pool.queue`` more wait, and
+a job beyond that is refused at once (``PoolBusy``: DKIM is not evaluated). A client network
+has at most ``checks.dkim.per_network`` jobs in the workers; its further jobs wait behind its
+own, never in front of other networks' (ruling R33, ``asspng.checks.pool``). A job that cannot
+start before its deadline, whoever's load held it back, is not evaluated (ruling R34: the check
+then tempfails the message). The driver thread reads the message from the reader opened on the
+event loop (ruling R7b) and writes it to the worker's pipe in chunks, so the event loop never
+copies or pickles it, together with the signatures to verify (ranked by the proxy, ruling R28b)
+and their key records (looked up by the proxy: the workers never do DNS, ruling R33), and
+collects each result as the worker reports it. A job has a hard deadline: a worker still busy
+then is killed (the results it reported count; the caller learns which through ``reported``)
+and replaced, so the pool never shrinks. A worker that fails otherwise (it crashed or was
+killed from outside) is replaced too, and its job is not evaluated.
 
 Memory: each busy worker holds one message (at most ``max_message_size``) plus a few MiB
 for its pieces (measured in the R31 report); the proxy process holds one 1 MiB chunk per job.
@@ -39,7 +40,7 @@ from asspng.auth.dkim import KeyTable
 from asspng.auth.dkim_worker import process_main
 from asspng.auth.results import DkimSignature
 from asspng.checks.base import WAIT_MARGIN_S, wait_budget
-from asspng.checks.pool import CheckPool, PoolBusy, Ticket
+from asspng.checks.pool import CheckPool, PoolBusy
 
 _log = logging.getLogger("asspng.checks")
 
@@ -202,7 +203,9 @@ class _Slot:
             progress: list[DkimSignature], reported: set[int]) -> list[DkimSignature] | None:
         """One job on this slot's worker (see ``DkimPool.verify``); ``progress`` holds a
         ``temperror`` per signature, replaced as the worker reports results, and
-        ``reported`` the positions reported."""
+        ``reported`` the positions reported. None (not evaluated) when the message cannot
+        be read, no worker can start, or the worker failed for another reason than the
+        job's deadline."""
         try:
             size = _message_size(reader)
         except (OSError, ValueError):
@@ -238,13 +241,14 @@ class _Slot:
             self.discard(worker)
             return None
         except Exception as exc:
+            self.discard(worker)
             if killed.is_set():
                 _log.info("a DKIM worker process overran its job's deadline and was replaced")
-            elif not self._pool.closed:
+                return list(progress)  # the deadline cut the signatures not reported
+            if not self._pool.closed:
                 _log.warning("a DKIM worker process failed (%s) and was replaced",
                              type(exc).__name__)
-            self.discard(worker)
-            return list(progress)
+            return None
         finally:
             timer.cancel()
 
@@ -315,8 +319,8 @@ class DkimPool:
 
     async def verify(self, reader: BinaryIO, *, signatures: JobSignatures, keys: KeyTable,
                      max_body_variants: int, timeout_s: float,
-                     deadline: float | None = None, net: str = ""
-                     ) -> list[DkimSignature] | None:
+                     deadline: float | None = None, net: str = "",
+                     reported: set[int] | None = None) -> list[DkimSignature] | None:
         """Verify the ``signatures`` of the message of ``reader`` (opened on the event loop;
         the pool reads it and closes it) in a worker process, with the key records
         ``keys`` the proxy looked up (ruling R33). ``signatures`` are ``(index, d=, s=)`` in
@@ -326,37 +330,34 @@ class DkimPool:
         The job's ``deadline`` (``time.monotonic``) is by default ``timeout_s`` less two
         margins from now; the wait for it ends a margin after it, so one margin before
         ``timeout_s`` (re-review M1). One result per signature: those not verified when the
-        job or the wait ends are ``temperror``. ``None`` (not evaluated) when the pool and
-        its queue are full, the job did not start before its deadline, or the message
-        cannot be read. A job held back by its own network (ruling R33: more than half of
-        its time spent waiting while ``net`` held its share of the workers) is
-        self-inflicted: the signatures it did not verify are ``permerror``, no evidence,
-        instead of temperror or not evaluated."""
+        job or the wait ends are ``temperror``, and ``reported`` (when given) receives the
+        positions the worker did report, so the caller can tell a signature the deadline
+        cut from one the worker answered. ``None`` (not evaluated) when the pool and its
+        queue are full, the job did not start before its deadline (whoever's load held it
+        back), the message cannot be read or the worker failed (ruling R34)."""
         end = (time.monotonic() + wait_budget(timeout_s, 2 * WAIT_MARGIN_S)
                if deadline is None else deadline)
         progress = [DkimSignature(domain, selector, "temperror")
                     for _, domain, selector in signatures]
-        reported: set[int] = set()
+        seen: set[int] = set()  # filled by the driver thread, after each progress entry
         begun = threading.Event()
-        ticket = Ticket()
         try:
             found = await self._drivers.run(
                 self._job, reader, signatures, keys, max_body_variants, timeout_s, end,
-                progress, reported, begun,
-                timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()), net=net,
-                ticket=ticket)
+                progress, seen, begun,
+                timeout_s=max(0.0, end + WAIT_MARGIN_S - time.monotonic()), net=net)
         except PoolBusy:
             reader.close()
             return None
-        except asyncio.TimeoutError:
+        except asyncio.TimeoutError:  # the job may still run: the positions first
             reader.close()
+            done = set(seen)
             found = list(progress) if begun.is_set() else None
         except BaseException:
             reader.close()
             raise
-        if not ticket.self_inflicted(end):
-            return found
-        if found is None and begun.is_set():
-            return None  # unreadable, or no worker could start: our trouble
-        return [sig if pos in reported else DkimSignature(sig.domain, sig.selector, "permerror")
-                for pos, sig in enumerate(progress)]
+        else:
+            done = seen
+        if reported is not None:
+            reported.update(done)
+        return found

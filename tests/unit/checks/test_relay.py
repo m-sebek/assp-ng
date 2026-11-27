@@ -609,20 +609,21 @@ async def test_no_ip_score_ever_reaches_the_relay(etc_dir: Path,
         nets.append(net)
 
     engine = CheckEngine([Hit()], sink, _raise)
+    # BODY: the IP scores of the end-of-DATA phases are sent when it ends (ruling R34)
     system = {"checks.penalty_box.mode": "monitor"}
     e = relay_env(etc_dir, fake_clock, **system)
     e.session.client_ip = parse_ip("10.0.0.25")  # a backup MX in the LAN
     e.session.net_key = "10.0.0.25/32"
-    await engine.run_phase(Phase.HEADER, e.ctx)
+    await engine.run_phase(Phase.BODY, e.ctx)
     assert nets == [ORIGIN_NET]  # results without a network: the origin's
     e.txn.origin_ip, e.txn.origin_net = None, ""
-    await engine.run_phase(Phase.HEADER, e.ctx)
+    await engine.run_phase(Phase.BODY, e.ctx)
     e.ctx.txn = None
     await engine.run_phase(Phase.CONNECT, e.ctx)
     assert nets == [ORIGIN_NET]  # unknown origin: nobody
     e = relay_env(etc_dir, fake_clock, **system)
     e.session.auth_user = "u@example.com"
-    await engine.run_phase(Phase.HEADER, e.ctx)
+    await engine.run_phase(Phase.BODY, e.ctx)
     assert nets == [ORIGIN_NET]
 
 

@@ -60,9 +60,27 @@ class CheckResult:
     enforce: bool = False  # a hit that blocks in SCORE mode too (MONITOR and TEST only log)
     mark: str = ""  # forces the warning band, with this text in X-ASSP-NG-Warning
     ip_net: str = ""  # network key for the IP score; empty means the session's
+    # Non-empty: the check could not produce its evidence because of the proxy's own
+    # resources (ruling R34), and this says why; such a result never scores.
+    unevaluated: str = ""
 
 
 NEUTRAL = CheckResult(False)
+
+
+class Unevaluated(Exception):
+    """A check's evidence could not be produced because of the proxy's own resources (ruling
+    R34: no thread or worker in time, a full pool, a job that did not end, a read error):
+    neither a pass nor a failure. A check raises it (or returns a result with
+    ``unevaluated``); the engine then tempfails the message when the check is in block or
+    score mode (``R_UNCHECKED``). ``field`` names the maillog field that shows
+    ``unevaluated`` ("" for none). The reason never carries message content."""
+
+    def __init__(self, reason: str, field: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.field = field
+
 
 WAIT_MARGIN_S = 0.05
 
@@ -160,6 +178,14 @@ class TransactionInfo:
     origin_net: str = ""
     parsed: ParsedMessage | None = None
     header: bytes = b""  # the message's header block, once it is buffered (HEADER phase)
+    # Ruling R34: the checks whose results were not evaluated (any mode), with the reason;
+    # those in block or score mode (``affected``) tempfail the message at the end of DATA.
+    unevaluated: dict[str, str] = field(default_factory=dict)
+    affected: list[str] = field(default_factory=list)
+    # The IP scores of the end-of-DATA phases, sent once the message's outcome is known: a
+    # message tempfailed as not checked adds none (its retry is checked again).
+    held_ip: list[tuple[int, str, str]] = field(default_factory=list)
+    spf_ticket: Ticket | None = None  # the admission record of this transaction's SPF job
 
 
 @dataclass

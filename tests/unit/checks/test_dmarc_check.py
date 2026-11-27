@@ -13,7 +13,7 @@ import pytest
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, DmarcResult, SpfResult
 from asspng.checks.authchecks import DmarcCheck
-from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, CheckResult, Phase, Unevaluated
 from asspng.checks.engine import CheckEngine, Outcome
 from asspng.checks.pool import CheckPool
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
@@ -194,20 +194,59 @@ async def test_prefetch_starts_the_author_query_once(
     assert e.dns.calls == [(TXT, "TXT")]
 
 
-async def test_lookup_failure_is_neutral_and_stores_nothing(
+async def test_an_author_that_could_not_be_read_is_not_evaluated(
         etc_dir: Path, fake_clock: FakeClock, tmp_path: Path) -> None:
+    """The parse that names the author could not run (a full pool): ruling R34, DMARC is not
+    evaluated (it was neutral) and stores nothing."""
     busy = CheckPool(1, 0)
     release = threading.Event()
     first = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
     await asyncio.sleep(0.05)
     try:
         e = env(etc_dir, fake_clock, busy, tmp_path, record("v=DMARC1; p=reject"))
-        assert await run(e) == NEUTRAL
+        with pytest.raises(Unevaluated):
+            await run(e)
         assert e.txn.auth.dmarc is None and "dmarc" not in e.txn.log
     finally:
         release.set()
         await first
         busy.close()
+
+
+@pytest.mark.parametrize("missing", ["dkim", "spf"])
+async def test_evidence_the_proxy_could_not_produce_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        missing: str) -> None:
+    """Ruling R34: SPF or DKIM not evaluated because of the proxy's own resources (the
+    engine records it on the transaction), a published policy and no aligned pass: DMARC
+    is not evaluated either (temperror, neutral, before)."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
+            **{"dmarc.action": "policy"})
+    setattr(e.txn.auth, missing, None)
+    e.txn.unevaluated[missing] = "no thread in time"
+    with pytest.raises(Unevaluated, match=f"{missing} not evaluated"):
+        await run(e)
+    assert e.txn.auth.dmarc == DmarcResult("temperror", "example.com", "reject")
+
+
+async def test_an_aligned_pass_decides_without_the_missing_evidence(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
+            **{"dmarc.action": "policy"})
+    e.txn.auth.spf = None
+    e.txn.unevaluated["spf"] = "no thread in time"
+    e.txn.auth.dkim = [DkimSignature("example.com", "s", "pass")]
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dmarc == DmarcResult("pass", "example.com", "reject")
+
+
+async def test_no_policy_needs_no_evidence(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path)
+    e.txn.auth.dkim = None
+    e.txn.unevaluated["dkim"] = "no worker in time"
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dmarc == DmarcResult("none", "example.com", "")
 
 
 async def test_test_mode_logs_the_would_be_action(

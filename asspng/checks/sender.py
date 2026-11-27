@@ -13,6 +13,7 @@ from asspng.checks.base import (
     CheckContext,
     CheckResult,
     Phase,
+    Unevaluated,
     check_budget,
     wait_budget,
 )
@@ -159,9 +160,11 @@ class LocalSpoofCheck:
     evidence is neutral (our failure must never score, as in ruling R27): DKIM not evaluated
     (off, exempt, pool busy, timeout), SPF not evaluated for the envelope domain (off, exempt,
     a relayed message without an originating address), or a temporary SPF or DKIM error for
-    the domain. The check therefore needs ``spf`` and ``dkim`` on. Work the sending network's
-    own load held back is evidence, not missing (ruling R33): DKIM ``permerror``, SPF
-    ``none`` and the parse's header view of the ``From:`` addresses."""
+    the domain. The check therefore needs ``spf`` and ``dkim`` on. Ruling R34: evidence
+    missing because the proxy could not evaluate SPF, DKIM or the ``From:`` addresses with
+    its own resources is not neutral: the check is then not evaluated (the message is
+    tempfailed in block or score mode), unless a definitive hit or an authenticating pass
+    decides."""
 
     name = "local_spoof"
     phases = frozenset({Phase.HEADER})
@@ -172,32 +175,44 @@ class LocalSpoofCheck:
         if services is None or txn is None:
             return NEUTRAL
         envelope = _domain(ctx)
-        try:
-            addresses = (await parsed(ctx, check_budget(ctx, self.name))).from_addresses
-        except Exception:  # parse failure, pool overflow or timeout: From: is absent
-            addresses = ()
+        # a parse that could not run raises Unevaluated (ruling R34): From: is unknown
+        addresses = (await parsed(ctx, check_budget(ctx, self.name))).from_addresses
         index = services.domains()
+        missing: list[str] = []
         for domain in sender_domains(ctx, addresses):
             if not index.is_local(domain):
                 continue
-            if self._not_disproved(ctx, services, domain, domain == envelope):
-                continue
-            return CheckResult(True, reason=f"unauthenticated local sender domain {domain}")
+            status = self._status(ctx, services, domain, domain == envelope)
+            if status == "forged":
+                return CheckResult(True, reason=f"unauthenticated local sender domain {domain}")
+            if status == "unevaluated":
+                missing.append(domain)
+        if missing:
+            raise Unevaluated(f"no evidence for the local sender domain {missing[0]}")
         return NEUTRAL
 
     @staticmethod
-    def _not_disproved(ctx: CheckContext, services: CheckServices, domain: str,
-                       is_envelope: bool) -> bool:
-        """True unless the evidence says ``domain`` is not authenticated: SPF or DKIM passed
-        for it, its own check hit a temporary error (ruling R16: DNS trouble is neutral), or
-        the evidence is missing (DKIM, or for the envelope domain SPF, was not evaluated)."""
-        assert ctx.txn is not None
-        dkim = ctx.txn.auth.dkim
-        if dkim is None or any(sig.result in ("pass", "temperror")
-                               and _dkim_covers(services, sig, domain) for sig in dkim):
-            return True
+    def _status(ctx: CheckContext, services: CheckServices, domain: str,
+                is_envelope: bool) -> str:
+        """``forged`` when the evidence says ``domain`` is not authenticated; ``ok`` when SPF
+        or DKIM passed for it, its own check hit a temporary error (ruling R16: DNS trouble
+        is neutral), or the evidence is missing because DKIM (or for the envelope domain
+        SPF) was not run (off, exempt); ``unevaluated`` when that evidence is missing because
+        the proxy could not evaluate it (ruling R34)."""
+        txn = ctx.txn
+        assert txn is not None
+        dkim, spf = txn.auth.dkim, txn.auth.spf
+        if dkim is not None and any(sig.result in ("pass", "temperror")
+                                    and _dkim_covers(services, sig, domain) for sig in dkim):
+            return "ok"
+        if is_envelope and spf is not None and (
+                spf.identity == "mailfrom" and spf.domain == domain
+                and spf.result in ("pass", "temperror")):
+            return "ok"
+        if dkim is None:
+            return "unevaluated" if "dkim" in txn.unevaluated else "ok"
         if not is_envelope:
-            return False
-        spf = ctx.txn.auth.spf
-        return spf is None or (spf.identity == "mailfrom" and spf.domain == domain
-                               and spf.result in ("pass", "temperror"))
+            return "forged"
+        if spf is None:
+            return "unevaluated" if "spf" in txn.unevaluated else "ok"
+        return "forged"

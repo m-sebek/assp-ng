@@ -14,7 +14,7 @@ import spf  # type: ignore[import-untyped]
 
 from asspng.auth.results import SpfResult
 from asspng.checks.authchecks import SpfCheck
-from asspng.checks.base import NEUTRAL, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
@@ -114,36 +114,55 @@ async def test_null_sender_uses_helo(etc_dir: Path, fake_clock: FakeClock, pool:
     assert e.txn.auth.spf == SpfResult("fail", "mx.example.net", "helo")
 
 
-async def test_pool_busy_is_temperror(etc_dir: Path, fake_clock: FakeClock) -> None:
+async def test_pool_busy_is_not_evaluated(etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Ruling R34: a full pool is the proxy's own resource, not DNS trouble (it was
+    temperror): the check raises Unevaluated, which the engine tempfails on."""
     busy = CheckPool(1, 0)
     release = threading.Event()
     first = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
     await asyncio.sleep(0.05)
     try:
         e = env(etc_dir, fake_clock, busy)
-        assert await run(e) == NEUTRAL  # ruling R27: no message or IP score
-        assert cast(SpfResult, e.txn.auth.spf).result == "temperror"
-        assert e.txn.log["spf"] == "temperror"
+        with pytest.raises(Unevaluated, match="pool is full"):
+            await run(e)
+        assert e.txn.auth.spf is None
     finally:
         release.set()
         await first
         busy.close()
 
 
-async def test_timeout_is_temperror(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
-                                    monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_job_that_had_its_whole_time_is_temperror(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """pyspf that overruns its own limit (its DNS did not answer) after the job started at
+    once: a DNS outcome, temperror (ruling R27: no message or IP score)."""
     release = threading.Event()
 
     def slow(**k: object) -> tuple[str, str]:
         release.wait(2)
         return "pass", ""
     monkeypatch.setattr(spf, "check2", slow)
-    e = env(etc_dir, fake_clock, pool, **{"checks.spf.timeout_ms": 50})
+    e = env(etc_dir, fake_clock, pool, **{"checks.spf.timeout_ms": 500})
     try:
-        assert await run(e) == NEUTRAL  # ruling R27: no message or IP score
+        assert await run(e) == NEUTRAL
         assert cast(SpfResult, e.txn.auth.spf).result == "temperror"
     finally:
         release.set()
+
+
+async def test_pyspf_gets_the_budget_less_four_margins(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A job that starts at once ends before its result is due (SPF_JOB_MARGINS)."""
+    limits: list[object] = []
+
+    def check2(**k: object) -> tuple[str, str]:
+        limits.append(k["timeout"])
+        return "pass", ""
+    monkeypatch.setattr(spf, "check2", check2)
+    await run(env(etc_dir, fake_clock, pool))
+    assert limits == [5.0 - 4 * WAIT_MARGIN_S]
 
 
 async def test_run_starts_the_evaluation_when_not_prefetched(

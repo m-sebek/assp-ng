@@ -167,7 +167,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("checks.dkim.mode", 'score', R),
     ("checks.dkim.ip_score", 0, R),
     ("checks.dkim.msg_score", 0, R),
-    ("checks.dkim.timeout_ms", 12000, R),  # ruling R33: the worker phase after the keys
+    ("checks.dkim.timeout_ms", 15000, R),  # ruling R34: twice the worst legitimate case
     ("checks.dkim.score_fail", 5, R),
     ("checks.dkim.ip_score_fail", 0, R),
     ("checks.dkim.bonus_pass", -5, R),
@@ -279,8 +279,10 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     ("checks.spf.ip_score_error", ["permerror"], ["temperror"]),
     ("pool.threads", ["SPF"], ["DKIM"]),
     ("checks.dkim.processes", ["worker processes", "restart"], []),
-    ("checks.dkim.per_network", ["client network", "permanent error", "restart"], []),
-    ("checks.pool.per_network", ["client network", "pool.threads", "restart"], []),
+    ("checks.dkim.per_network", ["client network", "451", "restart"],
+     ["permanent error"]),  # ruling R34: no self-inflicted outcome
+    ("checks.pool.per_network", ["client network", "pool.threads", "451", "restart"],
+     ["none", "without evidence"]),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

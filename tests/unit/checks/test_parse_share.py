@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Ruling R33, part 3: a message parse held back by its own network's share of the check
-pool is self-inflicted. The checks then see the message as evaluated without evidence: a
-view from the header block, read on the event loop, with the ``From:`` addresses (so DMARC
-fails when the author domain publishes a policy and local_spoof reads them) and the
-``Received`` fields, and no text to search."""
+"""The message parse and the per-network admission. R33 gave a parse held back by its own
+network's share the "header view" (evaluated without evidence: the content checks found
+nothing, review B5). Ruling R34: a parse the proxy could not run in time, whoever's load held
+it back, is not evaluated (``Unevaluated``, maillog ``content=unevaluated``). The header
+view, read on the event loop, still gives the ``From:`` and ``Received`` fields."""
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +22,7 @@ from asspng.checks.message import (
     parse_message,
     parsed,
 )
+from asspng.checks.base import Unevaluated
 from asspng.checks.pool import CheckPool
 from tests.unit.checks.test_message import make_ctx
 
@@ -38,42 +39,22 @@ async def hold_share(pool: CheckPool, net: str) -> tuple[threading.Event, asynci
     return gate, held
 
 
-async def test_a_parse_held_back_by_its_own_network_gives_the_header_view(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("holder", [NET, "198.51.100.1/32"],
+                         ids=["own-network", "other-network"])
+async def test_a_held_back_parse_is_not_evaluated(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: str) -> None:
     import asspng.checks.message as message_mod
     monkeypatch.setattr(message_mod, "PARSE_TIMEOUT_S", 0.2)
-    pool = CheckPool(4, 4, per_network=1)
+    pool = CheckPool(4 if holder == NET else 1, 4, per_network=1)
     ctx, buf, readers = make_ctx(tmp_path, pool)
     ctx.txn.header = HEADER
-    gate, held = await hold_share(pool, NET)
+    gate, held = await hold_share(pool, holder)
     try:
-        message = await parsed(cast(Any, ctx))
-        assert message is ctx.txn.parsed
-        assert message.from_fields == 1
-        assert message.from_addresses == ("Service@bank.example.net",)
-        assert message.received == ("from a (a [1.2.3.4]) by mx.example.com; Thu, 19 Nov 2026",)
-        assert (message.body_text, message.header_text, message.subject) == ("", "", "")
-        assert readers and all(r.closed for r in readers)
-    finally:
-        gate.set()
-        await held
-        ctx.lookups.cancel_all()
-        pool.close()
-        buf.close()
-
-
-async def test_a_parse_held_back_by_other_networks_still_times_out(
-        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import asspng.checks.message as message_mod
-    monkeypatch.setattr(message_mod, "PARSE_TIMEOUT_S", 0.2)
-    pool = CheckPool(1, 4, per_network=1)
-    ctx, buf, _ = make_ctx(tmp_path, pool)
-    ctx.txn.header = HEADER
-    gate, held = await hold_share(pool, "198.51.100.1/32")
-    try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(Unevaluated) as info:
             await parsed(cast(Any, ctx))
-        assert ctx.txn.parsed is None
+        assert info.value.field == "content"
+        assert ctx.txn.parsed is None  # no header view in its place
+        assert readers and all(r.closed for r in readers)
     finally:
         gate.set()
         await held

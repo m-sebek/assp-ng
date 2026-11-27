@@ -9,9 +9,9 @@ import hashlib
 from typing import cast
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, check_budget
-from asspng.checks.message import normalize_subject, parsed
+from asspng.checks.message import header_block, normalize_subject, parsed
 from asspng.checks.regexfile import LOOP_SEARCH_S
-from asspng.checks.relay import net_for, received_by
+from asspng.checks.relay import net_for, received_by, received_values
 from asspng.smtp.replies import Reply
 
 R_LOOP = Reply.of(554, "5.4.6 Routing loop detected")
@@ -69,18 +69,23 @@ async def _mark(ctx: CheckContext, key: str, expiry: int) -> None:
 
 
 class MailLoopCheck:
-    """Too many ``Received`` fields naming this host, or too many in total (554 5.4.6)."""
+    """Too many ``Received`` fields naming this host, or too many in total (554 5.4.6). The
+    fields are read from the header block on the event loop (``received_values``, bounded
+    by the session's header limit), not from the pooled parse: the check runs for every
+    session, trusted and authenticated ones too, and never waits for a thread (ruling R34)."""
 
     name = "mail_loop"
     phases = frozenset({Phase.HEADER})
     exempt: frozenset[str] = frozenset()
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
-        message = await parsed(ctx, check_budget(ctx, self.name))
+        if ctx.txn is None:
+            return NEUTRAL
+        received = received_values(header_block(ctx.txn))
         assert ctx.services is not None
         own_name = ctx.services.hostname.lower().rstrip(".")
-        own = sum(1 for value in message.received if received_by(value) == own_name)
-        total = len(message.received)
+        own = sum(1 for value in received if received_by(value) == own_name)
+        total = len(received)
         if own >= int(cast(int, ctx.config.get("mail_loop.max_own"))):
             return CheckResult(
                 True, reply=R_LOOP, reason=f"mail loop: {own} Received fields name this host")

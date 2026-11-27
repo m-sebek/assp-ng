@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Ruling R33, part 3: per-network admission to the shared check thread pool. A client
 network may hold at most ``per_network`` running jobs; its further jobs wait behind its own,
-never in front of other networks' jobs (round robin). A job that could not finish in time
-because it waited for its own network's share is self-inflicted (``ShareTimeout``); one
-delayed by other networks keeps the plain timeout."""
+never in front of other networks' jobs (round robin). Ruling R34: the scheduler only decides
+who waits; a job that could not finish in time times out the same way whoever's load held it
+back (the check then counts it as not evaluated)."""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from asspng.checks.pool import CheckPool, PoolBusy, ShareTimeout, Ticket, default_share
+from asspng.checks.pool import CheckPool, PoolBusy, Ticket, default_share
 
 
 class Gate:
@@ -99,17 +99,25 @@ async def test_networks_take_turns(gate: Gate) -> None:
         pool.close()
 
 
-async def test_waiting_for_its_own_network_is_self_inflicted(gate: Gate) -> None:
-    pool = CheckPool(4, 8, per_network=1)
+@pytest.mark.parametrize("holder_net", ["A", "B"], ids=["own-network", "other-network"])
+async def test_a_job_held_back_times_out_whoever_holds_the_threads(
+        gate: Gate, holder_net: str) -> None:
+    """R33 called a job held back by its own network "self-inflicted" (``ShareTimeout``);
+    ruling R34 removed that outcome: both are the same plain timeout, and the job that never
+    started never runs."""
+    pool = CheckPool(4 if holder_net == "A" else 1, 8, per_network=1)
     try:
-        holder = asyncio.ensure_future(pool.run(gate.job("hold"), timeout_s=5, net="A"))
+        holder = asyncio.ensure_future(pool.run(gate.job("hold"), timeout_s=5,
+                                                net=holder_net))
         await until(lambda: gate.started == ["hold"])
         ticket = Ticket()
         started = time.monotonic()
-        with pytest.raises(ShareTimeout):
+        with pytest.raises(TimeoutError) as info:
             await pool.run(gate.job("late"), timeout_s=0.2, net="A", ticket=ticket)
+        assert type(info.value) is TimeoutError
         assert time.monotonic() - started < 0.4
-        assert ticket.done and ticket.started is None and ticket.own_wait >= 0.19
+        assert ticket.done and ticket.started is None
+        assert not hasattr(ticket, "own_wait")
         assert "late" not in gate.started  # withdrawn: it never runs
         gate.open("hold")
         assert await holder == "hold"
@@ -117,25 +125,7 @@ async def test_waiting_for_its_own_network_is_self_inflicted(gate: Gate) -> None
         pool.close()
 
 
-async def test_waiting_for_other_networks_keeps_the_plain_timeout(gate: Gate) -> None:
-    pool = CheckPool(1, 8, per_network=1)
-    try:
-        holder = asyncio.ensure_future(pool.run(gate.job("hold"), timeout_s=5, net="B"))
-        await until(lambda: gate.started == ["hold"])
-        ticket = Ticket()
-        with pytest.raises(TimeoutError) as info:
-            await pool.run(gate.job("late"), timeout_s=0.2, net="A", ticket=ticket)
-        assert not isinstance(info.value, ShareTimeout)
-        assert ticket.done and ticket.own_wait == 0.0
-        gate.open("hold")
-        await holder
-    finally:
-        pool.close()
-
-
-async def test_a_job_that_started_too_late_is_self_inflicted(gate: Gate) -> None:
-    """A network's own job that ends just before the next one's deadline must not turn the
-    next one into a plain timeout: what counts is the time it waited for its network."""
+async def test_a_job_that_started_too_late_times_out_and_keeps_its_place(gate: Gate) -> None:
     pool = CheckPool(4, 8, per_network=1)
     try:
         holder = asyncio.ensure_future(pool.run(gate.job("hold"), timeout_s=5, net="A"))
@@ -145,13 +135,41 @@ async def test_a_job_that_started_too_late_is_self_inflicted(gate: Gate) -> None
                                               ticket=ticket))
         await asyncio.sleep(0.25)
         gate.open("hold")  # the share frees with 0.05 s left: "late" starts and overruns
-        with pytest.raises(ShareTimeout):
+        with pytest.raises(TimeoutError):
             await late
-        assert ticket.started is not None and ticket.own_wait >= 0.2
+        assert ticket.started is not None
         assert not ticket.done  # still running in its thread, still A's
         gate.open("late")
         await until(lambda: ticket.done)
         await holder
+    finally:
+        pool.close()
+
+
+async def test_a_job_that_gets_no_thread_within_its_start_time_is_withdrawn(
+        gate: Gate) -> None:
+    """``start_s``: a job must start within that time (ruling R34's SPF lane: then pyspf has
+    its own full time); one that started keeps waiting up to ``timeout_s``."""
+    pool = CheckPool(1, 8, per_network=1)
+    try:
+        holder = asyncio.ensure_future(pool.run(gate.job("hold"), timeout_s=5, net="B"))
+        await until(lambda: gate.started == ["hold"])
+        ticket = Ticket()
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            await pool.run(gate.job("late"), timeout_s=5, start_s=0.1, net="A",
+                           ticket=ticket)
+        assert time.monotonic() - started < 0.3
+        assert ticket.done and ticket.started is None and "late" not in gate.started
+        gate.open("hold")
+        await holder
+        slow = Ticket()
+        run = asyncio.ensure_future(pool.run(gate.job("slow"), timeout_s=5, start_s=0.1,
+                                             net="A", ticket=slow))
+        await asyncio.sleep(0.3)  # started at once, still running after its start time
+        assert slow.started is not None and not run.done()
+        gate.open("slow")
+        assert await run == "slow"
     finally:
         pool.close()
 
@@ -162,10 +180,9 @@ async def test_an_abandoned_job_keeps_its_networks_share(gate: Gate) -> None:
     pool = CheckPool(4, 8, per_network=1)
     try:
         hang = Ticket()
-        with pytest.raises(TimeoutError) as info:
+        with pytest.raises(TimeoutError):
             await pool.run(gate.job("hang"), timeout_s=0.05, net="A", ticket=hang)
-        assert not isinstance(info.value, ShareTimeout)  # A held nothing before
-        with pytest.raises(ShareTimeout):
+        with pytest.raises(TimeoutError):  # A's share is still held by "hang"
             await pool.run(gate.job("next"), timeout_s=0.1, net="A")
         assert await pool.run(lambda: "other", timeout_s=1, net="B") == "other"
         assert not hang.done

@@ -13,6 +13,17 @@ Debug output (spec 8.11): every check decision goes to the context's tap as one 
 with the phase, the check, its outcome (pass, error, exempt, reject, tempfail, would-reject,
 monitor or score), the hit's effective message and IP scores and the duration in ms. Reaching
 the score limit is a decision of its own (check ``score_limit``).
+
+Ruling R34: a check whose evidence the proxy could not produce because of its own resources
+(``CheckResult.unevaluated``, or ``Unevaluated`` raised) is neither a pass nor a failure. Its
+debug outcome is ``unevaluated``; one INFO line names it, the client network and the reason,
+and the health counter ``unevaluated_<check>`` counts it. When its mode for the recipient is
+block or score (not monitor, test or off, and not under ``testmode``, which only notes it)
+the check is *affected*: the end-of-DATA phases then answer ``R_UNCHECKED`` (451), unless a
+block-mode check that was evaluated rejects (that rejection wins), and the score limit does
+not decide (a missing check could carry a bonus). The IP scores of the end-of-DATA phases
+are held until the message's outcome is known and dropped with that 451: the retry is
+checked again.
 """
 from __future__ import annotations
 
@@ -31,15 +42,20 @@ from asspng.checks.base import (
     Mode,
     Phase,
     SessionInfo,
+    Unevaluated,
     spared_from_ip_score,
 )
 from asspng.checks.pool import PoolBusy
-from asspng.checks.relay import net_for
+from asspng.checks.relay import admission_net, net_for
 from asspng.log.debug import CHK
 from asspng.smtp.replies import R_SCORE, Reply
 
 R_REJECT = Reply.of(554, "5.7.1 Rejected by policy")
 R_TEMPFAIL = Reply.of(451, "4.7.1 Try again later")
+# Ruling R34: a message that could not be checked now (milter_default_action = tempfail).
+R_UNCHECKED = Reply.of(451, "4.3.0 Message could not be checked now, try again later")
+# The phases at the end of DATA; BODY comes last and decides on a message not checked.
+_END_OF_DATA = (Phase.HEADER, Phase.BODY)
 
 _log = logging.getLogger("asspng.checks")
 
@@ -95,24 +111,69 @@ class CheckEngine:
             started = time.perf_counter()
             result = await self._run_check(check, ctx, phase, settings.timeout_s)
             ms = (time.perf_counter() - started) * 1000
+            if result is not None and result.unevaluated:
+                self._unevaluated(check, ctx, settings, result.unevaluated, phase, testmode,
+                                  notes, ms)
+                continue
             if result is not None and result.bonus:
                 self._bonus(check, ctx, settings, result, phase)
             if result is None or not result.hit:
                 _tap(ctx, phase, check.name, "error" if result is None else "pass", ms=ms)
                 continue
-            await self._ip_score(ctx, settings, result)
+            await self._ip_score(ctx, settings, result, phase)
             ended = self._apply(check, ctx, settings, result, testmode, notes)
             _tap(ctx, phase, check.name, _hit_outcome(settings.mode, testmode, result),
                  score=result.msg_score or settings.msg_score,
                  ip_score=result.ip_score or settings.ip_score, ms=ms, reason=result.reason)
-            if ended is not None:
+            if ended is not None:  # an evaluated check decided: it wins over R34's 451
                 self._record(ctx, notes)
+                await self._release_ip(ctx)
                 return Decision(ended[0], ended[1], tuple(notes))
+        txn = ctx.txn
+        if txn is not None and txn.affected and phase in _END_OF_DATA:
+            self._record(ctx, notes)
+            if phase is not Phase.BODY:  # the BODY checks may still reject on evidence
+                return Decision(Outcome.CONTINUE, None, tuple(notes))
+            txn.held_ip.clear()  # the retry is checked (and scored) again
+            _tap(ctx, phase, "unevaluated", "tempfail",
+                 reason=f"not evaluated: {', '.join(txn.affected)}")
+            return Decision(Outcome.TEMPFAIL, R_UNCHECKED, tuple(notes))
         rejected = self._score_limit(ctx, phase, notes)
         self._record(ctx, notes)
+        if rejected is not None or phase is Phase.BODY:
+            await self._release_ip(ctx)
         if rejected is not None:
             return Decision(Outcome.REJECT, rejected, tuple(notes))
         return Decision(Outcome.CONTINUE, None, tuple(notes))
+
+    def _unevaluated(self, check: Check, ctx: CheckContext, settings: CheckSettings,
+                     reason: str, phase: Phase, testmode: bool, notes: list[str],
+                     ms: float) -> None:
+        """A result the proxy could not produce (ruling R34): recorded on the transaction
+        for the checks that depend on it, logged with the client network and counted; in
+        block or score mode the check is affected (under ``testmode`` only noted)."""
+        txn = ctx.txn
+        session_id = ctx.session.session_id
+        _log.info("s=%s check %s not evaluated (network %s): %s", session_id, check.name,
+                  admission_net(ctx), reason)
+        services = ctx.services
+        if services is not None:
+            try:
+                services.health(f"unevaluated_{check.name}")
+            except Exception as exc:
+                self._on_error("health", exc)
+        _tap(ctx, phase, check.name, "unevaluated", ms=ms, reason=reason)
+        if txn is None:
+            return
+        txn.unevaluated.setdefault(check.name, reason)
+        if settings.mode not in (Mode.BLOCK, Mode.SCORE):
+            return
+        if testmode:
+            note = f"{check.name}: not evaluated ({reason})"
+            notes.append(note)
+            _log.info("s=%s would tempfail: %s", session_id, note)
+            return
+        txn.affected.append(check.name)
 
     def prefetch(self, trigger: Phase, ctx: CheckContext) -> None:
         """Let the checks that want it start early lookups; never raises."""
@@ -160,6 +221,10 @@ class CheckEngine:
         """The check's result; None when it failed or timed out (it counts as no hit)."""
         try:
             return await asyncio.wait_for(check.run(ctx, phase), timeout_s)
+        except Unevaluated as exc:  # our own resources (ruling R34)
+            if exc.field and ctx.txn is not None:
+                ctx.txn.log[exc.field] = "unevaluated"
+            return CheckResult(False, unevaluated=exc.reason)
         except (TimeoutError, PoolBusy) as exc:  # the engine's or the check's own wait
             session_id = ctx.session.session_id
             if isinstance(exc, PoolBusy):
@@ -174,13 +239,27 @@ class CheckEngine:
             return None
 
     async def _ip_score(self, ctx: CheckContext, settings: CheckSettings,
-                        result: CheckResult) -> None:
+                        result: CheckResult, phase: Phase) -> None:
         score = result.ip_score or settings.ip_score
         net = result.ip_net or net_for(ctx)
         if score <= 0 or result.skip_ip_score or not net or _spared(ctx.session):
             return
+        if ctx.txn is not None and phase in _END_OF_DATA:  # sent with the outcome (R34)
+            ctx.txn.held_ip.append((score, result.reason, net))
+            return
+        await self._send_ip(ctx, score, result.reason, net)
+
+    async def _release_ip(self, ctx: CheckContext) -> None:
+        """Send the IP scores held during the end-of-DATA phases."""
+        if ctx.txn is None:
+            return
+        held, ctx.txn.held_ip = ctx.txn.held_ip, []
+        for score, reason, net in held:
+            await self._send_ip(ctx, score, reason, net)
+
+    async def _send_ip(self, ctx: CheckContext, score: int, reason: str, net: str) -> None:
         try:
-            await self._sink(ctx, score, result.reason, net)
+            await self._sink(ctx, score, reason, net)
         except Exception as exc:
             self._on_error("ip_score", exc)
 

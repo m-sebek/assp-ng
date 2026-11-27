@@ -211,13 +211,15 @@ _outcome("spf", "fail", 30, 30, "SPF evaluates to fail")
 _outcome("spf", "error", 10, 10, "SPF evaluates to permerror")
 _outcome("spf", "none", 0, 0, "the sender domain publishes no SPF record")
 _bonus("spf", "pass", -5, "SPF passes")
-# Ruling R33 (it was 8000, ruling R31): the key lookups may take a quarter of the budget (3 s,
-# the core resolver's timeouts.dns), the worker the rest. Measured in a worker process
-# (r33-report.md): forged signatures cost only their b= (0.17 s for the reviewer's CPU route,
-# 0.32 s on a CPU shared with a CPU-bound process); the worst legitimate case, a 50 MiB
-# message of text with two valid relaxed body variants, takes 2.7 s, 5.3 s on a shared CPU,
-# so 8.9 s left after a full lookup budget is 1.7 times that. DMARC and local_spoof wait.
-_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=12000)
+# Ruling R34 (it was 12000, ruling R33; 8000, ruling R31): a DKIM job that cannot finish its
+# local or aligned signatures in time tempfails the message, so the worker's share must hold
+# at least twice the worst legitimate case on a host with one competing CPU-bound process.
+# Measured in a worker process (r34-report.md): a 50 MiB message of text with two valid
+# relaxed body variants takes 2.9 s, 5.5 s on a CPU shared with a CPU-bound process (base64:
+# 1.6 s and 2.9 s). The key lookups may take a quarter of the budget (3.75 s; they end with
+# the core resolver's timeouts.dns, 3 s), so the worker keeps at least 11.15 s, 2.0 times the
+# shared-CPU case. Forged signatures cost only their b= (0.32 s on a shared CPU, R33).
+_check("dkim", 0, "DKIM", R, mode="score", timeout_ms=15000)
 _outcome("dkim", "fail", 5, 0, "a DKIM signature is present but does not verify")
 _bonus("dkim", "pass", -5, "a DKIM signature verifies")
 _add("checks.dkim.max_signatures", "int", 5,
@@ -237,9 +239,9 @@ _add("checks.dkim.per_network", "int", 1,
      "Number of DKIM jobs one client network (by network.ipv4_prefix and network.ipv6_prefix; "
      "for relayed mail the originating network) may have in the worker processes at a time. "
      "Its further jobs wait behind its own, after other networks' jobs. A job that cannot "
-     "finish in time because it waited for its own network's jobs counts each signature it "
-     "did not verify as a permanent error (no evidence). Read at start: a change needs a "
-     "restart.", S, minimum=1)
+     "start or finish in time, whoever's jobs held it back, is not evaluated, and the "
+     "message is answered 451 (try again later) when DKIM, DMARC or local_spoof is in block "
+     "or score mode. Read at start: a change needs a restart.", S, minimum=1)
 _check("dmarc", 0, "DMARC", R, mode="score", timeout_ms=3000,
        modes=("off", "monitor", "score", "test"),
        mode_desc="Mode of the DMARC check: off disables it, monitor only logs, score applies "
@@ -348,9 +350,10 @@ _add("checks.pool.per_network", "int", 0,
      "network.ipv6_prefix; for relayed mail the originating network) may have in the check "
      "thread pool (SPF, the message parse, regular-expression searches); 0 means a quarter "
      "of pool.threads, at least 1. Its further jobs wait behind its own, after other "
-     "networks' jobs. An SPF evaluation that cannot finish in time because it waited for its "
-     "own network's jobs is none, a parse gives the message without evidence. Read at "
-     "start: a change needs a restart.", S, minimum=0)
+     "networks' jobs. A job that cannot run or finish in time, whoever's jobs held it back, "
+     "is not evaluated, and the message is answered 451 (try again later) when a check "
+     "that needs it is in block or score mode. Read at start: a change needs a restart.",
+     S, minimum=0)
 _add("pool.queue", "int", 64,
      "Number of jobs that may wait for a worker thread, and as many DKIM jobs for a DKIM "
      "worker process; further jobs are skipped. 0 allows no waiting jobs.", S, minimum=0)

@@ -18,7 +18,7 @@ from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
 from asspng.checks import authchecks
 from asspng.checks.authchecks import DkimCheck, _signature_priority
-from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase
+from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
 from asspng.checks.sender import sender_domains
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -163,7 +163,7 @@ async def test_reader_is_private_and_closed(
     assert all(r.closed for r in readers)
 
 
-async def test_pool_busy_is_neutral_and_closes_reader(
+async def test_pool_busy_is_not_evaluated_and_closes_reader(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
     key_dns(monkeypatch)
@@ -181,8 +181,10 @@ async def test_pool_busy_is_neutral_and_closes_reader(
         readers: list[Any] = []
         real_open = buf.open_reader
         buf.open_reader = lambda: readers.append(real_open()) or readers[-1]  # type: ignore
-        assert await run(e) == NEUTRAL
-        assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
+        with pytest.raises(Unevaluated, match="could not run or end") as info:  # R34
+            await run(e)
+        assert info.value.field == "dkim"
+        assert e.txn.auth.dkim is None
         assert readers and all(r.closed for r in readers)
     finally:
         release.set()
@@ -238,8 +240,8 @@ async def test_temperror_with_a_failing_signature_still_fails(
 async def test_unreadable_message_is_not_evaluated(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
-    """A read error is "not evaluated" (None), never "no signatures" ([]): DMARC and
-    local_spoof must not take it as definitive."""
+    """A read error is "not evaluated" (ruling R34: Unevaluated), never "no signatures"
+    ([]): DMARC and local_spoof must not take it as definitive."""
     key_dns(monkeypatch)
     e, buf = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV))
 
@@ -248,9 +250,47 @@ async def test_unreadable_message_is_not_evaluated(
             raise OSError("disk error")
     readers: list[Broken] = []
     buf.open_reader = lambda: readers.append(Broken(MSG)) or readers[-1]  # type: ignore
-    assert await run(e) == NEUTRAL
-    assert e.txn.auth.dkim is None and "dkim" not in e.txn.log
+    with pytest.raises(Unevaluated):
+        await run(e)
+    assert e.txn.auth.dkim is None
     assert readers and readers[0].closed
+
+
+@pytest.mark.parametrize("cut", ["aligned", "unaligned"])
+async def test_a_deadline_that_cuts_aligned_evidence_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    """Ruling R34: the job's deadline cut a signature of rank 0 or 1 (here aligned with
+    From:, example.com) before its result: not evaluated. A cut signature of rank 2 (another
+    domain) stays temperror, as DNS trouble does."""
+    key_dns(monkeypatch)
+    slow_verification(monkeypatch, 5.0, b"s=slow;")
+    domain = "example.com" if cut == "aligned" else "other.example"
+    signed = sign(sign(MSG, domain, "slow", PRIV), "example.com", "fast", PRIV)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed, **{"checks.dkim.timeout_ms": 1500})
+    if cut == "aligned":
+        with pytest.raises(Unevaluated, match="cut a local or aligned signature"):
+            await run(e)
+        assert e.txn.auth.dkim is None
+        return
+    r = await run(e)
+    assert not r.hit and r.bonus == -5  # the aligned signature passed, the other was cut
+    assert e.txn.auth.dkim == [DkimSignature("example.com", "fast", "pass"),
+                               DkimSignature("other.example", "slow", "temperror")]
+
+
+async def test_an_unsigned_message_is_evaluated_whatever_the_pool(
+        etc_dir: Path, fake_clock: FakeClock, tmp_path: Path) -> None:
+    """DKIM without signatures needs no worker: never "not evaluated" (ruling R34)."""
+    busy = CheckPool(1, 0)
+    workers = thread_pool(1, 0)
+    DKIM_POOLS.append(workers)
+    try:
+        e, _ = env(etc_dir, fake_clock, busy, tmp_path, MSG, dkim=workers)
+        assert await run(e) == NEUTRAL
+        assert e.txn.auth.dkim == [] and e.txn.log["dkim"] == "none"
+    finally:
+        busy.close()
 
 
 def test_signature_priority_local_then_aligned_then_others(

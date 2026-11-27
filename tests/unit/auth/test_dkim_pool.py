@@ -213,54 +213,86 @@ async def test_a_networks_next_job_waits_behind_its_own_not_others(
         pool.close()
 
 
-async def test_a_job_held_back_by_its_own_network_is_permerror(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ruling R33: a job that could not start before its deadline because its own network
-    held its share is self-inflicted: every signature is permerror (no evidence), which
-    DMARC and local_spoof act on, instead of "not evaluated"."""
+@pytest.mark.parametrize("holder", ["A", "B"], ids=["own-network", "other-network"])
+async def test_a_job_held_back_past_its_deadline_is_not_evaluated(
+        monkeypatch: pytest.MonkeyPatch, holder: str) -> None:
+    """R33 counted a job held back by its own network as "self-inflicted" (every signature
+    permerror); ruling R34 removed that outcome: whoever's load held it back, a job that
+    could not start before its deadline is not evaluated (None), and the check tempfails
+    the message instead of reading it as evidence."""
     slow_verification(monkeypatch, 1.5, b"s=slow;")
-    pool = thread_pool(2, 8, per_network=1)
+    pool = thread_pool(2 if holder == "A" else 1, 8, per_network=1)
     try:
-        holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A", timeout_s=5.0))
+        first = asyncio.ensure_future(verify(pool, signed_by("slow"), net=holder,
+                                             timeout_s=5.0))
         await asyncio.sleep(0.05)
-        found = await verify(pool, signed_by("a", "b"), net="A", timeout_s=0.5)
-        assert found == [DkimSignature("example.com", "a", "permerror"),
-                         DkimSignature("example.com", "b", "permerror")]
-        await holder
+        reported: set[int] = set()
+        assert await verify(pool, signed_by("a", "b"), net="A", timeout_s=0.5,
+                            reported=reported) is None
+        assert reported == set()
+        await first
     finally:
         pool.close()
 
 
-async def test_a_job_held_back_by_other_networks_is_not_evaluated(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Delayed by other networks' load (here B holds the only worker): not evaluated, as
-    before, which DMARC and local_spoof read as neutral (the many-networks overload of
-    spec 10)."""
-    slow_verification(monkeypatch, 1.5, b"s=slow;")
-    pool = thread_pool(1, 8, per_network=1)
-    try:
-        holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="B", timeout_s=5.0))
-        await asyncio.sleep(0.05)
-        assert await verify(pool, signed_by("a"), net="A", timeout_s=0.5) is None
-        await holder
-    finally:
-        pool.close()
-
-
-async def test_a_job_its_network_let_start_too_late_is_permerror(
+async def test_a_job_started_too_late_tells_which_signatures_were_cut(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """A's own job ends just before the next one's deadline: the next one gets a worker with
-    too little time left and is cut. What counts is the time it waited for its own network:
-    permerror, not the temperror of a cut job."""
+    too little time left and is cut. Its signatures are temperror, and ``reported`` says
+    the worker gave none of them a result (the check decides by their rank, ruling R34)."""
     slow_verification(monkeypatch, 0.36, b"s=slow;")
     pool = thread_pool(2, 8, per_network=1)
     try:
         holder = asyncio.ensure_future(verify(pool, signed_by("slow"), net="A", timeout_s=5.0))
         await asyncio.sleep(0.01)
-        found = await verify(pool, signed_by("slow"), net="A", timeout_s=0.5)
-        assert found == [DkimSignature("example.com", "slow", "permerror")]
+        reported: set[int] = set()
+        found = await verify(pool, signed_by("slow"), net="A", timeout_s=0.5,
+                             reported=reported)
+        assert found == [DkimSignature("example.com", "slow", "temperror")]
+        assert reported == set()
         await holder
     finally:
+        pool.close()
+
+
+async def test_the_reported_positions_are_those_the_worker_answered(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    slow_verification(monkeypatch, 5.0, b"s=slow;")
+    pool = thread_pool(1, 8)
+    try:
+        reported: set[int] = set()
+        found = await verify(pool, signed_by("fast", "slow"), timeout_s=0.6,
+                             reported=reported)
+        assert found == [DkimSignature("example.com", "fast", "pass"),
+                         DkimSignature("example.com", "slow", "temperror")]
+        assert reported == {0}
+        reported.clear()
+        assert await verify(pool, signed_by("fast"), reported=reported) == [
+            DkimSignature("example.com", "fast", "pass")]
+        assert reported == {0}
+    finally:
+        pool.close()
+
+
+async def test_a_worker_that_fails_leaves_its_job_not_evaluated(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A worker that dies under a job for another reason than the job's deadline (here it is
+    killed from outside) leaves the job not evaluated (ruling R34), and is replaced."""
+    release = threading.Event()
+    slow_verification(monkeypatch, 5.0, b"s=slow;", release)
+    pool = thread_pool(1, 8)
+    try:
+        job = asyncio.ensure_future(verify(pool, signed_by("fast", "slow"), timeout_s=5.0))
+        await asyncio.sleep(0.3)  # "fast" is reported, "slow" is being verified
+        worker = pool._slots[0].worker
+        assert worker is not None
+        worker.kill()
+        assert await job is None
+        release.set()
+        assert await verify(pool, signed_by("fast")) == [
+            DkimSignature("example.com", "fast", "pass")]
+    finally:
+        release.set()
         pool.close()
 
 
@@ -406,7 +438,8 @@ async def test_close_leaves_no_worker_process() -> None:
 
 async def test_closing_during_a_job_ends_it_quietly() -> None:
     """At shutdown the pool stops a worker that is busy with a job; the job's driver thread
-    then ends it as well. Both stop the same worker: the job still returns what was found."""
+    then ends it as well. Both stop the same worker, quickly; the job was not evaluated
+    (ruling R34: its message is tempfailed, not checked on part of its signatures)."""
     message = big_with_a_quick_signature()
     pool = process_pool()
     job = asyncio.ensure_future(verify(pool, message, timeout_s=30.0,
@@ -416,8 +449,7 @@ async def test_closing_during_a_job_ends_it_quietly() -> None:
     started = time.monotonic()
     await asyncio.to_thread(pool.close)
     assert time.monotonic() - started < 3.0
-    assert await job == [DkimSignature("example.com", "quick", "pass"),
-                         DkimSignature("example.com", "sel", "temperror")]
+    assert await job is None
     await wait_until(lambda: not any(alive(pid) for pid in pids))
 
 

@@ -9,7 +9,8 @@ from typing import Any, cast
 import spf  # type: ignore[import-untyped]
 
 from asspng.auth.results import SpfResult
-from asspng.checks.pool import CheckPool, PoolBusy, ShareTimeout, Ticket
+from asspng.checks.base import Unevaluated
+from asspng.checks.pool import CheckPool, PoolBusy, Ticket
 
 _RESULTS = frozenset({"pass", "fail", "softfail", "neutral", "none", "temperror", "permerror"})
 _QUERY_TIME_S = 5.0
@@ -42,17 +43,28 @@ def check_spf(ip: str, sender: str, helo: str, *, timeout_s: float) -> SpfResult
     return SpfResult(text if text in _RESULTS else "permerror", domain, identity)
 
 
+# The slack the wait for a running job gives pyspf over its own time limit.
+_RUN_SLACK_S = 0.5
+
+
 async def check_spf_pooled(pool: CheckPool, ip: str, sender: str, helo: str,
                            timeout_s: float, *, net: str = "",
                            ticket: Ticket | None = None) -> SpfResult:
     """``check_spf`` in the pool, as a job of client network ``net`` (``ticket`` follows
-    it). A full pool or a timeout is ``temperror``; a timeout because the job waited for its
-    own network's share is self-inflicted (ruling R33): ``none``, no evidence."""
+    it). The job must get a thread within ``timeout_s``; pyspf then has its own
+    ``timeout_s`` for its DNS work, so a DNS outcome (``temperror`` included) never depends
+    on how long the job waited. Raises ``Unevaluated`` (ruling R34: our own resources, not
+    DNS) when the pool is full or no thread was free in time; a job that ran past pyspf's
+    own limit is ``temperror``."""
     domain, identity = spf_subject(sender, helo)
+    job = partial(check_spf, ip, sender, helo, timeout_s=timeout_s)
+    ticket = ticket if ticket is not None else Ticket()
     try:
-        job = partial(check_spf, ip, sender, helo, timeout_s=timeout_s)
-        return await pool.run(job, timeout_s=timeout_s, net=net, ticket=ticket)
-    except ShareTimeout:
-        return SpfResult("none", domain, identity)
-    except (PoolBusy, asyncio.TimeoutError):
+        return await pool.run(job, timeout_s=2 * timeout_s + _RUN_SLACK_S, start_s=timeout_s,
+                              net=net, ticket=ticket)
+    except PoolBusy:
+        raise Unevaluated("the SPF thread pool is full", "spf") from None
+    except asyncio.TimeoutError:
+        if ticket.started is None:
+            raise Unevaluated("no SPF thread was free in time", "spf") from None
         return SpfResult("temperror", domain, identity)

@@ -14,9 +14,10 @@ from typing import Any, cast
 import pytest
 
 from asspng.checks import message as message_mod
+from asspng.checks.base import Unevaluated
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import ParsedMessage, normalize_subject, parse_message, parsed
-from asspng.checks.pool import CheckPool, PoolBusy
+from asspng.checks.pool import CheckPool
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
 
 
@@ -211,12 +212,14 @@ async def test_parsed_is_computed_once_in_a_pool_thread(
 
 
 async def test_parsed_pool_overflow_raises_and_closes_reader(tmp_path: Path) -> None:
+    """Ruling R34: the content checks that need the parse are then not evaluated."""
     pool = CheckPool(1, 0)
     ctx, buf, readers = make_ctx(tmp_path, pool, memory_limit=4)
     gate, busy = await block_pool(pool)
     try:
-        with pytest.raises(PoolBusy):
+        with pytest.raises(Unevaluated, match="pool is full") as info:
             await parsed(cast(Any, ctx))
+        assert info.value.field == "content"
         assert ctx.txn.parsed is None
         assert len(readers) == 1 and readers[0].closed
     finally:
@@ -234,7 +237,7 @@ async def test_parsed_timeout_of_a_queued_job_closes_reader(
     ctx, buf, readers = make_ctx(tmp_path, pool, memory_limit=4)
     gate, busy = await block_pool(pool)
     try:
-        with pytest.raises(TimeoutError):
+        with pytest.raises(Unevaluated, match="did not end in time"):
             await parsed(cast(Any, ctx))
         assert ctx.txn.parsed is None
         assert len(readers) == 1 and readers[0].closed

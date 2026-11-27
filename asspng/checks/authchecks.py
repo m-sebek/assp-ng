@@ -17,6 +17,7 @@ from asspng.checks.base import (
     CheckContext,
     CheckResult,
     Phase,
+    Unevaluated,
     wait_budget,
 )
 from asspng.checks.lookups import Lookups
@@ -36,19 +37,20 @@ _SCORED = {"fail": "fail", "softfail": "softfail", "neutral": "neutral",
 class SpfCheck:
     """SPF is started at MAIL FROM and scored with the message: ``pass`` earns ``bonus_pass``,
     ``fail``, ``softfail`` and ``neutral`` their scores, ``permerror`` the ``error`` scores,
-    ``none`` the ``none`` scores. ``temperror`` (also a full pool or a timeout) is neutral
-    (ruling R27: our own DNS trouble never scores), but the result is still recorded for
-    ``local_spoof``, DMARC and the maillog. For a relay session (spec 5.4) it starts at
-    HEADER for the message's originating address, never for the relay's own; the origin's
-    HELO name is not reliably known, so it is empty (ruling R21b: a null sender gets
-    ``none``). Without an originating address SPF is skipped (neutral).
+    ``none`` the ``none`` scores. ``temperror`` (DNS trouble) is neutral (ruling R27: our
+    DNS trouble never scores), but the result is still recorded for ``local_spoof``, DMARC
+    and the maillog. For a relay session (spec 5.4) it starts at HEADER for the message's
+    originating address, never for the relay's own; the origin's HELO name is not reliably
+    known, so it is empty (ruling R21b: a null sender gets ``none``). Without an originating
+    address SPF is skipped (neutral).
 
-    Ruling R33: the job counts for the client network in the check pool, and a session has
+    The job counts for the client network in the check pool (ruling R33), and a session has
     at most one SPF job outstanding per network (a job outlives its transaction: ``RSET``
-    only stops waiting for it). A new transaction's SPF while the previous job still runs,
-    and an SPF job held back by its own network's share of the pool, are self-inflicted:
-    the result is ``none`` (no evidence; DMARC and ``local_spoof`` act on it), not the
-    neutral ``temperror`` kept for DNS trouble and other networks' load."""
+    only stops waiting for it). pyspf gets its own time from the job's start
+    (``SPF_JOB_MARGINS`` less than the budget). Ruling R34: SPF is not evaluated (the
+    message is tempfailed in block or score mode) when the proxy could not run it: the
+    pool was full, the job had no thread in time to use pyspf's whole time before the
+    result is due, or the session's previous SPF job was still running."""
 
     name = "spf"
     phases = frozenset({Phase.HEADER})
@@ -71,17 +73,17 @@ class SpfCheck:
         pool = ctx.services.pool
         ip = str(origin)
         helo = "" if ctx.session.relay else ctx.session.helo or ""
-        timeout_s = cast(int, ctx.setting("checks.spf.timeout_ms")) / 1000
+        job_s = _spf_job_s(ctx)
         net = admission_net(ctx)
         outstanding = ctx.session.spf_jobs
+        txn = ctx.txn
 
         async def compute() -> SpfResult:
             previous = outstanding.get(net)
-            if previous is not None and not previous.done:  # self-inflicted (R33)
-                domain, identity = spf_subject(address, helo)
-                return SpfResult("none", domain, identity)
-            ticket = outstanding[net] = Ticket()
-            return await check_spf_pooled(pool, ip, address, helo, timeout_s, net=net,
+            if previous is not None and not previous.done:  # our own serialisation (R34)
+                raise Unevaluated("the session's previous SPF job was still running", "spf")
+            ticket = outstanding[net] = txn.spf_ticket = Ticket()
+            return await check_spf_pooled(pool, ip, address, helo, job_s, net=net,
                                           ticket=ticket)
 
         ctx.lookups.start(f"t{ctx.txn.number}:spf", compute)
@@ -92,8 +94,15 @@ class SpfCheck:
         # Off in the default policy but on for this recipient: the prefetch at MAIL (which
         # sees the default policy) did not start it (review I6).
         self._start(ctx)
+        wait_s = wait_budget(cast(int, ctx.setting("checks.spf.timeout_ms")) / 1000)
+        due = time.monotonic() + wait_s
         try:
-            found = await ctx.lookups.get(f"t{ctx.txn.number}:spf")
+            async with asyncio.timeout(wait_s):
+                found = await ctx.lookups.get(f"t{ctx.txn.number}:spf")
+        except Unevaluated:
+            raise
+        except TimeoutError:
+            found = self._late(ctx, due)
         except Exception:
             return NEUTRAL
         if not isinstance(found, SpfResult):
@@ -115,11 +124,45 @@ class SpfCheck:
             return NEUTRAL
         return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
 
+    @staticmethod
+    def _late(ctx: CheckContext, due: float) -> SpfResult:
+        """The result of a job still running when it is ``due``: ``temperror`` when pyspf
+        had its whole time before then (its DNS did not answer in time), else not evaluated:
+        the job got its thread too late, or none, or waited for the session's previous
+        job (ruling R34)."""
+        assert ctx.txn is not None
+        ticket = ctx.txn.spf_ticket
+        if ticket is None:
+            raise Unevaluated("the session's previous SPF job was still running", "spf")
+        if ticket.started is None:
+            raise Unevaluated("no SPF thread was free in time", "spf")
+        if ticket.started + _spf_job_s(ctx) > due:
+            raise Unevaluated("the SPF job got its thread too late", "spf")
+        sender = ctx.txn.mail_from
+        address = f"{sender.local}@{sender.domain}" if sender is not None else ""
+        helo = "" if ctx.session.relay else ctx.session.helo or ""
+        domain, identity = spf_subject(address, helo)
+        return SpfResult("temperror", domain, identity)
+
+
+# pyspf's own time is the SPF budget less this many margins, so that a job that starts at
+# once (at MAIL, or at HEADER for relayed mail) always ends before its result is due.
+SPF_JOB_MARGINS = 4
+
+
+def _spf_job_s(ctx: CheckContext) -> float:
+    """pyspf's own time limit for this transaction's SPF job."""
+    budget_s = cast(int, ctx.setting("checks.spf.timeout_ms")) / 1000
+    return wait_budget(budget_s, SPF_JOB_MARGINS * WAIT_MARGIN_S)
+
 
 # The share of the DKIM budget that the key lookups may take, counted from the prefetch (the
 # parse that orders the signatures included); the job is submitted once every lookup is in, or
 # when it is over. The rest of the budget is the worker's (ruling R33).
 DKIM_KEYS_SHARE = 0.25
+# The highest signature rank (ruling R28b: 0 local, 1 aligned with an author, 2 the rest)
+# whose result the deadline must not cut: DMARC and local_spoof decide on these (ruling R34).
+RANKED_EVIDENCE = 1
 
 
 class DkimCheck:
@@ -137,9 +180,11 @@ class DkimCheck:
     not answer is a ``temperror`` signature and holds no worker. A signature over the size
     bounds is ``permerror`` unseen (ruling R29), and so is one that needs a body variant
     beyond ``checks.dkim.max_body_variants`` (ruling R31). The job ends two margins before
-    the check's budget; the signatures it did not verify by then are ``temperror``. A full
-    pool, a job that could not start before its deadline or an unreadable message leaves
-    the result unset (neutral)."""
+    the check's budget. Ruling R34: a message with signatures whose job could not run or
+    end (a full pool, no worker before the deadline, an unreadable message, a failed
+    worker) is not evaluated, and so is one whose deadline cut a signature of rank 0 or 1
+    (``RANKED_EVIDENCE``) before its result: the message is then tempfailed in block or
+    score mode. A cut signature of rank 2 is ``temperror``, as DNS trouble is."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})
@@ -186,18 +231,32 @@ class DkimCheck:
             if not any(_needs_worker(sig, keys) for sig in chosen):
                 return [DkimSignature(sig.domain, sig.selector, "permerror") for sig in chosen]
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
-            return await services.dkim.verify(
+            reported: set[int] = set()
+            results = await services.dkim.verify(
                 reader, signatures=[(sig.index, sig.domain, sig.selector) for sig in chosen],
                 keys=keys, max_body_variants=variants, timeout_s=timeout_s, deadline=deadline,
-                net=net)
+                net=net, reported=reported)
+            if results is None:
+                raise Unevaluated("the DKIM job could not run or end", "dkim")
+            if any(pos not in reported and priority(chosen[pos].domain) <= RANKED_EVIDENCE
+                   for pos in range(len(results))):
+                raise Unevaluated("the DKIM job's deadline cut a local or aligned signature",
+                                  "dkim")
+            return results
 
         lookups.start(f"t{txn.number}:dkim", compute)
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None:
             return NEUTRAL
+        wait_s = wait_budget(cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000)
         try:
-            found = await ctx.lookups.get(f"t{ctx.txn.number}:dkim")
+            async with asyncio.timeout(wait_s):  # the job ends before (two margins)
+                found = await ctx.lookups.get(f"t{ctx.txn.number}:dkim")
+        except Unevaluated:
+            raise
+        except TimeoutError:
+            raise Unevaluated("the DKIM job did not end in time", "dkim") from None
         except Exception:
             return NEUTRAL
         if not isinstance(found, list):
@@ -289,11 +348,11 @@ class DmarcCheck:
     starts at HEADER, while the other checks run. ``dmarc.action`` says what a failure
     leads to: ``score`` adds the score of the published policy; ``policy`` follows it
     (``reject`` refuses the message, ``quarantine`` marks it). It fails only on evidence:
-    with ``spf`` or ``dkim`` not evaluated (off, exempt, busy, timed out) the result is
-    ``temperror``, which is neutral, as it is when the ``_dmarc`` queries do not answer
-    within the check's timeout. Work the sending network's own load held back counts as
-    evaluated without evidence (ruling R33: SPF ``none``, DKIM ``permerror``, the parse's
-    header view, which still names the author domain), so DMARC fails then."""
+    with ``spf`` or ``dkim`` not evaluated (off, exempt, no originating address) the result
+    is ``temperror``, which is neutral, as it is when the ``_dmarc`` queries do not answer
+    within the check's timeout. Ruling R34: when SPF or DKIM (or the author domain) could
+    not be evaluated because of the proxy's own resources and no aligned pass decides,
+    DMARC is not evaluated either (the message is tempfailed in score mode)."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
@@ -329,7 +388,9 @@ class DmarcCheck:
         try:
             async with asyncio.timeout_at(deadline):
                 domain = await ctx.lookups.get(f"t{txn.number}:dmarc")
-        except Exception:  # pool busy, parse timeout, out of time
+        except Unevaluated:  # the author domain could not be read (ruling R34)
+            raise
+        except Exception:  # out of time
             return NEUTRAL
         if domain is None:
             outcome = DmarcResult("permerror", "", "")
@@ -346,6 +407,10 @@ class DmarcCheck:
                 return NEUTRAL
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
+        missing = [name for name in ("spf", "dkim") if name in txn.unevaluated]
+        if outcome.result == "temperror" and outcome.policy and missing:
+            # a published policy and no aligned pass: the missing evidence decides (R34)
+            raise Unevaluated(f"{' and '.join(missing)} not evaluated")
         return self._decide(ctx, outcome)
 
     @staticmethod

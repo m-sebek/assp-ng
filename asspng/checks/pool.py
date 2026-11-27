@@ -14,10 +14,9 @@ not served since their jobs began to wait, in the order they began, then the oth
 recently served first. So an attacking network's backlog delays another network's job by
 at most the jobs running when it arrives.
 
-A job that waited for its own network's share for more than half of its time and did not
-finish in time is self-inflicted: ``run`` raises ``ShareTimeout`` (a ``TimeoutError``), and the
-check counts it against the message as "no evidence" instead of the neutral temperror it
-keeps for a job delayed by other networks' load.
+The scheduler only decides who waits. A job that cannot start (or end) before its deadline,
+whoever's load caused it, is not evaluated (ruling R34): the check that submitted it
+tempfails the message instead of reading the missing result as a pass or a failure.
 """
 from __future__ import annotations
 
@@ -40,11 +39,6 @@ class PoolBusy(Exception):
     """All worker threads are busy and the queue is full."""
 
 
-class ShareTimeout(TimeoutError):
-    """The job did not finish in time, having waited for more than half of that time while
-    its own network held its whole share of the pool (ruling R33: self-inflicted)."""
-
-
 def default_share(threads: int) -> int:
     """The running jobs a network may hold when no share is configured: a quarter of the
     threads, at least one."""
@@ -53,21 +47,14 @@ def default_share(threads: int) -> int:
 
 class Ticket:
     """A job's admission record, kept up to date by the pool. ``started`` is the
-    ``time.monotonic`` it got a thread (None: it never did); ``own_wait`` the seconds it
-    waited while its network held its whole share; ``done`` whether it no longer counts for
-    its network (its function returned, or it never ran)."""
+    ``time.monotonic`` it got a thread (None: it never did); ``done`` whether it no longer
+    counts for its network (its function returned, or it never ran)."""
 
     def __init__(self) -> None:
         self.net = ""
         self.submitted = 0.0
         self.started: float | None = None
-        self.own_wait = 0.0
         self.done = True
-
-    def self_inflicted(self, deadline: float) -> bool:
-        """Whether a job that did not finish by ``deadline`` was held back by its own
-        network: it waited for its network's share for more than half of its time."""
-        return self.own_wait > max(0.0, deadline - self.submitted) / 2
 
 
 @dataclass(eq=False)
@@ -76,19 +63,12 @@ class _Job:
     fn: Callable[..., Any]
     args: tuple[object, ...]
     future: concurrent.futures.Future[Any]
-    full_mark: float = 0.0  # the network's full-time clock at submission
 
 
 @dataclass(eq=False)
 class _Net:
     running: int = 0
     waiting: collections.deque[_Job] = field(default_factory=collections.deque)
-    full_since: float | None = None  # its share has been full since then
-    full_total: float = 0.0  # seconds its share was full before that
-
-    def full_clock(self, now: float) -> float:
-        """The seconds this network's share has been full so far."""
-        return self.full_total + (now - self.full_since if self.full_since is not None else 0.0)
 
 
 class _Admission:
@@ -120,8 +100,7 @@ class _Admission:
             net = self._nets.setdefault(key, _Net())
             ticket = job.ticket
             ticket.net, ticket.submitted, ticket.started = key, now, None
-            ticket.own_wait, ticket.done = 0.0, False
-            job.full_mark = net.full_clock(now)
+            ticket.done = False
             net.waiting.append(job)
             if key not in self._fresh and key not in self._served:
                 # a network running jobs was served: it queues behind the others
@@ -134,7 +113,7 @@ class _Admission:
             now = self._clock()
             key = job.ticket.net
             net = self._nets[key]
-            self._running(net, -1, now)
+            net.running -= 1
             self._free += 1
             self._unfinished -= 1
             job.ticket.done = True
@@ -151,7 +130,6 @@ class _Admission:
             key = ticket.net
             net = self._nets[key]
             net.waiting.remove(job)
-            ticket.own_wait = net.full_clock(self._clock()) - job.full_mark
             ticket.done = True
             self._unfinished -= 1
             if not net.waiting:
@@ -172,9 +150,8 @@ class _Admission:
             self._served.pop(key, None)
             if net.waiting:
                 self._served[key] = None  # served: behind the others
-            job.ticket.own_wait = net.full_clock(now) - job.full_mark
             job.ticket.started = now
-            self._running(net, 1, now)
+            net.running += 1
             self._free -= 1
             started.append(job)
         return started
@@ -186,16 +163,6 @@ class _Admission:
                 if self._nets[key].running < self._share:
                     return key
         return None
-
-    def _running(self, net: _Net, delta: int, now: float) -> None:
-        was_full = net.running >= self._share
-        net.running += delta
-        full = net.running >= self._share
-        if full and not was_full:
-            net.full_since = now
-        elif was_full and not full and net.full_since is not None:
-            net.full_total += now - net.full_since
-            net.full_since = None
 
     def _forget(self, key: str, net: _Net) -> None:
         if net.running == 0 and not net.waiting:
@@ -225,11 +192,12 @@ class CheckPool:
         self.overflows = 0
 
     async def run(self, fn: Callable[..., T], *args: object, timeout_s: float, net: str = "",
-                  ticket: Ticket | None = None) -> T:
+                  ticket: Ticket | None = None, start_s: float | None = None) -> T:
         """``fn(*args)`` in a thread for network ``net``, waiting at most ``timeout_s``.
-        Raises ``PoolBusy`` when the pool is full, ``ShareTimeout`` or ``TimeoutError`` when
-        the job did not finish in time (a job that did not start then never runs; one that
-        did runs on and keeps its place). ``ticket``, when given, is kept up to date."""
+        Raises ``PoolBusy`` when the pool is full, ``TimeoutError`` when the job did not
+        finish in time (a job that did not start then never runs; one that did runs on and
+        keeps its place), or did not start within ``start_s`` when that is given (it is
+        then withdrawn at once). ``ticket``, when given, is kept up to date."""
         ticket = ticket if ticket is not None else Ticket()
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
         job = _Job(ticket, fn, args, future)
@@ -242,12 +210,17 @@ class CheckPool:
                 log.exception("pool overflow callback failed")
             raise PoolBusy("check pool is full")
         self._start(start)
+        waited = asyncio.wrap_future(future)
         try:
-            return await asyncio.wait_for(asyncio.wrap_future(future), timeout_s)
+            if start_s is not None and start_s < timeout_s:
+                await asyncio.wait({waited}, timeout=start_s)  # waits without cancelling
+                if not waited.done() and self._admission.withdraw(job):
+                    waited.cancel()
+                    raise TimeoutError("the job got no thread in time")
+            remaining = timeout_s - (time.monotonic() - ticket.submitted)
+            return await asyncio.wait_for(waited, max(0.0, remaining))
         except TimeoutError:
             self._admission.withdraw(job)
-            if ticket.self_inflicted(ticket.submitted + timeout_s):
-                raise ShareTimeout("the network's share of the check pool was full") from None
             raise
         except asyncio.CancelledError:
             self._admission.withdraw(job)

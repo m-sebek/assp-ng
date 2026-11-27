@@ -10,6 +10,7 @@ from __future__ import annotations
 import email.header
 import email.parser
 import email.policy
+import asyncio
 import email.utils
 import re
 from dataclasses import dataclass
@@ -17,8 +18,8 @@ from email.message import Message
 from typing import TYPE_CHECKING, BinaryIO
 
 
-from asspng.checks.base import wait_budget
-from asspng.checks.pool import ShareTimeout
+from asspng.checks.base import Unevaluated, wait_budget
+from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net, received_values
 from asspng.smtp.headers import split_header
 
@@ -201,8 +202,8 @@ _ADDRESS = re.compile(rb"([^\s<>()\[\]\",;:@\\]+)@([A-Za-z0-9][A-Za-z0-9.-]*)")
 
 
 def header_view(header: bytes) -> ParsedMessage:
-    """The message as the checks see it when its parse was self-inflicted (ruling R33):
-    evaluated without evidence. From the header block, on the event loop and bounded: the
+    """The ``From:`` and ``Received`` fields of a header block. On the event loop and
+    bounded: the
     ``From:`` fields counted and their addresses read as ``parse_message`` reads them (a
     value longer than ``FALLBACK_FROM_BYTES`` is read for its ``local@domain`` forms only),
     and the ``Received`` fields (for the mail loop); no subject, field list or text, so the
@@ -226,15 +227,16 @@ def header_view(header: bytes) -> ParsedMessage:
 
 async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:
     """The transaction's parse result, computed once in the check pool and kept on the
-    transaction. A pool overflow or timeout raises; the engine counts that as a timeout.
-    ``budget_s`` is the calling check's own timeout: the caller that starts the parse gives
-    the pool job at most ``PARSE_TIMEOUT_S`` and a margin less than its budget, so the parse
-    ends before the engine would end the check (review I7).
+    transaction. ``budget_s`` is the calling check's own timeout: the caller that starts the
+    parse gives the pool job at most ``PARSE_TIMEOUT_S`` and a margin less than its budget,
+    so the parse ends before the engine would end the check (review I7). The job counts for
+    the client network (ruling R33).
 
-    The job counts for the client network (ruling R33). A parse held back by that
-    network's own share of the pool is self-inflicted: the result is then ``header_view``,
-    the message evaluated without evidence (DMARC fails when the author domain publishes a
-    policy), not an error the checks would read as neutral."""
+    Ruling R34: a parse that could not run or end in time (a full pool, no thread in time,
+    whoever's load held it back, the budget) or could not read the message raises
+    ``Unevaluated`` (maillog ``content=unevaluated``): every content check that needs it is
+    then not evaluated, and the message is tempfailed when one of them is in block or score
+    mode."""
     txn = ctx.txn
     assert txn is not None and txn.message is not None
     assert ctx.lookups is not None and ctx.services is not None
@@ -248,16 +250,25 @@ async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> Parsed
     net = admission_net(ctx)
 
     async def compute() -> ParsedMessage:
-        reader = buffer.open_reader()  # on the event loop: the pool thread never touches
-        try:                           # the buffer
+        try:
+            reader = buffer.open_reader()  # on the event loop: the pool thread never
+        except (OSError, ValueError):      # touches the buffer
+            raise Unevaluated("the message could not be read", "content") from None
+        try:
             return await pool.run(_parse_and_close, reader, limit, timeout_s=timeout_s,
                                   net=net)
-        except ShareTimeout:  # self-inflicted (ruling R33)
-            reader.close()
-            return header_view(header_block(txn))
-        except BaseException:  # busy, timeout, cancellation: the job may never run
-            reader.close()     # (closing under a running job just fails that job)
+        except asyncio.CancelledError:  # the job may never run (closing the reader under a
+            reader.close()              # running job just fails that job)
             raise
+        except PoolBusy:
+            reader.close()
+            raise Unevaluated("the check pool is full", "content") from None
+        except TimeoutError:
+            reader.close()
+            raise Unevaluated("the message parse did not end in time", "content") from None
+        except Exception:
+            reader.close()
+            raise Unevaluated("the message could not be read", "content") from None
 
     key = f"t{txn.number}:parsed"
     lookups.start(key, compute)
