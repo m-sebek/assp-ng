@@ -862,8 +862,11 @@ the check is neutral.
   a policy and scores like `none` (0 by default), so the policy action cannot reject it on
   DMARC. Any `local@domain` candidate counts as an author: also in a comment, a display name or
   an unparsable list, with blanks before the colon (`From :`), in raw UTF-8, and within 4 KiB in
-  a decoded encoded word when nothing else names an author (4.6). A `From` field whose name
-  carries other characters (`Fromage:`, `Resent-From:`) is no author field.
+  a decoded encoded word when nothing else names an author (4.6). An encoded word next to
+  another author is not decoded for candidates (it would make a third party named in a
+  display name an author and fail legitimate mail): `From: =?utf-8?b?…bank…?=, <x@attacker>`
+  is evaluated for the attacker's domain only (review N8, ruling R35). A `From` field whose
+  name carries other characters (`Fromage:`, `Resent-From:`) is no author field.
 - **Replayed genuine signatures and own valid signatures on a host short of CPU.** A signature
   whose `b=` verifies is the only one whose body is hashed. A sender that signs (or replays a
   genuine signature with `l=` over) an adversarial 50 MiB body makes the worker hash it, at
