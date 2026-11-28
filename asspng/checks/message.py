@@ -145,11 +145,14 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
         values.setdefault(name.lower(), []).append(value)
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
     body_text, charsets = _walk(msg, max(0, max_body_bytes))
+    # the From: fields as the author reader finds them (obs-from and UTF-8 included: Python's
+    # parser drops "From :" lines), not as the email package does
+    authors_values = _from_values(header_bytes)
     return ParsedMessage(
         fields=fields,
         subject=subject,
-        from_addresses=from_addresses(values.get("from", [])),
-        from_fields=len(values.get("from", [])),
+        from_addresses=from_addresses(authors_values),
+        from_fields=len(authors_values),
         received=tuple(values.get("received", [])),
         body_text=body_text,
         charsets=charsets,
@@ -194,16 +197,20 @@ def header_block(txn: TransactionInfo) -> bytes:
 FALLBACK_FROM_BYTES = 4096
 FALLBACK_FROM_FIELDS = 64  # more From: fields are scanned, too
 # A From: field's value with its continuation lines, over the header with a LF in front (the
-# pattern starts with that LF, so the search jumps from LF to LF).
-_FROM_VALUE = re.compile(rb"\nfrom:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
+# pattern starts with that LF, so the search jumps from LF to LF). Blanks before the colon are
+# RFC 5322's obsolete syntax (4.5.3 obs-from), which Postfix and MUAs accept as From: (review
+# C2): a receiver must read it too.
+_FROM_VALUE = re.compile(rb"\nfrom[ \t]*:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
 # An address candidate: "@" and a domain, with the word before it as the local part (empty
 # when the local part is quoted or absent, or the "@" follows another address: the domain is
 # what names the author). Linear: a local part is only tried from the start of its run (the
 # lookbehind) and taken whole (possessive), so a long run without "@" is read once, not once
 # per position (that was quadratic: 40 KiB took 7 s).
 _STOP = r"\s<>()\[\]\",;:@\\"
+# The domain may be raw UTF-8 (RFC 6532): its non-ASCII characters belong to it (review I1).
 _CANDIDATE = re.compile(
-    rf"(?:(?<![^{_STOP}])([^{_STOP}]*+)|)@([A-Za-z0-9][A-Za-z0-9.-]*)")
+    rf"(?:(?<![^{_STOP}])([^{_STOP}]*+)|)@((?:[A-Za-z0-9]|[^\x00-\x7f])"
+    r"(?:[A-Za-z0-9.-]|[^\x00-\x7f])*)")
 _LOCAL_MAX = 64  # RFC 5321 4.5.3.1.1: a candidate keeps at most this much of its local part
 
 
@@ -213,25 +220,52 @@ def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
     ``FALLBACK_FROM_BYTES`` together are read as address lists (``getaddresses``); longer
     values, and lists that do not parse (Python's strict ``getaddresses`` then gives
     nothing), are scanned for ``local@domain`` candidates, and every candidate counts, also
-    one in a comment or a display name: no padding can hide an author. Linear in the
-    values' length. Message content: never logged."""
-    if len(values) <= FALLBACK_FROM_FIELDS and sum(map(len, values)) <= FALLBACK_FROM_BYTES:
+    one in a comment or a display name: no padding can hide an author. Only when the raw
+    text names no author at all, the RFC 2047 decoded text of values within the bound is
+    scanned too (review N8: an address in an encoded word; a decoded display name never adds
+    an author next to a raw one). Linear in the values' length. Message content: never
+    logged."""
+    within = (len(values) <= FALLBACK_FROM_FIELDS
+              and sum(map(len, values)) <= FALLBACK_FROM_BYTES)
+    if within:
         try:
             listed = _listed_addresses([_unfold(value) for value in values])
         except Exception:  # malformed address list
             listed = ()
-        if listed:
+        if any("@" in address for address in listed):  # an "address" without one is none
             return listed
+    found = _candidates("\n".join(values))
+    if found or not within:
+        return found
+    return _candidates("\n".join(_decoded(value) for value in values))
+
+
+def _candidates(text: str) -> tuple[str, ...]:
     return tuple(f"{(m.group(1) or '')[-_LOCAL_MAX:]}@{m.group(2).lower()}"
-                 for m in _CANDIDATE.finditer("\n".join(values)))
+                 for m in _CANDIDATE.finditer(text))
+
+
+def _decoded(value: str) -> str:
+    """``value`` with its RFC 2047 encoded words decoded (as it is when it has none or they
+    do not decode)."""
+    try:
+        return str(email.header.make_header(email.header.decode_header(_unfold(value))))
+    except Exception:  # unknown charset, bad padding
+        return value
+
+
+def _from_values(header: bytes) -> list[str]:
+    """The raw values of a header block's ``From:`` fields (obs-from included), decoded as
+    UTF-8 (RFC 6532) with the other bytes kept as surrogates."""
+    return [m.group(1).decode("utf-8", "surrogateescape")
+            for m in _FROM_VALUE.finditer(b"\n" + header)]
 
 
 def author_addresses(header: bytes) -> tuple[str, ...]:
     """The author addresses (every ``From:`` field) of a header block, read on the event
     loop with ``from_addresses``: bounded by the session's header limit and linear (ruling
     R34: DMARC, local_spoof and the DKIM ranking never wait for the pooled parse)."""
-    return from_addresses([m.group(1).decode("ascii", "surrogateescape")
-                           for m in _FROM_VALUE.finditer(b"\n" + header)])
+    return from_addresses(_from_values(header))
 
 
 def authors(txn: TransactionInfo) -> tuple[str, ...]:

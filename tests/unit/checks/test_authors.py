@@ -8,6 +8,7 @@ author (review M8: a long From: padded with comments, or an address with a quote
 part, no longer hides the author)."""
 from __future__ import annotations
 
+import base64
 import io
 import time
 from types import SimpleNamespace
@@ -93,6 +94,40 @@ def test_the_reader_is_cached_on_the_transaction() -> None:
     assert authors(cast(Any, txn)) == ("a@b.example",)
     txn.header = b"From: c@d.example\r\n"
     assert authors(cast(Any, txn)) == ("a@b.example",)
+
+
+@pytest.mark.parametrize("name", [b"From :", b"From\t:", b"from  \t :"])
+def test_obsolete_from_syntax_is_read(name: bytes) -> None:
+    """Review C2, RFC 5322 4.5.3 obs-from (``"From" *WSP ":"``): Postfix and MUAs take the
+    field as From:, so the reader does, alone and next to an ordinary second From:."""
+    alone = name + b" service@bank.example\r\nTo: b@c.example\r\n"
+    assert author_domains(author_addresses(alone)) == ("bank.example",)
+    both = alone + b"From: <x@sender.example>\r\n"
+    assert author_domains(author_addresses(both)) == ("bank.example", "sender.example")
+    full = parse_message(io.BytesIO(both + b"\r\nbody\r\n"), 100)
+    assert full.from_addresses == ("service@bank.example", "x@sender.example")
+    assert full.from_fields == 2
+    assert author_addresses(b"Fromage: x@y.example\r\nResent-From: z@w.example\r\n") == ()
+
+
+@pytest.mark.parametrize("shape", ["listed", "scanned"])
+def test_a_raw_utf8_author_normalises_through_idna(shape: str) -> None:
+    """Review I1 (RFC 6532): a raw UTF-8 author domain is read as UTF-8 and normalised to
+    its A-label, the same author as its ``xn--`` form; above the bound too."""
+    pad = b"" if shape == "listed" else b"(" + b"x" * FALLBACK_FROM_BYTES + b") "
+    header = b"From: " + pad + "<service@bänk.example.net>".encode() + b"\r\n"
+    assert author_domains(author_addresses(header)) == ("xn--bnk-qla.example.net",)
+
+
+def test_an_encoded_word_author_counts_only_when_no_raw_author_exists() -> None:
+    """Review N8: an address hidden in an RFC 2047 encoded word has no "@" before decoding;
+    the decoded text is scanned only when the raw From: text names no author at all, so a
+    third party named in a display name never becomes an author."""
+    hidden = base64.b64encode(b"service@bank.example")
+    alone = b"From: =?utf-8?b?" + hidden + b"?=\r\n"
+    assert author_domains(author_addresses(alone)) == ("bank.example",)
+    display = b"From: =?utf-8?b?" + hidden + b"?= <x@sender.example>\r\n"
+    assert author_domains(author_addresses(display)) == ("sender.example",)
 
 
 def test_an_address_glued_to_another_still_names_its_domain() -> None:

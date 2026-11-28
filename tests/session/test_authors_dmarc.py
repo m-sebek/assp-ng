@@ -43,6 +43,11 @@ SHAPES = {
     "long-padded-from": lambda m: m.replace(
         b"From: service@bank.example.net\r\n",
         b"From: " + PAD + b" (x@y.example) service@bank.example.net " + PAD + b"\r\n"),
+    # review C2: RFC 5322 obs-from, alone and next to the attacker's own From:
+    "space-before-colon": lambda m: m.replace(b"From: ", b"From : ", 1),
+    "space-before-colon+attacker": lambda m: m.replace(b"From: ", b"From : ", 1).replace(
+        b"To: ", b"From: <x@sender.example.org>\r\nTo: ", 1),
+    "tab-before-colon": lambda m: m.replace(b"From: ", b"From\t: ", 1),
 }
 
 
@@ -62,6 +67,33 @@ async def test_a_spoof_with_more_authors_is_rejected_by_the_strictest_policy(
     record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author][-1]
     assert reply == REJECTS, (reply, record.extra)
     assert record.extra["dmarc"] == "fail(reject)"
+
+
+@pytest.mark.parametrize("form", ["a-label", "utf-8"])
+async def test_an_idn_authors_policy_applies_in_both_forms(
+        start: Start, etc_dir: Path, fake_clock: FakeClock, form: str) -> None:  # noqa: F811
+    """Review I1 (probe ``test_idn_author``): a p=reject IDN domain named in raw UTF-8
+    (RFC 6532) got 250 with dmarc=permerror(); its A-label form 550. Now both are 550."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    uname = "b\u00e4nk.example.net"
+    aname = uname.encode("idna").decode("ascii")
+    dns = FakeDns({**records(), (aname, "TXT"): ["v=spf1 ip4:1.2.3.4 -all"],
+                   (f"_dmarc.{aname}", "TXT"): ["v=DMARC1; p=reject"]})
+    proxy = await start(OTHER_PEER, dns=dns)
+    helo, sender = f"mx.{OTHER}", f"x@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    name = uname if form == "utf-8" else aname
+    message = plain(sender).replace(f"From: {sender}\r\n".encode(),
+                                    f"From: <service@{name}>\r\n".encode("utf-8"))
+    async with proxy.dialog() as c:
+        assert await envelope(c, helo, sender) == Reply.of(250, "2.0.0 Ok")
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(message + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = proxy.maillog[-1]
+    assert reply == Reply.of(550, f"5.7.1 DMARC policy of {aname} rejects this message"), \
+        (reply, record.extra)
 
 
 async def test_a_message_whose_authors_all_pass_is_delivered(
