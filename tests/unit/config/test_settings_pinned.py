@@ -258,6 +258,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("checks.spf.threads", 32, S),  # ruling R34: SPF's own lane
     ("checks.spf.queue", 256, S),
     ("checks.spf.per_network", 4, S),
+    ("checks.admission.ipv6_prefix", 48, S),  # ruling R35
 ]
 
 
@@ -289,6 +290,7 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     ("checks.spf.threads", ["SPF", "never", "restart"], []),
     ("checks.spf.queue", ["SPF", "restart"], []),
     ("checks.spf.per_network", ["client network", "SPF", "restart"], []),
+    ("checks.admission.ipv6_prefix", ["IPv6", "SPF", "DKIM", "one share"], []),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

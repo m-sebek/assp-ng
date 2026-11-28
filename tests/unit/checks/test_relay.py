@@ -26,6 +26,7 @@ from asspng.checks.pool import CheckPool
 from asspng.checks.ptr import PtrCheck
 from asspng.checks.regexfile import RegexLibrary
 from asspng.checks.relay import (
+    admission_net,
     ip_for,
     net_for,
     note_origin,
@@ -685,3 +686,40 @@ async def _no_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None
 
 def _raise(name: str, exc: BaseException) -> None:
     raise AssertionError(f"check {name} failed: {exc!r}")
+
+
+@pytest.mark.parametrize("client,expected", [
+    ("2a01:4f8:0:1::1", "2a01:4f8::/48"),
+    ("2a01:4f8:0:ffff::7", "2a01:4f8::/48"),
+    ("2a01:4f8:1::1", "2a01:4f8:1::/48"),
+])
+def test_ipv6_clients_are_admitted_by_their_48(etc_dir: Path, fake_clock: FakeClock,
+                                               client: str, expected: str) -> None:
+    """Ruling R35 (review I2): the three pools key an IPv6 client by
+    ``checks.admission.ipv6_prefix`` (48): 64 /64s of one /48 are one network there."""
+    e = make(etc_dir, fake_clock, {})
+    e.session.client_ip = parse_ip(client)
+    e.session.net_key = f"{client}/64"
+    assert admission_net(e.ctx) == expected
+
+
+def test_ipv4_keys_and_the_prefix_setting(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = make(etc_dir, fake_clock, {})
+    e.session.net_key = "203.0.113.0/24"
+    assert admission_net(e.ctx) == "203.0.113.0/24"  # IPv4: unchanged
+    wide = make(etc_dir, fake_clock, {}, **{"checks.admission.ipv6_prefix": 56})
+    wide.session.client_ip = parse_ip("2a01:4f8:0:1::1")
+    assert admission_net(wide.ctx) == "2a01:4f8::/56"
+
+
+def test_a_relay_is_admitted_by_its_origin_grouped_the_same_way(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = relay_env(etc_dir, fake_clock, origin=None)
+    e.txn.origin_ip = parse_ip("2a01:4f8:0:9::1")
+    e.txn.origin_net = "2a01:4f8:0:9::/64"
+    assert admission_net(e.ctx) == "2a01:4f8::/48"
+    unknown = relay_env(etc_dir, fake_clock, origin=None)
+    unknown.session.client_ip = parse_ip("2001:db8:5:6::25")
+    assert admission_net(unknown.ctx) == "2001:db8:5::/48"  # the relay's own address
+    v4 = relay_env(etc_dir, fake_clock)
+    assert admission_net(v4.ctx) == ORIGIN_NET

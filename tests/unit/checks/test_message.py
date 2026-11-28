@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import threading
 import time
 import base64
@@ -160,7 +161,8 @@ def make_ctx(tmp_path: Path, pool: CheckPool, *, memory_limit: int = 100,
     buf.open_reader = spy_open  # type: ignore[method-assign]
     txn = SimpleNamespace(number=3, message=buf, parsed=None, header=b"")
     cfg = SimpleNamespace(get=lambda key: 4096)
-    session = SimpleNamespace(relay=False, net_key="192.0.2.1/32")
+    session = SimpleNamespace(relay=False, net_key="192.0.2.1/32",
+                              client_ip=ipaddress.ip_address("192.0.2.1"))
     ctx = SimpleNamespace(txn=txn, services=SimpleNamespace(pool=pool), lookups=Lookups(),
                           config=cfg, session=session)
     return ctx, buf, readers

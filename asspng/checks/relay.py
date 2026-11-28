@@ -34,6 +34,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Sequence
 
+from ipaddress import IPv6Address
+
 from asspng.checks.base import CheckContext, TransactionInfo
 from asspng.net.ipnet import IPAddress, is_private, network_key, parse_ip
 
@@ -184,5 +186,13 @@ def net_for(ctx: CheckContext) -> str:
 def admission_net(ctx: CheckContext) -> str:
     """The client network a check's pool jobs count for (ruling R33): ``net_for`` (for a
     relay session the message's originating network), and for relayed mail whose origin is
-    unknown the relay's own network."""
+    unknown the relay's own network. An IPv6 address (the client's, the origin's or the
+    relay's) is grouped by ``checks.admission.ipv6_prefix`` (ruling R35: a /48 by default,
+    since one allocation holds many /64s); IPv4 keys are the IP-score networks."""
+    address = ip_for(ctx)
+    if address is None:  # relayed mail whose origin is unknown: the relay itself
+        address = ctx.session.client_ip
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is None:
+        prefix = int(str(ctx.config.get("checks.admission.ipv6_prefix")))
+        return network_key(address, 32, prefix)
     return net_for(ctx) or ctx.session.net_key

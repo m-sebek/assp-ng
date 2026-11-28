@@ -13,6 +13,7 @@ the production sizes (``pool.threads`` 8, ``pool.queue`` 64, so ``checks.pool.pe
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -207,3 +208,61 @@ def spf_hang_for(monkeypatch: pytest.MonkeyPatch) -> Callable[[float], None]:
             return original(name, qtype, strict, timeout)
         monkeypatch.setattr(spf, "DNSLookup", lookup)
     return install
+
+
+async def idle_hanging_spf(proxy: object, current: dict[str, tuple[str, int]],
+                           attackers: list[tuple[str, int]]) -> list[object]:
+    """One session per attacker address, each with EHLO and one MAIL whose SPF hangs past
+    every budget (no RCPT, no data); returns the open dialogs."""
+    dialogs: list[object] = []
+    clients = []
+    for peer in attackers:
+        current["peer"] = peer
+        dialog = proxy.dialog()  # type: ignore[attr-defined]
+        client = await dialog.__aenter__()
+        dialogs.append(dialog)
+        clients.append(client)
+        await client.expect_banner()
+        assert (await client.send("EHLO mx.attacker.example")).code == 250
+    for client in clients:
+        assert (await client.send(f"MAIL FROM:<x@{SLOWSPF}>")).code == 250
+    return dialogs
+
+
+async def legitimate_bank_message(proxy: object, current: dict[str, tuple[str, int]]
+                                  ) -> tuple[Reply, dict[str, str]]:
+    current["peer"] = BANK_PEER
+    helo, sender = f"mail.{BANK}", f"statements@{BANK}"
+    async with proxy.dialog() as c:  # type: ignore[attr-defined]
+        assert await envelope(c, helo, sender) == Reply.of(250, "2.0.0 Ok")
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(plain(sender) + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await asyncio.sleep(0)
+    record = [r for r in proxy.maillog  # type: ignore[attr-defined]
+              if r.txn is not None and r.mail_from == sender][-1]
+    return reply, record.extra
+
+
+async def test_one_48_of_idle_hanging_spf_cannot_tempfail_other_networks(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        spf_hang: Callable[[], None]) -> None:  # noqa: F811
+    """Review I2 (probe ``test_spf_lane_waves``): 64 sessions from 64 /64s of one /48, each
+    with one MAIL whose SPF hangs, held the lane's 32 threads and queued 32 "fresh" networks
+    ahead of every other network's job: the bank's own legitimate message got 451
+    (spf=unevaluated). Ruling R35: admission groups IPv6 by /48, so the /48 holds one share
+    (4 threads) and the bank's SPF runs at once: 250, spf=pass."""
+    current = {"peer": BANK_PEER}
+    proxy = await start(lambda: current["peer"], dns=FakeDns(records()), config=PRODUCTION)
+    spf_hang()
+    await greylist_round(proxy, fake_clock, f"mail.{BANK}", f"statements@{BANK}")
+    attackers = [(f"2a01:4f8:0:{n + 1:x}::1", 40000) for n in range(64)]
+    dialogs = await idle_hanging_spf(proxy, current, attackers)
+    try:
+        await asyncio.sleep(0.2)
+        reply, extra = await legitimate_bank_message(proxy, current)
+    finally:
+        for dialog in dialogs:
+            await dialog.__aexit__(None, None, None)  # type: ignore[attr-defined]
+    assert reply == QUEUED, (reply, extra)
+    assert extra["spf"] == "pass"

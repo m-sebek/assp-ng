@@ -5,6 +5,7 @@ timeout."""
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import dataclasses
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -195,7 +196,8 @@ async def test_parse_job_ends_before_the_callers_budget(tmp_path: Path) -> None:
             txn=SimpleNamespace(number=number, message=buf, parsed=None),
             services=SimpleNamespace(pool=Pool()), lookups=Lookups(),
             config=SimpleNamespace(get=lambda key: 4096),
-            session=SimpleNamespace(relay=False, net_key="192.0.2.1/32"))
+            session=SimpleNamespace(relay=False, net_key="192.0.2.1/32",
+                                    client_ip=ipaddress.ip_address("192.0.2.1")))
 
     assert await parsed(cast(Any, ctx(1)), 0.3) is empty
     assert await parsed(cast(Any, ctx(2))) is empty  # the DMARC prefetch: no check budget

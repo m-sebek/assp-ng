@@ -368,6 +368,16 @@ _add("checks.spf.queue", "int", 256,
      "Number of SPF evaluations that may wait for an SPF thread; further ones are not "
      "evaluated (the message is answered 451 when SPF, DMARC or local_spoof is in block or "
      "score mode). Read at start: a change needs a restart.", S, minimum=0)
+# Ruling R35 (review I2): one IPv6 allocation holds many /64s, so the three pools admit IPv6
+# clients by a coarser prefix: 64 idle sessions of one /48 with hanging SPF had held every SPF
+# thread and tempfailed every other network's mail.
+_add("checks.admission.ipv6_prefix", "int", 48,
+     "IPv6 prefix length that groups client addresses (for relayed mail the originating "
+     "address) into one network for the fair sharing of the SPF threads, the check thread "
+     "pool and the DKIM worker processes: a whole /48 gets one share. A provider whose "
+     "outgoing servers share one /48 therefore shares one share; raise the value (at most "
+     "64) to give its /56s or /64s a share each. IPv4 addresses keep network.ipv4_prefix.",
+     S, minimum=32, maximum=64)
 _add("checks.spf.per_network", "int", 4,
      "Number of SPF evaluations one client network (by network.ipv4_prefix and "
      "network.ipv6_prefix; for relayed mail the originating network) may run in the SPF "
