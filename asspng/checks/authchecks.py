@@ -200,15 +200,20 @@ class DkimCheck:
     ``checks.dkim.max_signatures``; the authors come from the header block too, never from
     the pooled parse: ruling R34) and looks their keys up through the session's lookups
     and the core resolver. The job goes to a worker once the lookups are in, or when
-    ``DKIM_KEYS_SHARE`` of the budget is over, with the records as data: a lookup that did
-    not answer is a ``temperror`` signature and holds no worker. A signature over the size
+    ``DKIM_KEYS_SHARE`` of the budget is over, with the records as data: a lookup that ended
+    with an error is a ``temperror`` signature and holds no worker; one still pending when
+    that share ends, at least ``timeouts.dns`` (the resolver's lifetime) long, is our own
+    lateness: not evaluated for a signature of rank 0 or 1 (ruling R35), ``temperror``
+    otherwise. A signature over the size
     bounds is ``permerror`` unseen (ruling R29), and so is one that needs a body variant
     beyond ``checks.dkim.max_body_variants`` (ruling R31). The job ends two margins before
     the check's budget. Ruling R34: a message with signatures whose job could not run or
     end (a full pool, no worker before the deadline, an unreadable message, a failed
     worker) is not evaluated, and so is one whose deadline cut a signature of rank 0 or 1
-    (``RANKED_EVIDENCE``) before its result: the message is then tempfailed in block or
-    score mode. A cut signature of rank 2 is ``temperror``, as DNS trouble is."""
+    (``RANKED_EVIDENCE``) before its result (also at the worker's key probe: never a
+    reported ``temperror``), or whose wait the engine had to end (ruling R35): the message
+    is then tempfailed in block or score mode. A cut signature of rank 2 is ``temperror``,
+    as DNS trouble is."""
 
     name = "dkim"
     phases = frozenset({Phase.HEADER})

@@ -170,10 +170,11 @@ class LocalSpoofCheck:
     a relayed message without an originating address), or a temporary SPF or DKIM error for
     the domain. The check therefore needs ``spf`` and ``dkim`` on. Ruling R34: the
     ``From:`` addresses come from the header block on the event loop (``message.authors``;
-    any author counts), and evidence missing because the proxy could not evaluate SPF or
-    DKIM with its own resources is not neutral: the check is then not evaluated (the
-    message is tempfailed in block or score mode), unless a definitive hit or an
-    authenticating pass decides."""
+    any author counts), and a missing SPF or DKIM result is not neutral unless that check
+    positively did not run (off, exempt, SPF without an originating address: ruling R35,
+    lateness is never evidence): the check is then not evaluated (the message is
+    tempfailed in block or score mode), unless a definitive hit or an authenticating pass
+    decides."""
 
     name = "local_spoof"
     phases = frozenset({Phase.HEADER})

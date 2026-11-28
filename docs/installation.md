@@ -322,9 +322,11 @@ score. It is a recipient-level setting, so you can choose it per installation
 dmarc.action = "policy"
 ```
 
-DMARC is evaluated for every author domain: the domains of every address in the `From:`
-fields, read from the message header (with a long or malformed `From:`, every `name@domain`
-in it counts). It passes only when every author domain passes, and the strictest policy of a
+DMARC is evaluated for every author domain: the domains of every address in the `From`
+fields, read from the message header, also with blanks before the colon (`From :`, which
+Postfix and mail programs accept) and in raw UTF-8 (international domain names). With a long
+or malformed `From:`, every `name@domain` in it counts, and an address hidden in an encoded
+word counts when nothing else names an author. It passes only when every author domain passes, and the strictest policy of a
 failing one applies; more than 10 author domains fail with the `reject` policy. A message
 without any author address is a permanent error that adds the `none` score (0).
 
@@ -335,7 +337,8 @@ sender domain counts as forged only when DKIM was evaluated without a valid sign
 and, for the envelope domain, SPF was evaluated and did not pass.
 
 When ASSP-NG cannot check a message because of its own resources (no thread or DKIM worker
-in time, a full pool, a job that did not finish within its budget), it neither accepts the
+in time, a full pool, a job that did not finish within its budget, a check it had to stop
+waiting for because the proxy itself was late), it neither accepts the
 message as if it were checked nor rejects it: it answers `451 4.3.0 Message could not be
 checked now, try again later`, and the sending server retries later (as Postfix does with
 `milter_default_action = tempfail`). This happens only when a check that needs the missing
@@ -345,7 +348,9 @@ networks and authenticated users never get it, and a tempfailed message adds no 
 score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=unevaluated`, the
 log has one INFO line per check with the client network and the reason, and the health
 endpoint counts `unevaluated_<check>`. Seeing these regularly means the server is short of
-threads, workers or CPU for its load.
+threads, workers or CPU for its load. Keep `timeouts.dns` (default 3 s) below a quarter of
+`checks.dkim.timeout_ms` (3.75 s by default): a DKIM key lookup still pending after that
+quarter is then taken as the proxy's own lateness.
 
 DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
 `checks.dkim.timeout_ms` (default 15 s, twice the slowest legitimate message measured on a CPU
@@ -369,19 +374,24 @@ SPF runs in threads of its own: `checks.spf.threads` (default 32), with `checks.
 (default 256) evaluations waiting, so senders whose name servers do not answer never take the
 threads of the message parse and the regular-expression searches (`pool.threads`, default 8).
 The DKIM workers, the check thread pool and the SPF threads are shared fairly between client
-networks (the network of the client address by `network.ipv4_prefix` and
-`network.ipv6_prefix`, for relayed mail the originating network). One network may have
+networks: an IPv4 address by `network.ipv4_prefix`, an IPv6 address by
+`checks.admission.ipv6_prefix` (default 48: a whole /48 is one network here, since one
+allocation holds many /64s), for relayed mail the originating address. One network may have
 `checks.dkim.per_network` (default 1) message in the DKIM workers, `checks.pool.per_network`
 (default a quarter of `pool.threads`) jobs in the check pool and `checks.spf.per_network`
 (default 4) SPF evaluations at a time; its further jobs wait behind its own, after other
-networks' jobs, and its waiting DKIM jobs go smallest message first, so a forwarder's small
-message is not held behind its large ones. A session runs one SPF evaluation at a time: a new
-transaction waits for the previous one's SPF (within its own SPF budget) and then evaluates.
-The measured cost of overloading the server: four IPv4 addresses (or four IPv6 /64s) whose
-connections keep their DKIM jobs busy with large messages of their own, or eight with hanging
-SPF, or four keeping the check pool busy, can make other networks' messages miss their
-budget. Those messages are tempfailed and delivered when their senders retry; none is let
-through unchecked.
+networks' jobs, and its waiting DKIM jobs go smallest message first (a job that has waited
+half of its time goes first), so a forwarder's small message is not held behind its large
+ones. A session runs one SPF evaluation at a time: a new transaction waits for the previous
+one's SPF (within its own SPF budget) and then evaluates. The measured cost of overloading the
+server: 40 networks (IPv4 addresses or IPv6 /48s) with 64 idle connections, each with one
+`MAIL FROM` whose SPF lookups hang, repeated every 4.8 s, hold the SPF threads long enough that
+another network's message gets no SPF evaluation in time (39 networks only delay it); four
+networks whose connections keep their DKIM jobs busy with large messages of their own, or four
+keeping the check pool busy, can make other networks' messages miss their budget. Those
+messages are tempfailed and delivered when their senders retry; none is let through
+unchecked. A provider whose outgoing servers all sit in one /48 gets one share; if that is too
+little for it, raise `checks.admission.ipv6_prefix` (at most 64).
 
 DKIM runs in separate worker processes, not in the proxy process: `checks.dkim.processes`
 (default: the number of CPUs, at most 4). They start and stop with the service; a changed
@@ -389,7 +399,7 @@ count takes effect at the next restart. Plan the memory for them: each busy work
 message of up to `max_message_size` (default 50 MiB) plus a few MiB, about 100 MiB at its
 peak with the defaults (about 30 MiB idle).
 
-The packaged unit limits the whole service, workers included, with `MemoryHigh=768M` and
+The packaged unit limits the whole service, workers included, with `MemoryHigh=832M` and
 `MemoryMax=1G`. They are sized as
 
     proxy plateau + fork server (about 40 MiB)
@@ -398,9 +408,9 @@ The packaged unit limits the whole service, workers included, with `MemoryHigh=7
 The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
 refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) count
 in it. The fork server (multiprocessing's, which starts the workers) holds about 40 MiB. With
-four workers that is 360 + 40 + 4 x 100 = 800 MiB at the full-load peak, a little above
-`MemoryHigh`: the kernel then slows the service down briefly while it reclaims memory;
-`MemoryMax` leaves over 200 MiB above it before the kernel kills anything. A worker's peak grows with
+four workers that is 360 + 40 + 4 x 100 = 800 MiB at the full-load peak, below `MemoryHigh`
+(the kernel would slow the service down above it, and late checks are tempfailed);
+`MemoryMax` leaves room above it before the kernel kills anything. A worker's peak grows with
 `max_message_size` (about `max_message_size` + 50 MiB). If you raise `max_message_size`,
 `memory.soft_limit_mb` or `checks.dkim.processes`, raise both limits by the same amount with
 `systemctl edit assp-ng-proxy`; on a small host lower `checks.dkim.processes` instead.

@@ -291,25 +291,34 @@ competing CPU-bound process, or a legitimate message would be tempfailed on ever
 with a CPU-bound process (a 50 MiB base64 attachment: 1.6 s and 2.9 s). The key lookups take
 at most a quarter of the budget (they end with the core resolver's `timeouts.dns`, 3 s), so
 the worker keeps at least 11.15 s, 2.0 times the shared-CPU case. The reviewer's forged CPU
-route takes 0.32 s on a shared CPU (R33). What is guaranteed for the DKIM evidence: a
-message's own content and its sender's name servers cannot make the local or aligned
-signatures "not evaluated" by the proxy's mistake; whatever load (its own network's or
-others') keeps the job from its time makes the message tempfailed, never a pass, a neutral or
-a failure. What is not: an attacker-chosen body of a sender's own valid signature, or a replay
-of genuine signatures, may take longer than the budget on a host short of CPU; that message is
-then tempfailed (10). DMARC and `local_spoof` run after DKIM, so their own budgets start once
-its result is in.
+route takes 0.32 s on a shared CPU (R33). What is guaranteed for the DKIM evidence (rulings
+R34, R35): a job that its own network's or others' load keeps from its time, a key lookup of a
+local or aligned signature still pending when the keys budget ends (the resolver ends every
+query within `timeouts.dns`, so only our lateness leaves one pending; with a lowered DKIM
+budget whose key share is below `timeouts.dns` it stays `temperror`), the worker's deadline
+cutting such a signature (also at its key probe: never a reported `temperror`), and the
+engine ending its wait for the check (a stalled event loop) all make DKIM not evaluated, and
+the message tempfailed in block or score mode. What is not: an attacker-chosen body of a
+sender's own valid signature, or a replay of genuine signatures, may take longer than the
+budget on a host short of CPU; that message is then tempfailed (10). DMARC and `local_spoof`
+run after DKIM, so their own budgets start once its result is in.
 
 ### 4.6 DMARC
 
 In-house, following RFC 7489:
 
-- **Author domains (ruling R34):** the domains of every address in every `From:` field,
-  read by one bounded reader on the event loop over the buffered header block (never from the
-  pooled parse). One extraction function serves the reader and the parse: up to 4 KiB of
-  `From:` values (and 64 fields) are parsed as address lists; longer values, and lists that
-  do not parse, are scanned for `local@domain` candidates (the local part may be quoted or
-  empty), and every candidate counts as an author, so padding with comments cannot hide one.
+- **Author domains (rulings R34, R35):** the domains of every address in every `From`
+  field, read by one bounded reader on the event loop over the buffered header block (never
+  from the pooled parse). The field name may be followed by blanks before the colon (`From :`,
+  RFC 5322 4.5.3 obs-from, which Postfix and MUAs read as `From:`), and the values are read as
+  UTF-8 (RFC 6532), so a raw UTF-8 author domain normalises to its A-label. One extraction
+  function serves the reader and the parse: up to 4 KiB of `From` values (and 64 fields) are
+  parsed as address lists; longer values, and lists that do not parse, are scanned for
+  `local@domain` candidates (the local part may be quoted or empty, the domain non-ASCII), and
+  every candidate counts as an author, so padding with comments cannot hide one. Only when the
+  raw text names no author at all, the RFC 2047 decoded text of values within the 4 KiB bound
+  is scanned too (an address in an encoded word); a decoded display name never adds an author
+  next to a raw one.
   With several distinct author domains (RFC 7489 6.6.1, DMARCbis) each is evaluated: DMARC
   passes only when every author domain passes, and the failing domain with the strictest
   published policy (`reject` > `quarantine` > `none`) decides. More than 10 distinct author
@@ -473,6 +482,7 @@ bonus scores are recipient-level settings named after the outcome, for example
 | `checks.spf.threads` | system | 32 (the SPF lane's threads, 5.2; read at start) |
 | `checks.spf.queue` | system | 256 (SPF jobs waiting for the lane; read at start) |
 | `checks.spf.per_network` | system | 4 (running SPF jobs of one client network; read at start) |
+| `checks.admission.ipv6_prefix` | system | 48 (the IPv6 prefix that groups clients for the three pools' fair sharing, 5.2; 32-64) |
 | `dnsbl.zones`, `dnsbl.max_weight`, `dnsbl.max_hits` | system | 4.8 |
 | `rwl.zones` | system | `list.dnswl.org` |
 | `greylist.embargo`, `greylist.window`, `greylist.expiry` | system | 5m, 28h, 36d |
@@ -546,10 +556,14 @@ Memory: each busy worker holds one message (up to `max_message_size`) and a few 
 body hash pieces (96 MiB peak with a 50 MiB message, 31 MiB idle); the proxy holds one 1 MiB
 chunk per job.
 
-**Per-network admission (ruling R33).** Every job of the check pool, the SPF lane and the DKIM
-pool counts for a client network: the network of the client address (`network.ipv4_prefix`,
-`network.ipv6_prefix`), for a relay session the message's originating network (5.4), and the
-relay's own network while that is unknown. A network may hold at most `checks.pool.per_network`
+**Per-network admission (rulings R33, R35).** Every job of the check pool, the SPF lane and
+the DKIM pool counts for a client network: the network of the client address (IPv4 by
+`network.ipv4_prefix`; IPv6 by `checks.admission.ipv6_prefix`, a /48 by default, ruling R35:
+one IPv6 allocation holds many /64s, and 64 idle sessions from 64 /64s of one /48 had held
+every SPF thread), for a relay session the message's originating address grouped the same way
+(5.4), and the relay's own address while that is unknown. A provider whose outgoing servers
+share one /48 shares one share; raising the prefix (at most 64) gives its /56s or /64s a share
+each. A network may hold at most `checks.pool.per_network`
 running jobs in the check pool (default a quarter of `pool.threads`, at least 1),
 `checks.spf.per_network` (default 4) in the SPF lane and `checks.dkim.per_network` (default
 1) jobs in the DKIM workers. Its further jobs wait behind its own, never in front of other
@@ -557,7 +571,9 @@ networks' jobs: a freed thread goes first to a network that runs nothing, then t
 recently served one, so another network's job waits at most for the jobs running when it
 arrives. Within a network the waiting DKIM jobs are served by message size, the smallest
 first, equal sizes in arrival order (ruling R34, review B4: a genuine forwarded message is not
-held behind its forwarder's large messages); the check pool and the lane keep arrival order.
+held behind its forwarder's large messages); a job that has waited half of its time goes ahead
+of every younger job of its network, so a stream of smaller ones cannot starve it; the check
+pool and the lane keep arrival order.
 A job abandoned by its check keeps its network's share until its function returns (a hanging
 SPF evaluation holds its own network's lane share). The scheduler only decides who waits: R33's
 "self-inflicted" outcomes (SPF `none`, DKIM `permerror`, the parse's header view) are gone
@@ -571,13 +587,23 @@ and the sender retries (the choice of Postfix's `milter_default_action = tempfai
 evaluated ("unevaluated") are: DKIM and SPF as 4.5 says; the message parse that could not run
 or end in time (a full pool, no thread in time, the budget) or could not read the message,
 which makes every enabled content check that needs it (the regex checks, `same_subject`) not
-evaluated; a regex job that could not start (a full pool, no thread in time), or that waited
-for its thread and then had a rule file cut by the job's deadline. A regex file that reaches
-its own deadline (`regex.search_timeout_ms`) stays as before, content-dependent. Never
-"unevaluated": any DNS outcome (SERVFAIL, NXDOMAIN, a lookup timeout, the key lookup budget:
-per-signature `temperror`/`permerror`, SPF `temperror`, DMARC `temperror`), a check that is
-off or exempt, DKIM without signatures, and the mail loop, which reads the `Received` fields
-from the header block on the event loop.
+evaluated; a regex job that could not start (a full pool, no thread in time), or whose
+deadline cut a rule file after it waited for its thread or started (behind the parse it waited
+for) with less than one rule file's budget left. A regex file that reaches its own deadline
+(`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent.
+**Lateness is never evidence (ruling R35):** when the engine ends its wait for a check (its
+budget; a stalled event loop) or the check pool is full, the check is not evaluated (with its
+maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result as not evaluated
+unless that check positively did not run (off, exempt, SPF without an originating address:
+the engine records them), never as neutral. Never "unevaluated": any DNS outcome (SERVFAIL,
+NXDOMAIN, a lookup timeout within the resolver's lifetime: per-signature
+`temperror`/`permerror`, SPF `temperror`, DMARC `temperror`, including a `_dmarc` answer later
+than DMARC's own wait), a check that is off or exempt, DKIM without signatures, and the mail
+loop, which reads the `Received` fields from the header block on the event loop. Every on-loop
+step over a message's authors is linear (ruling R35, review C1(a): a DKIM ranking quadratic in
+the authors stalled the loop 2.5-6 s): for the review's worst 255 KiB headers (64 signatures,
+10 000 authors under a signer with public suffixes below it) the reader, the ranking and the
+local-domain pass take 24-38 ms together.
 
 A check is *affected* when its mode for the recipient is `block` or `score` and its own result,
 or an input it needs (DMARC: DKIM, SPF; `local_spoof`: SPF, DKIM; the content checks: the
@@ -591,8 +617,10 @@ Recipients of one transaction share their check modes (the policy fingerprint), 
 covers the transaction as a rejection would. The IP scores of the end-of-DATA phases are held
 until the outcome is known and dropped with the 451 (the retry is checked and scored again);
 those of CONNECT, HELO, MAIL and RCPT were added when they happened, as with a greylisting 451.
-Other state a check updates while it runs stays: the SameSubject counters and marks, the
-greylist triplets and user rate counters (RCPT, MAIL), the DNSBL error alert limiter. Every
+Other state a check updates while it runs stays: the greylist triplets and user rate counters
+(RCPT, MAIL), the DNSBL error alert limiter, and the SameSubject counters and marks of a
+transaction no earlier check made affected (`same_subject` runs after SPF, DKIM and DMARC in
+HEADER and does not count an affected transaction, which is retried). Every
 not-evaluated result writes one INFO line with the check, the client network and the reason,
 counts the health event `unevaluated_<check>` and shows `outcome=unevaluated` in the debug tap;
 the maillog has `dkim=unevaluated`, `spf=unevaluated` or `content=unevaluated`.
@@ -728,9 +756,12 @@ the check is neutral.
   starve a fifth network's spoof (550); a MAIL/RSET before a spoof at the default score action
   gives 554 or the 451, never 250; a reused connection after a greylisted RCPT keeps its SPF
   pass; a forwarded message is not cut behind its network's large ones; a held-back parse
-  tempfails; two authors, two `From:` fields and a padded long `From:` get the strictest
-  policy. Monitor, test, off and exempt sessions never get the 451, which adds no IP score.
-  Body hashes are counted, not timed.
+  tempfails; two authors, two `From:` fields, a padded long `From:`, `From :`, `From\t:` and a
+  raw UTF-8 IDN author get the strictest policy; a loop stall across SPF's or DKIM's own wait
+  and the engine's gives the 451 (R35); 64 idle sessions of one /48 with hanging SPF leave
+  another network's mail 250 (R35). Monitor, test, off and exempt sessions never get the 451,
+  which adds no IP score. Body hashes are counted, not timed. The on-loop author work has a
+  cost bound of 50 ms on the worst crafted headers.
 - **SPF:** RFC 7208 behaviour through pyspf with fake records: each result, the HELO identity for
   null senders, pyspf's own timeout as `temperror`, a full lane or no thread in time as not
   evaluated.
@@ -798,15 +829,22 @@ the check is neutral.
 - **(a) Overload delays legitimate mail.** Per-network admission bounds what one client network
   can occupy, but under overload by many networks at once (or a network that holds its own
   share) a legitimate message can miss its deadline: it is answered 451 and delivered when its
-  sender retries, not lost and not let through. "Many" is `checks.dkim.processes` networks (4)
-  keeping the DKIM workers busy with work they can force (a valid signature of their own over a
-  large body: 1.6-5.5 s per 50 MiB message with two variants), `pool.threads /
-  checks.pool.per_network` networks (4) for the parse and regex jobs, and `checks.spf.threads /
-  checks.spf.per_network` networks (8) of hanging SPF for the SPF lane. A network is an IPv4
-  address and an IPv6 /64 by default, and one IPv6 allocation holds many /64s. A sender that
-  retries from another network, or after the load passed, is checked in full. A legitimate
-  network that sends many large messages at once queues behind its own jobs too (smallest
-  first): its large messages may be tempfailed and retried.
+  sender retries, not lost and not let through. A network is an IPv4 address (by
+  `network.ipv4_prefix`) or an IPv6 /48 (by `checks.admission.ipv6_prefix`, ruling R35). The
+  measured cost (R35 report, production sizes, pyspf ending each hanging job after its 4.8 s):
+  for the SPF lane, eight networks with four idle sessions each (one `MAIL` whose SPF hangs)
+  hold the 32 threads, and 32 more networks with one such session each wait ahead of a later
+  network's job; then that job gets no thread within its window: 40 IPv4 addresses or 40 /48s
+  and 64 sessions, repeated every 4.8 s (with 31 more the legitimate message still gets 250,
+  after 4.6 s). One /48 alone holds one share (64 sessions of one /48: 250). For the DKIM
+  workers it is `checks.dkim.processes` networks (4) keeping them busy with work they can force
+  (a valid signature of their own over a large body: 1.6-5.5 s per 50 MiB message with two
+  variants), for the parse and regex jobs `pool.threads / checks.pool.per_network` networks
+  (4). A provider whose outgoing servers share one /48 shares one share; an admin can raise
+  `checks.admission.ipv6_prefix`. A sender that retries from another network, or after the load
+  passed, is checked in full. A legitimate network that sends many large messages at once
+  queues behind its own jobs too (smallest first, aged after half the budget): its large
+  messages may be tempfailed and retried.
 - **(b) DNS-level overload still fails open.** A resolver saturated by many networks'
   queries (key lookups, `_dmarc`, SPF, DNSBL) drops or delays everyone's queries: those are DNS
   outcomes, `temperror`, so DMARC and `local_spoof` stay neutral for the messages concerned.
@@ -818,11 +856,14 @@ the check is neutral.
   `limits.instance.concurrent` (500) that is up to 20 000 outstanding queries. With unbound,
   `num-queries-per-thread: 4096` and `outgoing-range: 8192` per thread (Debian's defaults are
   1024 and 4096) on two threads cover the worst case.
-- **(c) No author: permerror.** A message whose `From:` names no address with a domain at all
-  (absent, empty, a group without members, only address literals, an encoded word that hides
-  the `@`) has no author domain: DMARC is `permerror` without a policy and scores like `none`
-  (0 by default), so the policy action cannot reject it on DMARC. Any `local@domain` candidate,
-  also in a comment, a display name or an unparsable list, counts as an author (4.6).
+- **(c) No author: permerror.** A message whose `From` fields name no address with a domain at
+  all (absent, empty, a group without members, only address literals, or an encoded word that
+  hides the `@` in values longer than 4 KiB) has no author domain: DMARC is `permerror` without
+  a policy and scores like `none` (0 by default), so the policy action cannot reject it on
+  DMARC. Any `local@domain` candidate counts as an author: also in a comment, a display name or
+  an unparsable list, with blanks before the colon (`From :`), in raw UTF-8, and within 4 KiB in
+  a decoded encoded word when nothing else names an author (4.6). A `From` field whose name
+  carries other characters (`Fromage:`, `Resent-From:`) is no author field.
 - **Replayed genuine signatures and own valid signatures on a host short of CPU.** A signature
   whose `b=` verifies is the only one whose body is hashed. A sender that signs (or replays a
   genuine signature with `l=` over) an adversarial 50 MiB body makes the worker hash it, at
@@ -858,4 +899,5 @@ the check is neutral.
 | `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |
 | DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22; the budget was 12000 in R33 and is 15000 since R34) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |
 | Load a sender can create never makes its own spoof "not evaluated": DKIM key lookups in the proxy, `b=` before the body hash, per-network admission to the DKIM workers and the check pool, one outstanding SPF job per session, self-inflicted delays counted as no evidence; `checks.dkim.timeout_ms` 12000 (ruling R33, user 2026-11-25; the self-inflicted rule is superseded by R34) | The R31 review showed four tiny messages with hanging key lookups, CPU contention, or one session's MAIL/RSET cycles letting a `p=reject` spoof through as `dmarc=temperror` |
+| Lateness is never evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
 | A message the proxy could not check because of its own resources gets `451 4.3.0 Message could not be checked now, try again later` when a check that needs the missing evidence is in block or score mode (as Postfix's `milter_default_action = tempfail`); R33's self-inflicted outcomes are removed; SPF gets its own thread pool and a session's next transaction waits for its previous SPF job; one author reader on the event loop and DMARC for every author domain (strictest policy); a network's smallest DKIM message first; `checks.dkim.timeout_ms` 15000 (ruling R34, user 2026-11-27: tempfail what cannot be checked in time) | The R33 review: R33's SPF `none` scored better than the evaluation it replaced (B1), four networks still switched DMARC off through the shared pool (B2), the per-session rule and the self-inflicted DKIM rule rejected legitimate mail (B3, B4), a held-back parse scored as clean (B5), and a second author made a spoof's DMARC `permerror` |

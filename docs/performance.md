@@ -41,7 +41,7 @@ The spec sets no throughput target. It sets these memory figures (8.2, 8.7):
 |---|---|
 | Concurrent sessions in the test | 500 |
 | `memory.soft_limit_mb` (new connections get `421 4.3.0` above it) | 360 MB |
-| systemd `MemoryHigh` | 768 MB |
+| systemd `MemoryHigh` | 832 MB |
 | systemd `MemoryMax` | 1 GB |
 
 The spec's 384 MB and 512 MB covered the proxy process alone. Since DKIM runs in worker
