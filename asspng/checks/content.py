@@ -31,6 +31,7 @@ class SameSubjectCheck:
     name = "same_subject"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "content"
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         message = await parsed(ctx, check_budget(ctx, self.name))

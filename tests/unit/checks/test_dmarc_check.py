@@ -295,6 +295,20 @@ async def test_evidence_the_proxy_could_not_produce_is_not_evaluated(
     assert e.txn.auth.dmarc == DmarcResult("temperror", "example.com", "reject")
 
 
+@pytest.mark.parametrize("missing", ["dkim", "spf"])
+async def test_a_missing_result_is_not_evaluated_by_default(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        missing: str) -> None:
+    """Ruling R35 (review C1(b)): SPF or DKIM absent from the transaction without a record
+    that it positively did not run (a check that ended late, a lookup that failed) is not
+    evaluated, never neutral."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
+            **{"dmarc.action": "policy"})
+    setattr(e.txn.auth, missing, None)
+    with pytest.raises(Unevaluated, match=f"{missing} not evaluated"):
+        await run(e)
+
+
 async def test_an_aligned_pass_decides_without_the_missing_evidence(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
     e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
@@ -310,7 +324,6 @@ async def test_no_policy_needs_no_evidence(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
     e = env(etc_dir, fake_clock, pool, tmp_path)
     e.txn.auth.dkim = None
-    e.txn.unevaluated["dkim"] = "no worker in time"
     assert await run(e) == NEUTRAL
     assert e.txn.auth.dmarc == DmarcResult("none", "example.com", "")
 
@@ -331,10 +344,11 @@ async def test_test_mode_logs_the_would_be_action(
 async def test_policy_reject_without_evidence_is_temperror(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         missing: str) -> None:
-    """Review C1: DKIM or SPF not evaluated (pool busy, timeout, off) never leads to a 550."""
+    """Review C1: DKIM or SPF that did not run (off, exempt) never leads to a 550."""
     e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
             **{"dmarc.action": "policy"})
     setattr(e.txn.auth, missing, None)
+    e.txn.skipped.add(missing)  # off or exempt: the engine records it
     assert await run(e) == NEUTRAL
     assert e.txn.auth.dmarc == DmarcResult("temperror", "example.com", "reject")
     assert e.txn.log["dmarc"] == "temperror(reject)"

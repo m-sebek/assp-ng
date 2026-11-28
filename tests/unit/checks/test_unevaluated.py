@@ -7,8 +7,10 @@ and off never tempfail, nor does ``testmode``; the score limit never decides wit
 check, and the message adds no IP score."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -129,6 +131,43 @@ async def test_it_is_logged_with_the_network_and_counted(
     assert services.health == ["unevaluated_dkim"]
     assert ("s=s1 check dkim not evaluated (network 8.8.8.8/32): no thread in time"
             in caplog.messages)
+
+
+@pytest.mark.parametrize("late", ["engine-timeout", "pool-busy"])
+async def test_lateness_at_the_end_of_data_tempfails(etc_dir: Path, late: str) -> None:
+    """Review C1(b): a loop stall across a check's own wait and the engine's made the
+    engine's TimeoutError a plain "error" (None): SPF absent from the transaction, DMARC
+    neutral, the spoof delivered. Ruling R35: lateness and a full pool are the proxy's own
+    budget: not evaluated, with the check's maillog field."""
+    from asspng.checks.pool import PoolBusy
+
+    class Late:
+        name = "spf"
+        phases = frozenset({Phase.HEADER})
+        exempt: frozenset[str] = frozenset()
+        maillog_field = "spf"
+
+        async def run(self, ctx: object, phase: Phase) -> CheckResult:
+            if late == "pool-busy":
+                raise PoolBusy("the check pool is full")
+            await asyncio.sleep(10)
+            raise AssertionError("not reached")
+    env = Env(etc_dir, domain_policy=policy(spf="score") + "checks.spf.timeout_ms = 20\n")
+    assert await end_of_data(env, cast(Any, Late())) == (Outcome.TEMPFAIL, UNCHECKED)
+    assert env.txn is not None
+    assert env.txn.log == {"spf": "unevaluated"}
+    assert list(env.txn.unevaluated) == ["spf"]
+
+
+async def test_a_check_that_is_off_or_exempt_is_recorded_as_not_run(etc_dir: Path) -> None:
+    """DMARC and local_spoof read a missing SPF or DKIM result as not evaluated unless the
+    check positively did not run (ruling R35): the engine records off and exempt checks."""
+    env = Env(etc_dir, domain_policy=policy(spf="off"))
+    exempt = Stub("dkim", HELD, exempt=frozenset({"authenticated"}),
+                  phases=frozenset({Phase.HEADER}))
+    env.session.auth_user = "u@example.com"
+    await end_of_data(env, header("spf", HELD), exempt)
+    assert env.txn is not None and env.txn.skipped == {"spf", "dkim"}
 
 
 async def test_the_debug_tap_shows_it(etc_dir: Path) -> None:

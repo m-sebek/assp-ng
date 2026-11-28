@@ -182,6 +182,10 @@ class TransactionInfo:
     # those in block or score mode (``affected``) tempfail the message at the end of DATA.
     unevaluated: dict[str, str] = field(default_factory=dict)
     affected: list[str] = field(default_factory=list)
+    # The checks that positively did not run for this transaction (off, exempt, or a check
+    # that says so, as SPF without an originating address): a missing result of any other
+    # check is read as not evaluated (ruling R35: lateness is never evidence).
+    skipped: set[str] = field(default_factory=set)
     # The IP scores of the end-of-DATA phases, sent once the message's outcome is known: a
     # message tempfailed as not checked adds none (its retry is checked again).
     held_ip: list[tuple[int, str, str]] = field(default_factory=list)
@@ -228,6 +232,8 @@ class Check(Protocol):
     name: str
     phases: frozenset[Phase]
     exempt: frozenset[str]  # subset of {"trusted", "authenticated", "relay"}
+    # Optional: ``maillog_field``, the maillog field that shows ``unevaluated`` when the
+    # engine had to stop waiting for the check (ruling R35).
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult: ...
 

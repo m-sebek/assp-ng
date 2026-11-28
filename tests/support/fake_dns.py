@@ -21,7 +21,9 @@ def _key(name: str, rdtype: str) -> tuple[str, str]:
 class FakeDns(Dns):
     """Answers from a table; unknown names are NXDOMAIN. Every query waits ``delay_s`` first,
     a query for a name in ``delays`` (lower case, no final dot) that many seconds instead (a
-    name server that never answers: a large value).
+    name server that never answers: a large value). Like the core resolver (``AsyncDns``,
+    ``timeouts.dns``) a query ends after at most ``lifetime_s`` with the status ``error``
+    (None: never).
 
     pyspf resolves synchronously in the check pool, through its own hook: ``spf_lookup`` (for
     ``spf.DNSLookup``) answers from the same table, so one ``FakeDns`` serves every check (the
@@ -33,11 +35,13 @@ class FakeDns(Dns):
         self,
         records: Mapping[tuple[str, str], Answer | Sequence[str]] = {},
         delay_s: float = 0.0,
+        lifetime_s: float | None = 3.0,
     ) -> None:
         self._records: dict[tuple[str, str], Answer | Sequence[str]] = {
             _key(n, t): v for (n, t), v in records.items()
         }
         self.delay_s = delay_s
+        self.lifetime_s = lifetime_s
         self.delays: dict[str, float] = {}
         self.calls: list[tuple[str, str]] = []
 
@@ -50,6 +54,9 @@ class FakeDns(Dns):
     async def query(self, name: str, rdtype: str) -> Answer:
         self.calls.append((name, rdtype))
         delay = self._delay(name)
+        if self.lifetime_s is not None and delay > self.lifetime_s:
+            await asyncio.sleep(self.lifetime_s)
+            return Answer("error")  # the resolver's lifetime: a DNS timeout
         if delay:
             await asyncio.sleep(delay)
         return self._answer(name, rdtype)

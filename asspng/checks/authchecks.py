@@ -56,6 +56,7 @@ class SpfCheck:
     name = "spf"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "spf"
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
         if trigger is (Phase.HEADER if ctx.session.relay else Phase.MAIL):
@@ -94,6 +95,9 @@ class SpfCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None:
             return NEUTRAL
+        if ip_for(ctx) is None:  # relayed mail without an originating address: not run
+            ctx.txn.skipped.add(self.name)
+            return NEUTRAL
         # Off in the default policy but on for this recipient: the prefetch at MAIL (which
         # sees the default policy) did not start it (review I6).
         self._start(ctx)
@@ -129,16 +133,19 @@ class SpfCheck:
 
     @staticmethod
     def _late(ctx: CheckContext, due: float) -> SpfResult:
-        """The result of a job still running when it is ``due``: ``temperror`` when pyspf
-        had its whole time before then (its DNS did not answer in time), else not evaluated:
-        the job got its thread too late, or none, or waited for the session's previous
-        job (ruling R34)."""
+        """The result of a job not delivered when it is ``due``: ``temperror`` when pyspf had
+        its whole time before then and still runs (its DNS did not answer in time), else not
+        evaluated: the job got its thread too late, or none, or waited for the session's
+        previous job (ruling R34), or ended but its result reached the check too late
+        (ruling R35: our lateness)."""
         assert ctx.txn is not None
         ticket = ctx.txn.spf_ticket
         if ticket is None:
             raise Unevaluated("the session's previous SPF job was still running", "spf")
         if ticket.started is None:
             raise Unevaluated("no SPF thread was free in time", "spf")
+        if ticket.done:
+            raise Unevaluated("the SPF result came too late", "spf")
         if ticket.started + _spf_job_s(ctx) > due:
             raise Unevaluated("the SPF job got its thread too late", "spf")
         sender = ctx.txn.mail_from
@@ -206,6 +213,7 @@ class DkimCheck:
     name = "dkim"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "dkim"
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
         if trigger is not Phase.HEADER or ctx.services is None or ctx.lookups is None:
@@ -219,6 +227,7 @@ class DkimCheck:
         limit = cast(int, ctx.config.get("checks.dkim.max_signatures"))
         variants = cast(int, ctx.config.get("checks.dkim.max_body_variants"))
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
+        dns_s = float(cast(int, ctx.config.get("timeouts.dns")))  # the resolver's lifetime
         services = ctx.services
         lookups = ctx.lookups
         net = admission_net(ctx)
@@ -236,8 +245,16 @@ class DkimCheck:
                                            local_sender_domains(ctx, services))
             order = signature_order([(s.domain, s.selector) for s in found], priority, limit)
             chosen = [found[idx] for idx in order]
-            keys = await _dkim_keys(lookups, services.dns, txn.number, chosen,
-                                    started + timeout_s * DKIM_KEYS_SHARE)
+            keys_s = timeout_s * DKIM_KEYS_SHARE
+            keys, pending = await _dkim_keys(lookups, services.dns, txn.number, chosen,
+                                             started + keys_s)
+            if keys_s >= dns_s and any(sig.key in pending
+                                       and priority(sig.domain) <= RANKED_EVIDENCE
+                                       for sig in chosen):
+                # the resolver ends every query within timeouts.dns, before the keys
+                # budget: a lookup still pending is our own lateness (ruling R35)
+                raise Unevaluated("a key lookup of a local or aligned signature did not "
+                                  "end in time", "dkim")
             if not any(_needs_worker(sig, keys) for sig in chosen):
                 return [DkimSignature(sig.domain, sig.selector, "permerror") for sig in chosen]
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
@@ -299,12 +316,13 @@ def _needs_worker(sig: HeaderSignature, keys: KeyTable) -> bool:
 
 async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
                      signatures: Sequence[HeaderSignature], until: float
-                     ) -> dict[str, bytes | None]:
+                     ) -> tuple[dict[str, bytes | None], set[str]]:
     """The key records of ``signatures`` (ruling R33), looked up through ``lookups`` (so each
-    query shows in the debug tap) until all are in or ``until`` (``time.monotonic``) passed.
-    A record is the first TXT value; no record (NXDOMAIN, no TXT record) or a name that is
-    not a domain name is None, without a query for the latter. A lookup that failed or did
-    not answer in time is left out: the worker then has no answer, which is a temperror."""
+    query shows in the debug tap) until all are in or ``until`` (``time.monotonic``) passed,
+    and the key names whose lookup was still pending then. A record is the first TXT value;
+    no record (NXDOMAIN, no TXT record) or a name that is not a domain name is None, without
+    a query for the latter. A lookup that failed or did not answer in time is left out: the
+    worker then has no answer, which is a temperror."""
     keys: dict[str, bytes | None] = {}
     waiting: dict[str, asyncio.Future[object]] = {}
     for sig in signatures:
@@ -317,10 +335,11 @@ async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
         lookups.start_dns(key, dns, sig.query, "TXT")
         waiting[sig.key] = asyncio.ensure_future(lookups.get(key))
     if not waiting:
-        return keys
+        return keys, set()
     try:
         await asyncio.wait(waiting.values(), timeout=max(0.0, until - time.monotonic()))
     finally:
+        pending = {name for name, task in waiting.items() if not task.done()}
         for task in waiting.values():
             task.cancel()  # the wait only: the query itself ends with the transaction
     for name, task in waiting.items():
@@ -333,7 +352,7 @@ async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
             keys[name] = answer.values[0].encode("utf-8", "surrogateescape")
         elif answer.status in ("ok", "nxdomain", "nodata"):
             keys[name] = None
-    return keys
+    return keys, pending
 
 
 class _LookupsDns:
@@ -428,7 +447,10 @@ class DmarcCheck:
             outcome = _strictest(outcomes)
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
-        missing = [name for name in ("spf", "dkim") if name in txn.unevaluated]
+        # a missing result is not evaluated unless its check positively did not run
+        # (ruling R35: lateness is never evidence)
+        missing = [name for name in ("spf", "dkim")
+                   if getattr(txn.auth, name) is None and name not in txn.skipped]
         if outcome.result == "temperror" and outcome.policy and missing:
             # a published policy and no aligned pass: the missing evidence decides (R34)
             raise Unevaluated(f"{' and '.join(missing)} not evaluated")

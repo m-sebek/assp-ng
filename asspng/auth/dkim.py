@@ -613,6 +613,11 @@ def _too_large(pk: Any, ktag: bytes) -> bool:
                 or exponent.bit_length() > MAX_EXPONENT_BITS)
 
 
+class DeadlineCut(Exception):
+    """The job's deadline passed while a signature was verified: it gets no result (review
+    N2: a reported temperror would read as DNS trouble)."""
+
+
 def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
                 deadline: float) -> str:
     state = {"lookup": "none"}  # none, error, missing, bad, ok
@@ -621,7 +626,7 @@ def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
         state["lookup"] = "error"
         left = deadline - time.monotonic()
         if left <= 0:
-            raise TimeoutError("the DKIM job's deadline passed")
+            raise DeadlineCut("the DKIM job's deadline passed")
         txt = dnsfunc(name, timeout=min(timeout, left))
         if not txt:
             state["lookup"] = "missing"
@@ -640,6 +645,8 @@ def _verify_one(d: Any, idx: int, dnsfunc: Callable[..., bytes | None],
     try:
         if d.verify(idx=idx, dnsfunc=probe):
             return "pass"
+    except DeadlineCut:
+        raise
     except dkim.ValidationError as exc:
         # dkimpy reports a body hash mismatch (altered body) as a ValidationError.
         return "fail" if str(exc).startswith("body hash mismatch") else "permerror"
@@ -703,6 +710,8 @@ def verify_signatures(found: Signatures, order: list[int],
             return  # the rest stay temperror: not verified in time
         try:
             result = _verify_one(found.verifier, idx, lookup, deadline)
+        except DeadlineCut:
+            return  # cut by the deadline: not reported, like the rest
         except Exception:
             result = "permerror"
         report(pos, result)

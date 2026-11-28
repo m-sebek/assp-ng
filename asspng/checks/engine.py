@@ -104,8 +104,10 @@ class CheckEngine:
                 continue
             settings = self._settings(check, ctx)
             if settings is None or settings.mode is Mode.OFF:
+                _not_run(ctx, check)
                 continue
             if self._exempt(check, ctx):
+                _not_run(ctx, check)
                 _tap(ctx, phase, check.name, "exempt")
                 continue
             started = time.perf_counter()
@@ -166,8 +168,8 @@ class CheckEngine:
         if txn is None:
             return
         txn.unevaluated.setdefault(check.name, reason)
-        if settings.mode not in (Mode.BLOCK, Mode.SCORE):
-            return
+        if settings.mode not in (Mode.BLOCK, Mode.SCORE) or phase not in _END_OF_DATA:
+            return  # before DATA only noted: the 451 is the end of DATA's answer
         if testmode:
             note = f"{check.name}: not evaluated ({reason})"
             notes.append(note)
@@ -218,7 +220,9 @@ class CheckEngine:
 
     async def _run_check(self, check: Check, ctx: CheckContext, phase: Phase,
                          timeout_s: float) -> CheckResult | None:
-        """The check's result; None when it failed or timed out (it counts as no hit)."""
+        """The check's result; None when it failed (it counts as no hit). A check that ran
+        out of time or found the check pool full is not evaluated (ruling R35: the proxy's
+        own lateness or resources, never a pass or a neutral)."""
         try:
             return await asyncio.wait_for(check.run(ctx, phase), timeout_s)
         except Unevaluated as exc:  # our own resources (ruling R34)
@@ -229,11 +233,16 @@ class CheckEngine:
             session_id = ctx.session.session_id
             if isinstance(exc, PoolBusy):
                 _log.info("s=%s check %s: check pool busy", session_id, check.name)
+                reason = "the check pool is full"
             else:
                 _log.info("s=%s check %s timed out after %d ms", session_id, check.name,
                           round(timeout_s * 1000))
+                reason = "the check did not end in time"
             self._on_timeout(check.name, exc)
-            return None
+            field = getattr(check, "maillog_field", "")
+            if field and ctx.txn is not None:
+                ctx.txn.log[field] = "unevaluated"
+            return CheckResult(False, unevaluated=reason)
         except Exception as exc:  # CancelledError propagates
             self._on_error(check.name, exc)
             return None
@@ -337,6 +346,12 @@ class CheckEngine:
 
 def _ignore(name: str, exc: BaseException) -> None:
     return None
+
+
+def _not_run(ctx: CheckContext, check: Check) -> None:
+    """Record that ``check`` positively did not run for the transaction (off, exempt)."""
+    if ctx.txn is not None:
+        ctx.txn.skipped.add(check.name)
 
 
 def _spared(session: SessionInfo) -> bool:

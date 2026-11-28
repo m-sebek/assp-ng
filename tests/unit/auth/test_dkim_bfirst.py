@@ -208,6 +208,22 @@ def test_a_b_tag_with_bad_base64_padding_raises_without_a_body_hash(
     assert body_hashes == []
 
 
+def test_a_deadline_that_passes_at_the_key_probe_reports_nothing(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review N2: the deadline passed between the worker's check and the key probe; the
+    probe's TimeoutError became a reported temperror, which the proxy reads as DNS trouble
+    (neutral) for a local or aligned signature. Now the cut leaves it unreported."""
+    clock = iter([0.0, 10.0, 10.0, 10.0, 10.0])
+    monkeypatch.setattr(ours.time, "monotonic", lambda: next(clock))
+    message = signed(MSG, "a")
+    found = ours.parse_signatures(message, timeout_s=5)
+    assert found is not None
+    reported: list[tuple[int, str]] = []
+    ours.verify_signatures(found, [0], lookup_all, 5.0,
+                           lambda pos, result: reported.append((pos, result)))
+    assert reported == []
+
+
 # --- the header work is shared -------------------------------------------------------------
 
 

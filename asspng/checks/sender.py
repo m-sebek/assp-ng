@@ -214,10 +214,12 @@ class LocalSpoofCheck:
                 spf.identity == "mailfrom" and spf.domain == domain
                 and spf.result in ("pass", "temperror")):
             return "ok"
+        # a missing result is not evaluated unless its check positively did not run (off,
+        # exempt, no originating address: ruling R35, lateness is never evidence)
         if dkim is None:
-            return "unevaluated" if "dkim" in txn.unevaluated else "ok"
+            return "ok" if "dkim" in txn.skipped else "unevaluated"
         if not is_envelope:
             return "forged"
         if spf is None:
-            return "unevaluated" if "spf" in txn.unevaluated else "ok"
+            return "ok" if "spf" in txn.skipped else "unevaluated"
         return "forged"

@@ -166,13 +166,23 @@ async def test_temperror_dkim_is_neutral(etc_dir: Path, fake_clock: FakeClock,
 
 @pytest.mark.parametrize("sender,from_header", [
     ("a@example.com", None), ("a@other.sk", "a@example.com"), ("a@example.com", "b@example.com")])
-async def test_dkim_not_evaluated_is_neutral(etc_dir: Path, fake_clock: FakeClock,
-                                             pool: CheckPool, tmp_path: Path, sender: str,
-                                             from_header: str | None) -> None:
-    """Review I3: DKIM pool busy, timeout or off (``None``) proves nothing, for the envelope
-    domain and for a From: domain alike."""
+async def test_dkim_that_did_not_run_is_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                                pool: CheckPool, tmp_path: Path, sender: str,
+                                                from_header: str | None) -> None:
+    """Review I3: DKIM off or exempt proves nothing, for the envelope domain and for a From:
+    domain alike (the engine records that it did not run)."""
     e = env(etc_dir, fake_clock, pool, tmp_path, sender, from_header, spf("fail"), dkim=None)
+    e.txn.skipped.add("dkim")
     assert await run(e) == NEUTRAL
+
+
+async def test_a_missing_dkim_result_is_not_evaluated_by_default(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """Ruling R35 (review C1(b)): DKIM absent without a record that it did not run (a check
+    that ended late) is not evaluated, never neutral."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf("fail"), dkim=None)
+    with pytest.raises(Unevaluated):
+        await run(e)
 
 
 @pytest.mark.parametrize("sender,from_header", [
@@ -230,8 +240,10 @@ async def test_the_from_addresses_need_no_thread(
 
 async def test_spf_not_evaluated_is_neutral_for_the_envelope_domain(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
-    """SPF off or exempt, or a relayed message without an originating address (Task 25 M2)."""
+    """SPF off or exempt, or a relayed message without an originating address (Task 25 M2):
+    the engine or the SPF check records that it did not run."""
     e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf=None)
+    e.txn.skipped.add("spf")
     assert await run(e) == NEUTRAL
 
 
@@ -239,6 +251,7 @@ async def test_spf_not_evaluated_still_hits_an_unsigned_from_domain(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
     """SPF never covers the From: domain; DKIM evaluated without a signature is definitive."""
     e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com", spf=None)
+    e.txn.skipped.add("spf")
     assert (await run(e)).hit
 
 

@@ -5,6 +5,7 @@ from the header block, looks their keys up on the event loop through the session
 after the lookups finished or the DKIM DNS budget expired; the worker gets the records."""
 from __future__ import annotations
 
+import dataclasses
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 
 from asspng.auth.results import DkimSignature
 from asspng.checks import authchecks
-from asspng.checks.base import NEUTRAL, Phase
+from asspng.checks.base import NEUTRAL, Phase, Unevaluated
 from asspng.checks.lookups import Lookups
 from asspng.checks.pool import CheckPool
 from asspng.net.lookup import Answer
@@ -92,11 +93,11 @@ async def test_the_job_waits_for_the_lookups_or_the_dns_budget(
     """A key lookup that never answers holds no worker: the job is submitted once the
     other lookups are in and the DKIM DNS budget expired, with the answers found; the
     hanging one is a temperror in the worker."""
-    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed("fast", "hang"),
-               **{"checks.dkim.timeout_ms": 1000})
+    message = sign(signed("fast"), "other.example", "hang", PRIV)  # rank 2: not aligned
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, message, **{"checks.dkim.timeout_ms": 1000})
     e.dns.set("fast._domainkey.example.com", "TXT", [TXT.decode()])
-    e.dns.set("hang._domainkey.example.com", "TXT", [TXT.decode()])
-    e.dns.delays["hang._domainkey.example.com"] = 3600.0
+    e.dns.set("hang._domainkey.other.example", "TXT", [TXT.decode()])
+    e.dns.delays["hang._domainkey.other.example"] = 3600.0
     spy = Spy()
     assert e.ctx.services is not None
     monkeypatch.setattr(e.ctx.services.dkim, "verify", spy)
@@ -107,9 +108,50 @@ async def test_the_job_waits_for_the_lookups_or_the_dns_budget(
     budget = 1.0 * authchecks.DKIM_KEYS_SHARE
     assert budget - 0.02 <= waited < budget + 0.2, waited
     assert call["keys"] == {"fast._domainkey.example.com": TXT}
-    assert call["signatures"] == [(0, "example.com", "fast"), (1, "example.com", "hang")]
+    assert call["signatures"] == [(1, "example.com", "fast"), (0, "other.example", "hang")]
     assert e.ctx.lookups is not None
     e.ctx.lookups.cancel_all()  # the transaction ends: so does the hanging query
+
+
+@pytest.mark.parametrize("rank", ["aligned", "unaligned"])
+async def test_a_key_lookup_pending_at_the_budget_is_lateness(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, rank: str) -> None:
+    """Ruling R35 (review C1(b)): the resolver ends every query within ``timeouts.dns``
+    (3 s), shorter than the keys budget (a quarter of 15 s), so a lookup still pending when
+    the budget ends is the proxy's own lateness: not evaluated for a local or aligned
+    signature; one of another domain stays temperror. (A lookup that ended with an error is
+    DNS trouble: temperror, below.)"""
+    domain = "example.com" if rank == "aligned" else "other.example"
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed("late", domain=domain),
+               **{"checks.dkim.timeout_ms": 4400})  # keys budget 1.1 s
+    e.ctx.config = dataclasses.replace(e.ctx.config, system={
+        **e.ctx.config.system, "timeouts.dns": 1})  # the resolver's lifetime: 1 s
+    e.dns.lifetime_s = None  # held by our lateness: the answer comes after the budget
+    e.dns.set(f"late._domainkey.{domain}", "TXT", [TXT.decode()])
+    e.dns.delays[f"late._domainkey.{domain}"] = 1.5
+    if rank == "aligned":
+        with pytest.raises(Unevaluated, match="key lookup"):
+            await run(e)
+    else:
+        assert await run(e) == NEUTRAL
+        assert e.txn.auth.dkim == [DkimSignature(domain, "late", "temperror")]
+    assert e.ctx.lookups is not None
+    e.ctx.lookups.cancel_all()
+
+
+async def test_a_pending_lookup_within_the_resolvers_lifetime_is_dns_trouble(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """A keys budget below ``timeouts.dns`` (a lowered DKIM budget) can end while the
+    resolver still waits for the sender's name servers: that is a DNS outcome, temperror."""
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed("slow"),
+               **{"checks.dkim.timeout_ms": 400})  # keys budget 0.1 s < timeouts.dns 3 s
+    e.dns.set("slow._domainkey.example.com", "TXT", [TXT.decode()])
+    e.dns.delays["slow._domainkey.example.com"] = 0.5
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dkim == [DkimSignature("example.com", "slow", "temperror")]
+    assert e.ctx.lookups is not None
+    e.ctx.lookups.cancel_all()
 
 
 async def test_fast_lookups_submit_the_job_at_once(

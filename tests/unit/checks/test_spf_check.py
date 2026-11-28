@@ -183,3 +183,4 @@ async def test_no_originating_address_is_neutral(etc_dir: Path, fake_clock: Fake
     e.session.relay = True  # a relayed message whose origin could not be read
     assert await SpfCheck().run(e.ctx, Phase.HEADER) == NEUTRAL
     assert e.txn.auth.spf is None
+    assert "spf" in e.txn.skipped  # positively did not run: DMARC reads it as neutral

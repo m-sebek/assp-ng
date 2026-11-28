@@ -72,6 +72,7 @@ class _RegexCheck:
     name: str
     phases: frozenset[Phase]
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "content"
     files: tuple[str, ...] = ()  # the rule files ``_plan`` may name
 
     def _plan(self, ctx: CheckContext, message: ParsedMessage) -> Plan:

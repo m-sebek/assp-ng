@@ -231,8 +231,11 @@ async def test_exception_is_neutral_and_reported(etc_dir: Path) -> None:
     assert env.errors == [("penalty_box", boom)]
 
 
-async def test_timeout_is_neutral(etc_dir: Path, caplog: pytest.LogCaptureFixture) -> None:
-    """Review I7: a timeout is reported as a timeout (INFO, on_timeout), not as a failure."""
+async def test_timeout_is_not_evaluated(etc_dir: Path,
+                                        caplog: pytest.LogCaptureFixture) -> None:
+    """Review I7: a timeout is reported as a timeout (INFO, on_timeout), not as a failure.
+    Ruling R35 (review C1(b)): it is the proxy's own lateness, so the check is not
+    evaluated, never a plain neutral; before DATA that only notes it (no 451 there)."""
     caplog.set_level(logging.DEBUG)
     env = Env(etc_dir, mode("penalty_box", "block", timeout_ms=10))
     d = await env.run(Stub("penalty_box", HIT, delay=1.0))
@@ -241,6 +244,9 @@ async def test_timeout_is_neutral(etc_dir: Path, caplog: pytest.LogCaptureFixtur
     assert len(env.timeouts) == 1 and isinstance(env.timeouts[0][1], TimeoutError)
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
     assert "s=s1 check penalty_box timed out after 10 ms" in caplog.messages
+    assert env.txn is not None
+    assert env.txn.unevaluated == {"penalty_box": "the check did not end in time"}
+    assert env.txn.affected == []  # RCPT: not a phase that answers the 451
 
 
 @pytest.mark.parametrize("exc,line", [

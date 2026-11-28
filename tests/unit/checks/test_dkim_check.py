@@ -191,15 +191,15 @@ async def test_pool_busy_is_not_evaluated_and_closes_reader(
         await first
 
 
-async def test_timeout_is_neutral_but_evaluated(etc_dir: Path, fake_clock: FakeClock,
-                                                pool: CheckPool, tmp_path: Path,
-                                                monkeypatch: pytest.MonkeyPatch) -> None:
-    """A job out of time records its signatures as temperror (neutral, ruling R27); since
-    re-review N1 it never leaves the result unset, which DMARC would read as no evidence."""
+async def test_a_key_lookup_that_fails_is_temperror(etc_dir: Path, fake_clock: FakeClock,
+                                                    pool: CheckPool, tmp_path: Path,
+                                                    monkeypatch: pytest.MonkeyPatch) -> None:
+    """A key lookup that ends with the resolver's error (its 3 s lifetime, SERVFAIL) is DNS
+    trouble: the signature is temperror (neutral, ruling R27); re-review N1: the result is
+    never left unset."""
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign(MSG, "example.com", "s", PRIV),
-               **{"checks.dkim.timeout_ms": 300})
-    e.dns.set("s._domainkey.example.com", "TXT", [TXT.decode()])
-    e.dns.delays["s._domainkey.example.com"] = 2.0
+               **{"checks.dkim.timeout_ms": 1000})
+    e.dns.set("s._domainkey.example.com", "TXT", Answer("error"))
     assert await run(e) == NEUTRAL
     assert e.txn.auth.dkim == [DkimSignature("example.com", "s", "temperror")]
     assert e.txn.log["dkim"] == "temperror"
