@@ -6,11 +6,13 @@ stalls the event loop (``RegexFile.search`` has a deadline and may release the G
 text and patterns never reach a reason or a log line; reasons name the file and the rule
 lines.
 
-Ruling R34: a check whose job could not run (a full pool, no thread in time), whose job
-waited for a thread and then had a rule file cut by the job's deadline, or whose message
-parse could not run, is not evaluated (maillog ``content=unevaluated``). A rule file that
-reaches its own deadline (``regex.search_timeout_ms``), or the job's deadline in a job that
-started at once, depends on the content: its matches so far count, as before.
+Ruling R34: a check whose job could not run (a full pool, no thread in time), whose message
+parse could not run, or whose job had a rule file cut by the job's deadline after it waited
+for a thread or started (behind the parse it waited for) with less than one rule file's
+budget left (review N1), is not evaluated (maillog ``content=unevaluated``). A rule file
+that reaches its own deadline (``regex.search_timeout_ms``), or the job's deadline in a job
+that started at once with that time left, depends on the content: its matches so far count,
+as before.
 """
 from __future__ import annotations
 
@@ -106,10 +108,16 @@ class _RegexCheck:
             raise Unevaluated("the check pool is full", "content") from None
         except TimeoutError:
             raise Unevaluated("the regex job got no thread in time", "content") from None
-        waited = (ticket.started or ticket.submitted) - ticket.submitted
-        if cut and waited > WAIT_MARGIN_S:  # the time it waited for a thread was missing
-            raise Unevaluated("the regex job started late and its deadline cut a rule file",
-                              "content")
+        job_deadline = engine_end - 2 * WAIT_MARGIN_S
+        job_started = ticket.started if ticket.started is not None else job_deadline
+        waited = job_started - ticket.submitted
+        # the time it waited for a thread was missing, or it started (after the parse it
+        # waited for) with less than one rule file's budget left, as far as the check's own
+        # budget allows one (review N1)
+        needed = min(timeout_s, job_deadline - started - WAIT_MARGIN_S)
+        if cut and (waited > WAIT_MARGIN_S or job_deadline - job_started < needed):
+            raise Unevaluated("the regex job started too late and its deadline cut a rule "
+                              "file", "content")
         found = [(name, hits) for (name, _), hits in zip(plan, results)]
         for name, hits in found:
             if hits.timed_out:

@@ -160,6 +160,21 @@ async def test_empty_subject_skipped(etc_dir: Path, fake_clock: FakeClock) -> No
             assert not (await run_ss(e, subject)).hit
 
 
+async def test_an_affected_transaction_is_not_counted(etc_dir: Path,
+                                                      fake_clock: FakeClock) -> None:
+    """Review N6: a transaction that will be answered 451 (an affected check before
+    same_subject in HEADER) is retried; counting it would count the message once per
+    attempt and mark a recurring legitimate subject. It is not counted."""
+    e = env(etc_dir, fake_clock)
+    e.txn.affected.append("spf")
+    for _ in range(10):
+        assert not (await run_ss(e, "Your monthly statement")).hit
+    e.txn.affected.clear()
+    for _ in range(5):
+        assert not (await run_ss(e, "Your monthly statement")).hit
+    assert (await run_ss(e, "Your monthly statement")).hit  # the sixth counted one
+
+
 async def test_loop_by_own_count(etc_dir: Path, fake_clock: FakeClock) -> None:
     e = env(etc_dir, fake_clock)
     assert not (await run_loop(e, (LOOP,) * 9)).hit

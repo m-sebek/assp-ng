@@ -285,12 +285,49 @@ async def test_a_job_that_waited_and_was_cut_is_not_evaluated(
         check = asyncio.ensure_future(RegexBlackCheck().run(e.ctx, Phase.BODY))
         await asyncio.sleep(0.15)
         release.set()  # the job starts 0.15 s late and its deadline cuts black.txt
-        with pytest.raises(Unevaluated, match="started late"):
+        with pytest.raises(Unevaluated, match="started too late"):
             await check
     finally:
         release.set()
         await blocker
         busy.close()
+
+
+@pytest.mark.parametrize("hold_s", [0.0, 0.5, 0.91])
+async def test_a_parse_held_back_by_our_resources_never_scores_the_regex_check_clean(
+        etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
+        hold_s: float) -> None:
+    """Review N1 (probe ``test_probe_regex_cut.py``): regex_header shares its budget with
+    the parse it starts. Its network's held share delayed the parse to 0.91 s, the regex job
+    then started at once with its deadline already passed, every file was cut without a hit
+    and, since the job itself had not waited, the check was NEUTRAL (scored clean). Now a
+    job that starts with less than one rule file's budget before its deadline is not
+    evaluated; with the share held 0 or 0.5 s the rule still hits."""
+    import asspng.checks.regexchecks as regexchecks
+    from asspng.checks.relay import admission_net
+    pool = CheckPool(8, 64, per_network=2)
+    try:
+        e = env(etc_dir, fake_clock, pool, library(header="viagra\n"))
+        net = admission_net(e.ctx)
+        msg = ParsedMessage(fields=(), subject="hi", from_addresses=(), from_fields=1,
+                            received=(), body_text="", charsets=(),
+                            header_text="Subject: cheap viagra")
+        holders = [asyncio.ensure_future(pool.run(time.sleep, hold_s, timeout_s=5, net=net))
+                   for _ in range(2)] if hold_s else []
+        await asyncio.sleep(0.01)
+
+        async def parsed_in_pool(ctx: object, budget_s: float) -> ParsedMessage:
+            return await pool.run(lambda: msg, timeout_s=min(1.0, budget_s) - 0.05, net=net)
+        monkeypatch.setattr(regexchecks, "parsed", parsed_in_pool)
+        if hold_s < 0.9:
+            result = await RegexHeaderCheck().run(e.ctx, Phase.HEADER)
+            assert result.hit and result.msg_score == 20
+        else:
+            with pytest.raises(Unevaluated, match="too late"):
+                await RegexHeaderCheck().run(e.ctx, Phase.HEADER)
+        await asyncio.gather(*holders, return_exceptions=True)
+    finally:
+        pool.close()
 
 
 async def test_a_check_without_rules_needs_no_parse(

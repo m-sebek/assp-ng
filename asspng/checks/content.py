@@ -26,7 +26,8 @@ class SameSubjectCheck:
     """More than ``same_subject.limit`` messages with one normalised subject within
     ``same_subject.interval`` mark the subject for ``same_subject.expiry``; every message
     with a marked subject is a hit. Its IP score goes to ``net_for``: for relayed mail the
-    originating network, and none when that is unknown (the message still counts)."""
+    originating network, and none when that is unknown (the message still counts). A
+    transaction that an earlier check already makes a 451 (ruling R34) is not counted."""
 
     name = "same_subject"
     phases = frozenset({Phase.HEADER})
@@ -34,6 +35,10 @@ class SameSubjectCheck:
     maillog_field = "content"
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        if ctx.txn is not None and ctx.txn.affected:
+            # the message is answered 451 and retried: counting it would count it once per
+            # attempt (review N6); it runs after SPF, DKIM and DMARC in HEADER
+            return NEUTRAL
         message = await parsed(ctx, check_budget(ctx, self.name))
         key = normalize_subject(message.subject)
         if not key:

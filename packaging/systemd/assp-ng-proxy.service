@@ -38,7 +38,7 @@ RuntimeDirectoryPreserve=restart
 RuntimeDirectoryMode=0750
 StateDirectoryMode=0750
 LogsDirectoryMode=0750
-MemoryHigh=768M
+MemoryHigh=832M
 MemoryMax=1G
 LimitNOFILE=65536
 

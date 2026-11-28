@@ -57,7 +57,7 @@ def test_unit_matches_spec_directives() -> None:
     assert service["Type"] == ["notify"]
     assert service["WatchdogSec"] == ["30"]
     assert service["MemoryMax"] == ["1G"]
-    assert service["MemoryHigh"] == ["768M"]
+    assert service["MemoryHigh"] == ["832M"]  # review N5: the full-load peak, 800 MiB
     env = " ".join(service["Environment"]).split()
     assert "MALLOC_ARENA_MAX=2" in env
     assert "PYTHONPATH=/opt/assp-ng" in env

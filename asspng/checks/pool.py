@@ -11,7 +11,9 @@ else the session's). A network may hold at most ``per_network`` running jobs; it
 jobs wait behind its own, never in front of other networks' jobs. A network's waiting jobs
 are served by their ``cost``, the cheapest first, equal costs in arrival order (ruling R34:
 the DKIM pool gives the message size, so a network's small message is not cut behind its
-large ones; jobs without a cost keep their arrival order). When a thread frees, it
+large ones; jobs without a cost keep their arrival order). A job that has waited half of its
+time goes ahead of every younger job of its network (review N3: a stream of smaller jobs
+cannot starve a large one). When a thread frees, it
 goes to the first network that may start a job: first the networks that run none and were
 not served since their jobs began to wait, in the order they began, then the others, least
 recently served first. So an attacking network's backlog delays another network's job by
@@ -69,10 +71,20 @@ class _Job:
     args: tuple[object, ...]
     future: concurrent.futures.Future[Any]
     order: tuple[int, int] = (0, 0)  # (cost, arrival): its place among its network's jobs
+    aged_at: float = float("inf")  # when it has waited half of its time
 
 
 def _order(job: _Job) -> tuple[int, int]:
     return job.order
+
+
+def _take(waiting: list[_Job], now: float) -> _Job:
+    """The next job of a network: the oldest that has waited half of its time, else the
+    cheapest (the list is in cost order)."""
+    aged = [job for job in waiting if job.aged_at <= now]
+    job = min(aged, key=lambda j: j.order[1]) if aged else waiting[0]
+    waiting.remove(job)
+    return job
 
 
 @dataclass(eq=False)
@@ -100,9 +112,10 @@ class _Admission:
         self._fresh: collections.OrderedDict[str, None] = collections.OrderedDict()
         self._served: collections.OrderedDict[str, None] = collections.OrderedDict()
 
-    def submit(self, job: _Job, key: str, cost: int = 0) -> list[_Job] | None:
-        """Admit ``job`` of ``cost`` for network ``key``; None when the pool is full.
-        Returns the jobs to start now."""
+    def submit(self, job: _Job, key: str, cost: int = 0,
+               budget_s: float = float("inf")) -> list[_Job] | None:
+        """Admit ``job`` of ``cost`` and a wait of ``budget_s`` for network ``key``; None
+        when the pool is full. Returns the jobs to start now."""
         with self._lock:
             if self._unfinished >= self._limit:
                 return None
@@ -113,6 +126,7 @@ class _Admission:
             ticket.net, ticket.submitted, ticket.started = key, now, None
             ticket.done = False
             job.order = (cost, next(self._arrivals))
+            job.aged_at = now + budget_s / 2
             bisect.insort(net.waiting, job, key=_order)
             if key not in self._fresh and key not in self._served:
                 # a network running jobs was served: it queues behind the others
@@ -157,7 +171,7 @@ class _Admission:
             if key is None:
                 break
             net = self._nets[key]
-            job = net.waiting.pop(0)
+            job = _take(net.waiting, now)
             self._fresh.pop(key, None)
             self._served.pop(key, None)
             if net.waiting:
@@ -215,7 +229,7 @@ class CheckPool:
         ticket = ticket if ticket is not None else Ticket()
         future: concurrent.futures.Future[T] = concurrent.futures.Future()
         job = _Job(ticket, fn, args, future)
-        start = self._admission.submit(job, net, cost)
+        start = self._admission.submit(job, net, cost, timeout_s)
         if start is None:
             self.overflows += 1
             try:

@@ -102,6 +102,30 @@ async def test_a_networks_cheapest_waiting_job_goes_first(gate: Gate) -> None:
         pool.close()
 
 
+async def test_a_job_that_waited_half_its_time_goes_ahead_of_younger_ones(
+        gate: Gate) -> None:
+    """Review N3: smallest first had no aging, so a stream of a network's smaller jobs could
+    starve its large one past its deadline. A job that has waited half of its time moves
+    ahead of every younger job of its network."""
+    pool = CheckPool(1, 16, per_network=1)
+    try:
+        running = asyncio.ensure_future(pool.run(gate.job("run"), timeout_s=5, net="A"))
+        await until(lambda: gate.started == ["run"])
+        big = asyncio.ensure_future(pool.run(gate.job("big"), timeout_s=1.0, net="A",
+                                             cost=100))
+        small = [asyncio.ensure_future(pool.run(gate.job(f"small{n}"), timeout_s=5,
+                                                net="A", cost=1)) for n in range(3)]
+        await asyncio.sleep(0.6)  # "big" has waited more than half of its 1 s
+        gate.open("run")
+        await until(lambda: len(gate.started) == 2)
+        assert gate.started == ["run", "big"]
+        gate.open_all()
+        await asyncio.gather(running, big, *small)
+        assert gate.started[2:] == ["small0", "small1", "small2"]
+    finally:
+        pool.close()
+
+
 async def test_costs_never_reorder_the_networks(gate: Gate) -> None:
     """Across networks the round robin stays: a cheap job of A does not pass B's turn."""
     pool = CheckPool(1, 16, per_network=1)
