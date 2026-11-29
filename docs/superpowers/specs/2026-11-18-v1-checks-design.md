@@ -639,7 +639,7 @@ the loop 2.5-6 s, and the IDNA codec over 15 000 raw UTF-8 authors 0.27-0.6 s): 
 public suffixes below it or `d=com` against a local domain with its subdomains; raw UTF-8
 with one non-ASCII label, distinct labels, 40 one-character labels or CJK labels, under a
 local IDN with its subdomains; ASCII and UTF-8 mixed) the reader, the ranking and the
-local-domain pass take 18-42 ms together.
+local-domain pass take 18-43 ms together.
 
 A check is *affected* when its mode for the recipient is `block` or `score` and its own result,
 or an input it needs (DMARC: DKIM, SPF; `local_spoof`: SPF, DKIM; the content checks: the
