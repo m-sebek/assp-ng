@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
 
 from asspng.log.debug import DNS
+from asspng.net.looplag import late
 from asspng.net.lookup import Answer, Dns
 
 
@@ -85,6 +86,35 @@ class Lookups:
     def _line(self, text: str) -> None:
         if self._tap is not None:
             self._tap(DNS, text)
+
+
+async def collect_answers(lookups: Lookups, keys: Sequence[str], timeout_s: float
+                          ) -> list[Answer | None]:
+    """The answers of the DNS lookups ``keys`` that arrived within ``timeout_s``, in order.
+    A lookup that failed, or that was still pending when the wait ended on time, is None;
+    one still pending when the wait ended LATE (ruling R36: the timer fired 100 ms after
+    its deadline, or the wait held 100 ms of event-loop stall) is ``Answer("late")``, as is
+    a query whose own lifetime expired late (``AsyncDns``)."""
+    tasks = [asyncio.ensure_future(lookups.get(key)) for key in keys]
+    if not tasks:
+        return []
+    started = time.monotonic()
+    pending: set[int] = set()
+    try:
+        await asyncio.wait(tasks, timeout=timeout_s)
+    finally:
+        pending = {pos for pos, task in enumerate(tasks) if not task.done()}
+        for pos in pending:
+            tasks[pos].cancel()  # the wait only: the query itself is shared
+    late_wait = bool(pending) and late(started, started + timeout_s)
+    found: list[Answer | None] = []
+    for pos, task in enumerate(tasks):
+        if pos in pending:
+            found.append(Answer("late") if late_wait else None)
+            continue
+        result = None if task.cancelled() or task.exception() is not None else task.result()
+        found.append(result if isinstance(result, Answer) else None)
+    return found
 
 
 async def _call(factory: Callable[[], Awaitable[object]]) -> object:

@@ -55,9 +55,15 @@ class _Error(Exception):
     """A DNS error while looking for the record."""
 
 
+class _Late(_Error):
+    """The query's lifetime expired LATE (ruling R36): the proxy's lateness."""
+
+
 async def _find(dns: Dns, name: str) -> DmarcRecord | None:
     """The single valid record at ``name``; ``None`` for none or several of them."""
     answer = await dns.query(name, "TXT")
+    if answer.status == "late":
+        raise _Late
     if answer.status == "error":
         raise _Error
     records = [r for r in map(parse_record, answer.values) if r is not None]
@@ -89,7 +95,9 @@ async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
                          dkim: Sequence[DkimSignature] | None) -> DmarcResult:
     """DMARC result for the (normalised) author domain from the SPF and DKIM results.
     ``None`` means that check was not evaluated; without an aligned pass the result is then
-    ``temperror`` (neutral), never ``fail``, as it is when an aligned result is temporary."""
+    ``temperror`` (neutral), never ``fail``, as it is when an aligned result is temporary.
+    A ``_dmarc`` query whose lifetime expired LATE gives the result ``late`` (ruling R36:
+    not evaluated, whatever the policy)."""
     try:
         record = await _find(dns, f"_dmarc.{from_domain}")
         policy = record.p if record is not None else ""
@@ -99,6 +107,8 @@ async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
                 record = await _find(dns, f"_dmarc.{org}")
                 if record is not None:
                     policy = record.sp or record.p
+    except _Late:
+        return DmarcResult("late", from_domain, "")
     except _Error:
         return DmarcResult("temperror", from_domain, "")
     if record is None:

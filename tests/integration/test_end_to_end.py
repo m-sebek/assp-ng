@@ -969,3 +969,17 @@ async def test_session_setup_failure_keeps_serving(
     assert "cannot set up a session on listener inbound: RuntimeError" in log
     assert "session failed on listener inbound: ValueError" in log
     assert "secret setup detail" not in log and "secret run detail" not in log
+
+
+async def test_an_event_loop_stall_warns_and_counts(env: Env) -> None:
+    """Ruling R36: the service runs the loop-lag monitor; a stall of 250 ms or more logs one
+    warning line and counts as ``loop_stall`` in the health counters."""
+    app = await env.start()
+    await asyncio.sleep(0.2)  # the heartbeat runs
+    time.sleep(0.4)  # the event loop is blocked
+    await asyncio.sleep(0.2)
+    _, snapshot = await health(app)
+    counters = snapshot["counters"]
+    assert isinstance(counters, dict) and counters.get("loop_stall") == 1, counters
+    await env.stop()
+    assert "the event loop stalled for" in env.log_text("assp-ng.log")

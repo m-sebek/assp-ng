@@ -11,7 +11,7 @@ import spf  # type: ignore[import-untyped]
 
 from asspng.net.dns import PtrResult
 from asspng.net.ipnet import IPAddress
-from asspng.net.lookup import Answer, Dns
+from asspng.net.lookup import Answer, Dns, lifetime_expired
 
 
 def _key(name: str, rdtype: str) -> tuple[str, str]:
@@ -22,8 +22,8 @@ class FakeDns(Dns):
     """Answers from a table; unknown names are NXDOMAIN. Every query waits ``delay_s`` first,
     a query for a name in ``delays`` (lower case, no final dot) that many seconds instead (a
     name server that never answers: a large value). Like the core resolver (``AsyncDns``,
-    ``timeouts.dns``) a query ends after at most ``lifetime_s`` with the status ``error``
-    (None: never).
+    ``timeouts.dns``) a query ends after at most ``lifetime_s``, on the loop's clock, with the
+    status ``error``, or ``late`` when the expiry was LATE (ruling R36; None: never).
 
     pyspf resolves synchronously in the check pool, through its own hook: ``spf_lookup`` (for
     ``spf.DNSLookup``) answers from the same table, so one ``FakeDns`` serves every check (the
@@ -52,14 +52,28 @@ class FakeDns(Dns):
         self._records[_key(name, rdtype)] = answer
 
     async def query(self, name: str, rdtype: str) -> Answer:
+        """The answer arrives after the name's delay; the query waits for it at most
+        ``lifetime_s`` on the loop's clock, as the core resolver over dnspython does: after
+        a stall the expired lifetime timer runs before the answer's wakeup, so it wins even
+        when the answer had arrived (review R35 C1)."""
         self.calls.append((name, rdtype))
         delay = self._delay(name)
-        if self.lifetime_s is not None and delay > self.lifetime_s:
-            await asyncio.sleep(self.lifetime_s)
-            return Answer("error")  # the resolver's lifetime: a DNS timeout
         if delay:
-            await asyncio.sleep(delay)
+            loop = asyncio.get_running_loop()
+            arrived: asyncio.Future[None] = loop.create_future()
+            loop.call_later(delay, lambda: arrived.done() or arrived.set_result(None))
+            started = time.monotonic()
+            try:
+                await asyncio.wait_for(arrived, self.lifetime_s)
+            except TimeoutError:
+                return self._expired(started)
         return self._answer(name, rdtype)
+
+    def _expired(self, started: float) -> Answer:
+        """The resolver's answer for a lifetime that expired, classified as ``AsyncDns``
+        does."""
+        assert self.lifetime_s is not None
+        return lifetime_expired(started, self.lifetime_s)
 
     def _answer(self, name: str, rdtype: str) -> Answer:
         found = self._records.get(_key(name, rdtype))

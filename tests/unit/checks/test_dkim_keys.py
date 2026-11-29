@@ -15,7 +15,7 @@ import pytest
 
 from asspng.auth.results import DkimSignature
 from asspng.checks import authchecks
-from asspng.checks.base import NEUTRAL, Phase, Unevaluated
+from asspng.checks.base import NEUTRAL, Phase
 from asspng.checks.lookups import Lookups
 from asspng.checks.pool import CheckPool
 from asspng.net.lookup import Answer
@@ -114,28 +114,23 @@ async def test_the_job_waits_for_the_lookups_or_the_dns_budget(
 
 
 @pytest.mark.parametrize("rank", ["aligned", "unaligned"])
-async def test_a_key_lookup_pending_at_the_budget_is_lateness(
+async def test_a_key_lookup_pending_at_an_on_time_budget_is_dns_trouble(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch, rank: str) -> None:
-    """Ruling R35 (review C1(b)): the resolver ends every query within ``timeouts.dns``
-    (3 s), shorter than the keys budget (a quarter of 15 s), so a lookup still pending when
-    the budget ends is the proxy's own lateness: not evaluated for a local or aligned
-    signature; one of another domain stays temperror. (A lookup that ended with an error is
-    DNS trouble: temperror, below.)"""
+    """Ruling R36 replaces R35's ``keys_s >= timeouts.dns`` guard: a lookup still pending
+    when the keys budget ends on an on-time loop (no stall in its window, its timer on
+    time) is DNS trouble, temperror, for every rank, whatever ``timeouts.dns`` says; only a
+    LATE end is not evaluated (``test_late_timers``)."""
     domain = "example.com" if rank == "aligned" else "other.example"
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed("late", domain=domain),
                **{"checks.dkim.timeout_ms": 4400})  # keys budget 1.1 s
     e.ctx.config = dataclasses.replace(e.ctx.config, system={
         **e.ctx.config.system, "timeouts.dns": 1})  # the resolver's lifetime: 1 s
-    e.dns.lifetime_s = None  # held by our lateness: the answer comes after the budget
+    e.dns.lifetime_s = None  # the sender's name servers answer after the budget
     e.dns.set(f"late._domainkey.{domain}", "TXT", [TXT.decode()])
     e.dns.delays[f"late._domainkey.{domain}"] = 1.5
-    if rank == "aligned":
-        with pytest.raises(Unevaluated, match="key lookup"):
-            await run(e)
-    else:
-        assert await run(e) == NEUTRAL
-        assert e.txn.auth.dkim == [DkimSignature(domain, "late", "temperror")]
+    assert await run(e) == NEUTRAL
+    assert e.txn.auth.dkim == [DkimSignature(domain, "late", "temperror")]
     assert e.ctx.lookups is not None
     e.ctx.lookups.cancel_all()
 

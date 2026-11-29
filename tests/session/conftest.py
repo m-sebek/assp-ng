@@ -28,6 +28,7 @@ from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.penalty_box import PenaltyBox
 from asspng.checks.pool import CheckPool
 from asspng.checks.registry import default_checks
+from asspng.net import looplag
 from asspng.checks.services import CheckServices, listener_addresses
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ListenerConfig, ListenerKind
@@ -289,8 +290,12 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     of ``pool.threads`` and ``pool.queue``, the SPF lane at its ``checks.spf.*`` sizes,
     ``dkim`` or a DKIM pool of two thread workers, the system's public suffix list, the
     ``domains`` and the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health
-    events to ``Proxy.health``.
+    events to ``Proxy.health``. A fresh loop-lag monitor runs on the test's loop, as the
+    service's does (ruling R36).
     """
+    lag = looplag.LoopLag()
+    monkeypatch.setattr(looplag, "LOOP_LAG", lag)
+    lag.start()
     servers: list[asyncio.Server] = []
     proxies: list[Proxy] = []
     logs: list[DebugLog] = []
@@ -448,6 +453,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
             pool.close()
         for dkim_pool in dkim_pools:
             dkim_pool.close()
+        await lag.stop()
 
 
 @pytest.fixture

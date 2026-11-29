@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -16,6 +17,8 @@ from dns.rdtypes.ANY.TXT import TXT
 from dns.rdtypes.IN.A import A
 from dns.rdtypes.IN.AAAA import AAAA
 
+from asspng.net.looplag import late
+
 log = logging.getLogger(__name__)
 
 SUPPORTED_RDTYPES = frozenset({"A", "AAAA", "MX", "TXT", "PTR"})
@@ -23,9 +26,11 @@ SUPPORTED_RDTYPES = frozenset({"A", "AAAA", "MX", "TXT", "PTR"})
 
 @dataclass(frozen=True)
 class Answer:
-    """Outcome of one query: a status and, for ``ok``, the values as text."""
+    """Outcome of one query: a status and, for ``ok``, the values as text. ``late``: the
+    resolver's lifetime expired LATE (ruling R36), the event loop's lateness, not DNS
+    trouble; ``error``: a timeout on an on-time loop, SERVFAIL and other DNS failures."""
 
-    status: Literal["ok", "nxdomain", "nodata", "error"]
+    status: Literal["ok", "nxdomain", "nodata", "error", "late"]
     values: tuple[str, ...] = ()
 
 
@@ -33,6 +38,15 @@ class Dns(Protocol):
     """Anything that can answer a DNS question."""
 
     async def query(self, name: str, rdtype: str) -> Answer: ...
+
+
+def lifetime_expired(started: float, lifetime_s: float) -> Answer:
+    """The answer for a query whose lifetime (``lifetime_s`` from ``started``, on
+    ``time.monotonic``) expired: ``late`` when the expiry was LATE (the timer fired 100 ms
+    after its deadline, or the window held 100 ms of event-loop stall: after a stall the
+    lifetime timer runs before the wakeup of an answer that had arrived, review R35 C1),
+    else ``error``."""
+    return Answer("late") if late(started, started + lifetime_s) else Answer("error")
 
 
 def _host(name: object) -> str:
@@ -68,11 +82,13 @@ class AsyncDns:
         self._resolver = resolver if resolver is not None else dns.asyncresolver.Resolver()
 
     async def query(self, name: str, rdtype: str) -> Answer:
-        """Query name for rdtype; timeouts and SERVFAIL give status ``error``."""
+        """Query name for rdtype; timeouts and SERVFAIL give status ``error``, a lifetime
+        that expired LATE the status ``late``."""
         rdtype = rdtype.upper()
         if rdtype not in SUPPORTED_RDTYPES:
             raise ValueError(f"unsupported DNS record type: {rdtype}")
         qname = name if name.endswith(".") else name + "."
+        started = time.monotonic()
         try:
             answer = await self._resolver.resolve(
                 qname, rdtype, lifetime=self._timeout_s, search=False
@@ -81,6 +97,8 @@ class AsyncDns:
             return Answer("nxdomain")
         except dns.resolver.NoAnswer:
             return Answer("nodata")
+        except dns.exception.Timeout:
+            return lifetime_expired(started, self._timeout_s)
         except dns.exception.DNSException:
             return Answer("error")
         values = _values(rdtype, answer)

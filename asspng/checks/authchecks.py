@@ -26,6 +26,7 @@ from asspng.checks.pool import Ticket
 from asspng.checks.relay import admission_net, ip_for
 from asspng.checks.sender import local_sender_domains
 from asspng.checks.services import CheckServices
+from asspng.net.looplag import late
 from asspng.net.lookup import Answer, Dns
 from asspng.smtp.replies import Reply
 
@@ -51,7 +52,8 @@ class SpfCheck:
     the job's start (``SPF_JOB_MARGINS`` less than the budget). SPF is not evaluated (the
     message is tempfailed in block or score mode) when the proxy could not run it: the lane
     was full, the job had no thread in time to use pyspf's whole time before the result is
-    due, or the session's previous job was still running when that time was over."""
+    due, or the session's previous job was still running when that time was over, and when
+    its own wait ended LATE (ruling R36: the event loop's lateness)."""
 
     name = "spf"
     phases = frozenset({Phase.HEADER})
@@ -109,6 +111,8 @@ class SpfCheck:
         except Unevaluated:
             raise
         except TimeoutError:
+            if late(due - wait_s, due):
+                raise Unevaluated("the wait for the SPF result ended late", "spf") from None
             found = self._late(ctx, due)
         except Exception:
             return NEUTRAL
@@ -201,10 +205,11 @@ class DkimCheck:
     the pooled parse: ruling R34) and looks their keys up through the session's lookups
     and the core resolver. The job goes to a worker once the lookups are in, or when
     ``DKIM_KEYS_SHARE`` of the budget is over, with the records as data: a lookup that ended
-    with an error is a ``temperror`` signature and holds no worker; one still pending when
-    that share ends, at least ``timeouts.dns`` (the resolver's lifetime) long, is our own
-    lateness: not evaluated for a signature of rank 0 or 1 (ruling R35), ``temperror``
-    otherwise. A signature over the size
+    with an error, or still pending when that share ends, is a ``temperror`` signature and
+    holds no worker, unless it ended LATE (ruling R36: the resolver's lifetime expired late,
+    or the share ended late or held 100 ms of event-loop stall): that is our own lateness,
+    not evaluated for a signature of rank 0 or 1, ``temperror`` for rank 2. A signature over
+    the size
     bounds is ``permerror`` unseen (ruling R29), and so is one that needs a body variant
     beyond ``checks.dkim.max_body_variants`` (ruling R31). The job ends two margins before
     the check's budget. Ruling R34: a message with signatures whose job could not run or
@@ -232,7 +237,6 @@ class DkimCheck:
         limit = cast(int, ctx.config.get("checks.dkim.max_signatures"))
         variants = cast(int, ctx.config.get("checks.dkim.max_body_variants"))
         timeout_s = cast(int, ctx.setting("checks.dkim.timeout_ms")) / 1000
-        dns_s = float(cast(int, ctx.config.get("timeouts.dns")))  # the resolver's lifetime
         services = ctx.services
         lookups = ctx.lookups
         net = admission_net(ctx)
@@ -251,15 +255,14 @@ class DkimCheck:
             order = signature_order([(s.domain, s.selector) for s in found], priority, limit)
             chosen = [found[idx] for idx in order]
             keys_s = timeout_s * DKIM_KEYS_SHARE
-            keys, pending = await _dkim_keys(lookups, services.dns, txn.number, chosen,
-                                             started + keys_s)
-            if keys_s >= dns_s and any(sig.key in pending
-                                       and priority(sig.domain) <= RANKED_EVIDENCE
-                                       for sig in chosen):
-                # the resolver ends every query within timeouts.dns, before the keys
-                # budget: a lookup still pending is our own lateness (ruling R35)
-                raise Unevaluated("a key lookup of a local or aligned signature did not "
-                                  "end in time", "dkim")
+            keys, pending, ended_late = await _dkim_keys(lookups, services.dns, txn.number,
+                                                         chosen, started + keys_s)
+            if pending and late(started, started + keys_s):
+                ended_late |= pending  # the keys budget ended late (ruling R36)
+            if any(sig.key in ended_late and priority(sig.domain) <= RANKED_EVIDENCE
+                   for sig in chosen):
+                raise Unevaluated("a key lookup of a local or aligned signature ended late",
+                                  "dkim")
             if not any(_needs_worker(sig, keys) for sig in chosen):
                 return [DkimSignature(sig.domain, sig.selector, "permerror") for sig in chosen]
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
@@ -321,13 +324,14 @@ def _needs_worker(sig: HeaderSignature, keys: KeyTable) -> bool:
 
 async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
                      signatures: Sequence[HeaderSignature], until: float
-                     ) -> tuple[dict[str, bytes | None], set[str]]:
+                     ) -> tuple[dict[str, bytes | None], set[str], set[str]]:
     """The key records of ``signatures`` (ruling R33), looked up through ``lookups`` (so each
     query shows in the debug tap) until all are in or ``until`` (``time.monotonic``) passed,
-    and the key names whose lookup was still pending then. A record is the first TXT value;
-    no record (NXDOMAIN, no TXT record) or a name that is not a domain name is None, without
-    a query for the latter. A lookup that failed or did not answer in time is left out: the
-    worker then has no answer, which is a temperror."""
+    the key names whose lookup was still pending then, and those whose query's lifetime
+    expired LATE (ruling R36). A record is the first TXT value; no record (NXDOMAIN, no TXT
+    record) or a name that is not a domain name is None, without a query for the latter. A
+    lookup that failed or did not answer in time is left out: the worker then has no
+    answer, which is a temperror."""
     keys: dict[str, bytes | None] = {}
     waiting: dict[str, asyncio.Future[object]] = {}
     for sig in signatures:
@@ -340,13 +344,14 @@ async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
         lookups.start_dns(key, dns, sig.query, "TXT")
         waiting[sig.key] = asyncio.ensure_future(lookups.get(key))
     if not waiting:
-        return keys, set()
+        return keys, set(), set()
     try:
         await asyncio.wait(waiting.values(), timeout=max(0.0, until - time.monotonic()))
     finally:
         pending = {name for name, task in waiting.items() if not task.done()}
         for task in waiting.values():
             task.cancel()  # the wait only: the query itself ends with the transaction
+    ended_late: set[str] = set()
     for name, task in waiting.items():
         if not task.done() or task.cancelled() or task.exception() is not None:
             continue
@@ -357,7 +362,9 @@ async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
             keys[name] = answer.values[0].encode("utf-8", "surrogateescape")
         elif answer.status in ("ok", "nxdomain", "nodata"):
             keys[name] = None
-    return keys, pending
+        elif answer.status == "late":
+            ended_late.add(name)
+    return keys, pending, ended_late
 
 
 class _LookupsDns:
@@ -398,9 +405,11 @@ class DmarcCheck:
     ``quarantine`` marks it). It fails only on evidence: with ``spf`` or ``dkim`` not
     evaluated (off, exempt, no originating address) the result is ``temperror``, which is
     neutral, as it is when the ``_dmarc`` queries do not answer within the check's
-    timeout. Ruling R34: when SPF or DKIM could not be evaluated because of the proxy's own
-    resources and no aligned pass decides, DMARC is not evaluated either (the message is
-    tempfailed in score mode)."""
+    timeout on an on-time loop. Ruling R34: when SPF or DKIM could not be evaluated because
+    of the proxy's own resources and no aligned pass decides, DMARC is not evaluated either
+    (the message is tempfailed in score mode). Ruling R36: nor is it when a ``_dmarc``
+    query of any author ended LATE (its lifetime expired late) or the check's own wait
+    did, whatever the policy."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
@@ -429,6 +438,7 @@ class DmarcCheck:
         # The check ends itself a margin before the engine would (review I7): each author
         # domain's evaluation waits for up to two sequential TXT queries.
         budget_s = wait_budget(cast(int, ctx.setting("checks.dmarc.timeout_ms")) / 1000)
+        started = time.monotonic()
         deadline = asyncio.get_running_loop().time() + budget_s
         domains = authors_domains(txn)
         if not domains:
@@ -444,11 +454,17 @@ class DmarcCheck:
                     async with asyncio.timeout_at(deadline):
                         return await evaluate_dmarc(dns, psl, domain, spf, dkim)
                 except TimeoutError:  # the _dmarc queries did not answer in time
+                    if late(started, started + budget_s):
+                        return DmarcResult("late", domain, "")
                     return DmarcResult("temperror", domain, "")
             try:
                 outcomes = await asyncio.gather(*(one(domain) for domain in domains))
             except Exception:  # a lookup that failed
                 return NEUTRAL
+            ended_late = [o.domain for o in outcomes if o.result == "late"]
+            if ended_late:  # whatever the policy (ruling R36)
+                raise Unevaluated(f"the DMARC lookup of {','.join(ended_late)} ended late",
+                                  "dmarc")
             outcome = _strictest(outcomes)
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"

@@ -114,3 +114,29 @@ async def test_unsupported_rdtype_raises() -> None:
     d, _ = make({})
     with pytest.raises(ValueError):
         await d.query("example.org", "SRV")
+
+
+class LifetimeResolver:
+    """dnspython's lifetime as a timer on the loop: the query ends with LifetimeTimeout
+    ``lifetime`` after it started, whatever happens meanwhile."""
+
+    async def resolve(self, qname: Any, rdtype: str, *, lifetime: float, **kw: Any) -> Any:
+        import asyncio
+        await asyncio.sleep(lifetime)
+        raise dns.resolver.LifetimeTimeout(timeout=lifetime, errors=[])
+
+
+async def test_a_lifetime_expiry_during_a_stall_is_late(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R36 (review C1(b)): the resolver's own timer turned an event-loop stall into
+    a DNS "error". A lifetime that expired late (the timer fired 100 ms after its deadline,
+    or the window held 100 ms of stall) is the status ``late``; an on-time expiry stays
+    ``error``."""
+    import asyncio
+    import time
+    from asspng.net import looplag
+    monkeypatch.setattr(looplag, "LOOP_LAG", looplag.LoopLag())
+    resolver = AsyncDns(0.2, resolver=LifetimeResolver())  # type: ignore[arg-type]
+    assert await resolver.query("example.org", "TXT") == Answer("error")
+    asyncio.get_running_loop().call_later(0.05, time.sleep, 0.4)
+    assert await resolver.query("example.org", "TXT") == Answer("late")

@@ -40,6 +40,7 @@ from asspng.log.debug import DebugLog, DebugRules
 from asspng.log.maillog import log_maillog
 from asspng.log.setup import configure_logging, shutdown_logging
 from asspng.net.dns import DnsPtrResolver, PtrResolver
+from asspng.net.looplag import LOOP_LAG
 from asspng.net.lookup import AsyncDns, Dns
 from asspng.proxy.backend import Backend
 from asspng.proxy.buffer import BufferBudget
@@ -331,6 +332,10 @@ class Application:
         self._stack.push_async_callback(redis.close)
         self._health = HealthState()
         self._health_counters = AlertingHealth(self._health, self._alerts.backend_down)
+        # the loop-lag monitor (ruling R36): a stall of 250 ms or more counts here
+        LOOP_LAG.on_stall = lambda seconds: self._health.record("loop_stall")
+        LOOP_LAG.start()
+        self._stack.push_async_callback(LOOP_LAG.stop)
         self._connections = ConnectionTracker()
         self._budget = BufferBudget(number("buffer.memory_total"))
         self._auth_limits = AuthLimitsCheck()

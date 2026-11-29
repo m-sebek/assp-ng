@@ -2,7 +2,6 @@
 """Sender domain check (ASSP v1): an unknown TLD, no MX, or neither MX nor address records."""
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Sequence
 from typing import cast
 
@@ -16,9 +15,9 @@ from asspng.checks.base import (
     Unevaluated,
     wait_budget,
 )
+from asspng.checks.lookups import collect_answers
 from asspng.checks.message import author_domains, authors_domains
 from asspng.checks.services import CheckServices
-from asspng.net.lookup import Answer
 from asspng.smtp.address import AddressError, normalize_domain
 
 _NULL_MX = "0 ."
@@ -47,7 +46,8 @@ def _known_tld(ctx: CheckContext, domain: str) -> bool:
 
 class SenderDomainCheck:
     """Outcomes ``invalid_tld``, ``no_mx_no_a`` (also a null MX, RFC 7505) and ``no_mx``.
-    A lookup that fails, times out or answers with an error is neutral."""
+    A lookup that fails, times out or answers with an error is neutral; one that ended LATE
+    (ruling R36: the proxy's lateness) where its answer could decide is not evaluated."""
 
     name = "sender_domain"
     phases = frozenset({Phase.HEADER})
@@ -78,9 +78,11 @@ class SenderDomainCheck:
         self._start(ctx)  # off by default, on for this recipient: not prefetched (review I6)
         number = ctx.txn.number
         timeout_s = wait_budget(cast(int, ctx.setting("checks.sender_domain.timeout_ms")) / 1000)
-        answers = await self._collect(ctx, [f"t{number}:{k}" for k in ("mx", "a", "aaaa")],
-                                      timeout_s)
+        answers = await collect_answers(
+            ctx.lookups, [f"t{number}:{k}" for k in ("mx", "a", "aaaa")], timeout_s)
         mx, a, aaaa = answers
+        if mx is not None and mx.status == "late":
+            raise Unevaluated("the sender domain's MX lookup ended late")
         if mx is None or (mx.status != "ok" and mx.status not in _EMPTY):
             return NEUTRAL
         if mx.status == "ok":
@@ -89,30 +91,12 @@ class SenderDomainCheck:
             return NEUTRAL
         if any(x is not None and x.status == "ok" for x in (a, aaaa)):
             return self._hit(ctx, "no_mx", f"sender domain {domain} has no MX")
+        if any(x is not None and x.status == "late" for x in (a, aaaa)):
+            raise Unevaluated("the sender domain's address lookup ended late")
         if all(x is not None and x.status in _EMPTY for x in (a, aaaa)):
             return self._hit(ctx, "no_mx_no_a",
                              f"sender domain {domain} has no MX and no address")
         return NEUTRAL
-
-    @staticmethod
-    async def _collect(ctx: CheckContext, keys: list[str], timeout_s: float
-                       ) -> list[Answer | None]:
-        """The answers that arrived within ``timeout_s``; failed and late ones are None."""
-        lookups = ctx.lookups
-        assert lookups is not None
-        tasks = [asyncio.ensure_future(lookups.get(key)) for key in keys]
-        try:
-            await asyncio.wait(tasks, timeout=timeout_s)
-        finally:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-        found: list[Answer | None] = []
-        for task in tasks:
-            ok = task.done() and not task.cancelled() and task.exception() is None
-            result = task.result() if ok else None
-            found.append(result if isinstance(result, Answer) else None)
-        return found
 
     @staticmethod
     def _hit(ctx: CheckContext, outcome: str, reason: str) -> CheckResult:
