@@ -325,12 +325,16 @@ def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
     literal or a domain that does not normalise are left out. The raw domains are
     deduplicated before any normalisation (linear on the event loop)."""
     raws: dict[str, str | None] = {}  # its normalised form, "" (invalid) or None (non-ASCII)
+    written: set[str] = set()  # the domains as written: a repeated one costs a set lookup
     invalid = non_ascii = 0
     for address in addresses:
         at = address.rfind("@")
         if at < 0:
             continue
         raw = address[at + 1:]
+        if raw in written:
+            continue
+        written.add(raw)
         plain = raw.isascii()
         raw = raw.lower() if plain else raw.translate(_ASCII_LOWER)
         if raw.endswith("."):
