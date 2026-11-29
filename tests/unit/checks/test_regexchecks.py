@@ -389,3 +389,35 @@ async def test_one_budget_per_file_over_all_its_texts(
     assert took < 0.45  # one budget of 250 ms
     assert res.hit and res.reason == "sender.txt:1"  # the hit found before the deadline
     assert e.health == ["regex_timeout"]
+
+
+@pytest.mark.parametrize("head", [b"Subject : FREE MONEY now\r\n",
+                                  b"X-Foo : bar\r\nSubject: FREE MONEY now\r\n"])
+async def test_subject_rules_see_a_subject_behind_an_obsolete_field_name(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, head: bytes) -> None:
+    """Review I1: ``subject.txt`` searched an empty subject when the header held a field
+    with blanks before its colon; the real parse now gives it the subject."""
+    import io
+
+    from asspng.checks.message import parse_message
+    e = env(etc_dir, fake_clock, pool, library(subject="free money\n"))
+    e.txn.parsed = parse_message(io.BytesIO(b"From: a@b.example\r\n" + head + b"\r\nhi\r\n"),
+                                 1000)
+    res = await RegexHeaderCheck().run(e.ctx, Phase.HEADER)
+    assert res.hit and res.reason == "subject.txt:1"
+
+
+async def test_body_rules_see_a_base64_body_behind_an_obsolete_field_name(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool) -> None:
+    import base64
+    import io
+
+    from asspng.checks.message import parse_message
+    part = base64.b64encode(b"Buy cheap viagra now").decode()
+    raw = (b"X-Foo : bar\r\nFrom: a@b.example\r\nMIME-Version: 1.0\r\n"
+           b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"
+           b"\r\n" + part.encode() + b"\r\n")
+    e = env(etc_dir, fake_clock, pool, library(black="viagra\n"))
+    e.txn.parsed = parse_message(io.BytesIO(raw), 1000)
+    res = await RegexBlackCheck().run(e.ctx, Phase.BODY)
+    assert res.hit and res.reason == "black.txt:1"

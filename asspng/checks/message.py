@@ -124,6 +124,20 @@ def _walk(msg: Message, max_body_bytes: int) -> tuple[str, tuple[str, ...]]:
     return "\n".join(texts)[:max_body_bytes], tuple(charsets)
 
 
+# RFC 5322 4.5.3 obsolete field names: blanks between a field's name and its colon. Postfix
+# (is_header) and MUAs read such a line as a field; Python's parser ends the header there, and
+# the rest of the header (the subject, the MIME structure) becomes body text (review I1). The
+# copy it parses has the blanks removed; possessive runs keep it linear.
+_OBS_FIELD_NAME = re.compile(rb"(?m)^([!-9;-~]++)[ \t]++:")
+
+
+def parser_copy(header: bytes) -> bytes:
+    """The header block as Python's parser is given it: ``name WSP* :`` at the start of a
+    line becomes ``name:``. Only that copy: the forwarded message, the header rules' text
+    and the author reader keep the fields as written."""
+    return _OBS_FIELD_NAME.sub(rb"\1:", header)
+
+
 def parse_message(reader: BinaryIO, max_body_bytes: int,
                   raw_limit: int = 1 << 20) -> ParsedMessage:
     """Parse the first ``raw_limit`` bytes read from ``reader`` (header and body start)."""
@@ -131,12 +145,13 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     end = _HEADER_END.search(raw)
     header_bytes = raw[:end.start()] if end else raw
     header_text = _unfold(header_bytes.decode("ascii", "surrogateescape"))
+    copy = parser_copy(header_bytes)
     parser = email.parser.BytesParser(policy=email.policy.compat32)
     try:
-        msg = parser.parsebytes(raw)
+        msg = parser.parsebytes(copy + raw[len(header_bytes):] if copy != header_bytes else raw)
     except Exception:  # e.g. RecursionError on absurd nesting: headers only
         try:
-            msg = parser.parsebytes(header_bytes, headersonly=True)
+            msg = parser.parsebytes(copy, headersonly=True)
         except Exception:
             return ParsedMessage((), "", (), 0, (), "", (), header_text)
     fields = tuple((name, _unfold(str(value))) for name, value in msg.raw_items())

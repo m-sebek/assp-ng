@@ -228,3 +228,19 @@ def test_registry_order(etc_dir: Path, fake_clock: FakeClock) -> None:
     assert names.index("mail_loop") < names.index("helo_format")
     assert names[-3:] == ["same_subject", "regex_black", "regex_bomb"]
     assert names.index("rwl") < names.index("same_subject")
+
+
+async def test_same_subject_sees_a_subject_with_blanks_before_its_colon(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Review I1: ``Subject : x`` hid the subject from the pooled parse, so the message was
+    never counted. The real parse now gives the subject: the sixth one hits."""
+    import io
+
+    from asspng.checks.message import parse_message
+    e = env(etc_dir, fake_clock)
+    raw = b"From: a@b.example\r\nSubject : Cheap pills 1\r\n\r\nhi\r\n"
+    results = []
+    for _ in range(6):
+        e.txn.parsed = parse_message(io.BytesIO(raw), 1000)
+        results.append(await SameSubjectCheck().run(e.ctx, Phase.HEADER))
+    assert [r.hit for r in results] == [False] * 5 + [True]

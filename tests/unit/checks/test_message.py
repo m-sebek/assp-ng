@@ -288,3 +288,54 @@ def test_hostile_charset_and_addresses_never_raise() -> None:
     raw = (b"Content-Type: multipart/mixed; boundary=A\r\n\r\n--A\r\n"
            b"Content-Type: text/plain; charset=\"\x00\"\r\n\r\nhello\r\n--A--\r\n")
     assert "hello" in parse(raw).body_text
+
+
+# --- review I1: obsolete field names (RFC 5322 4.5.3, ``name WSP* :``) ------------------
+
+_PILLS = base64.b64encode(b"Buy cheap viagra now at our online pharmacy").decode()
+_MIME = (b"From: a@b.example\r\nSubject: Hello\r\nMIME-Version: 1.0\r\n"
+         b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n"
+         b"\r\n" + _PILLS.encode() + b"\r\n")
+
+
+def test_an_obsolete_field_name_first_does_not_hide_the_header() -> None:
+    """Python's parser ended the header at ``X-Foo : bar`` (probe ``parse_diff.txt``): no
+    fields, no subject, no MIME structure, the base64 body undecoded. The copy it parses
+    has the blanks before the colon removed, as Postfix and MUAs read the field."""
+    full = parse(b"X-Foo : bar\r\n" + _MIME)
+    assert [name for name, _ in full.fields][:3] == ["X-Foo", "From", "Subject"]
+    assert full.fields[0] == ("X-Foo", "bar")
+    assert full.subject == "Hello" and full.charsets == ("utf-8",)
+    assert "viagra" in full.body_text
+
+
+@pytest.mark.parametrize("head", [
+    b"From: a@b.example\r\nSubject : Cheap pills\r\nTo: c@d.example\r\n",
+    b"From\t: a@b.example\r\nSubject: Cheap pills\r\nTo: c@d.example\r\n",
+    b"From \t : a@b.example\r\nSubject  :Cheap pills\r\nTo: c@d.example\r\n",
+])
+def test_obsolete_field_names_keep_the_subject_and_the_fields(head: bytes) -> None:
+    full = parse(head + b"\r\nhello\r\n")
+    assert [name for name, _ in full.fields] == ["From", "Subject", "To"]
+    assert full.subject == "Cheap pills" and full.body_text.startswith("hello")
+
+
+def test_only_the_parsed_copy_of_field_names_changes() -> None:
+    """The header text (the header rules' input) keeps the field as written; continuation
+    lines, an mbox ``From `` line and the body are never touched."""
+    raw = (b"From nobody Thu Jan  1 00:00:00 2026\r\nX-A : one\r\n two : three\r\n"
+           b"Subject: s\r\n\r\nbody : text\r\n")
+    full = parse(raw)
+    assert "X-A : one" in full.header_text
+    assert ("X-A", "one two : three") in full.fields
+    assert full.body_text.startswith("body : text")
+
+
+def test_the_field_name_rewrite_is_linear() -> None:
+    """A 255 KiB header of name characters without a colon, and one of names followed by
+    blanks without a colon: the rewrite stays well under the parse's own cost."""
+    from asspng.checks.message import parser_copy
+    for head in (b"x" * (255 * 1024), (b"a" * 60 + b" " * 60 + b"\r\n") * 2100):
+        started = time.perf_counter()
+        assert parser_copy(head) == head
+        assert time.perf_counter() - started < 0.05
