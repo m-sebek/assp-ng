@@ -174,3 +174,15 @@ async def test_pyspf_gets_its_own_time_from_the_jobs_start(
         release.set()
         await first
         pool.close()
+
+
+def test_a_non_ascii_sender_domain_is_checked_as_its_idna_2008_a_labels(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review N2: the SPF subject is the core's normalised name (IDNA 2008), the name local_spoof
+    and DMARC compare it with, and pyspf queries that name (not IDNA 2003's grossbank)."""
+    fake_dns(monkeypatch, {("xn--grobank-2va.example", "TXT"): txt("v=spf1 ip4:192.0.2.1 -all"),
+                           ("grossbank.example", "TXT"): txt("v=spf1 -all")})
+    expected = SpfResult("pass", "xn--grobank-2va.example", "mailfrom")
+    assert check("a@GRO\u00dfbank.example") == expected
+    assert asspf.spf_subject("", "mx.gro\u00dfbank.example") == (
+        "mx.xn--grobank-2va.example", "helo")

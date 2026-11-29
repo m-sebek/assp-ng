@@ -276,32 +276,96 @@ def authors(txn: TransactionInfo) -> tuple[str, ...]:
     return txn.authors
 
 
-def author_domains(addresses: Sequence[str]) -> tuple[str, ...]:
-    """The distinct normalised domains of ``addresses``, in order; addresses without a
-    domain, with an address literal or a domain that does not normalise are left out. Each
-    distinct domain is normalised once (linear on the event loop)."""
-    seen: set[str] = set()
-    found: dict[str, None] = {}
+# More distinct author domains than this are not looked up one by one (each costs up to two
+# DNS queries): RFC 7489 6.6.1 lets a receiver reject a message with several authors, and
+# such a message fails with the reject policy (ruling R34; legitimate mail has one author).
+# The count is taken over the raw domains, before any IDNA work (ruling R36).
+MAX_AUTHOR_DOMAINS = 10
+_ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+@dataclass(frozen=True)
+class AuthorDomains:
+    """A message's author domains, read on the event loop with bounded IDNA work (ruling
+    R36, review C1(a): raw UTF-8 authors cost up to 0.6 s per header through the codec).
+    ``count`` is the number of distinct raw domains (ASCII-lowercased, a final dot dropped;
+    address literals and invalid ASCII names left out), the ``MAX_AUTHOR_DOMAINS`` rule's
+    count. ``domains`` are the distinct normalised ones, in order: all of them when
+    ``count`` is at most ``MAX_AUTHOR_DOMAINS`` (so at most ten non-ASCII names are
+    normalised), else only the ASCII ones (no IDNA call: DMARC fails such a message without
+    queries); ``unnormalised`` the distinct raw non-ASCII domains left out then, which the
+    local domain index reads by their U-label forms."""
+
+    domains: tuple[str, ...]
+    count: int
+    unnormalised: tuple[str, ...] = ()
+
+    @property
+    def too_many(self) -> bool:
+        return self.count > MAX_AUTHOR_DOMAINS
+
+
+def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
+    """The ``AuthorDomains`` of ``addresses``: addresses without a domain, with an address
+    literal or a domain that does not normalise are left out. The raw domains are
+    deduplicated before any normalisation (linear on the event loop)."""
+    raws: dict[str, str | None] = {}  # its normalised form, "" (invalid) or None (non-ASCII)
+    invalid = non_ascii = 0
     for address in addresses:
-        _, at, raw = address.rpartition("@")
-        raw = raw.lower()
-        if not at or not raw or raw in seen:
+        at = address.rfind("@")
+        if at < 0:
             continue
-        seen.add(raw)
+        raw = address[at + 1:]
+        plain = raw.isascii()
+        raw = raw.lower() if plain else raw.translate(_ASCII_LOWER)
+        if raw.endswith("."):
+            raw = raw[:-1]
+        if not raw or raw in raws or raw[0] == "[":
+            continue
+        if not plain:
+            raws[raw] = None
+            non_ascii += 1
+            continue
         try:
-            domain = normalize_domain(raw)
+            raws[raw] = normalize_domain(raw)  # ASCII: no IDNA work, the name itself
         except AddressError:
-            continue
-        if domain and not domain.startswith("["):
+            raws[raw] = ""
+            invalid += 1
+    count = len(raws) - invalid
+    if not non_ascii:
+        return AuthorDomains(tuple(raw for raw, domain in raws.items() if domain), count)
+    bounded = count <= MAX_AUTHOR_DOMAINS
+    found: dict[str, None] = {}
+    left: list[str] = []
+    for raw, domain in raws.items():
+        if domain is None:
+            if not bounded:
+                left.append(raw)
+                continue
+            try:
+                domain = normalize_domain(raw)
+            except AddressError:
+                continue
+        if domain and domain[0] != "[":
             found[domain] = None
-    return tuple(found)
+    return AuthorDomains(tuple(found), count, tuple(left))
+
+
+def author_domains(addresses: Sequence[str]) -> tuple[str, ...]:
+    """The distinct normalised domains of ``addresses`` (``read_author_domains``)."""
+    return read_author_domains(addresses).domains
+
+
+def transaction_author_domains(txn: TransactionInfo) -> AuthorDomains:
+    """``read_author_domains`` of the transaction's authors, computed once."""
+    if txn.author_domains is None:
+        txn.author_domains = read_author_domains(authors(txn))
+    return txn.author_domains
 
 
 def authors_domains(txn: TransactionInfo) -> tuple[str, ...]:
-    """``author_domains`` of the transaction's authors, computed once."""
-    if txn.author_domains is None:
-        txn.author_domains = author_domains(authors(txn))
-    return txn.author_domains
+    """The normalised domains of the transaction's authors (``transaction_author_domains``)."""
+    return transaction_author_domains(txn).domains
 
 
 async def parsed(ctx: CheckContext, budget_s: float = PARSE_TIMEOUT_S) -> ParsedMessage:

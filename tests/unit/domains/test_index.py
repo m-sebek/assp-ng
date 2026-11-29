@@ -155,3 +155,38 @@ def test_save_failure_keeps_old_snapshot(
     monkeypatch.undo()
     assert [p.name for p in tmp_path.iterdir()] == ["domains.json"]
     assert load_snapshot(path) == old
+
+
+@pytest.mark.parametrize("entry", ["xn--bnk-qla.example", "BÄNK.example"])
+def test_a_local_idn_domain_is_found_by_its_u_label_without_the_codec(
+        entry: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R36 (review C1(a)): the index holds both forms of a local IDN domain, so a raw
+    UTF-8 author is recognised as local without an IDNA call on the event loop, also below
+    a domain served with its subdomains."""
+    from asspng.domains import index as index_module
+    exact = DomainIndex([DomainEntry(entry, False)])
+    subs = DomainIndex([DomainEntry(entry, True)])
+
+    real = index_module.normalize_domain
+
+    def no_codec(domain: str) -> str:
+        assert domain.isascii(), f"normalised {domain!r}"
+        return real(domain)
+    monkeypatch.setattr(index_module, "normalize_domain", no_codec)
+    assert exact.is_local("bänk.example") and exact.is_local("Bänk.Example.")
+    assert subs.is_local("mail.bänk.example") and subs.is_local("x.y.bänk.example")
+    assert exact.local_name("bänk.example") == "xn--bnk-qla.example"
+    assert subs.local_name("mail.bänk.example") == "mail.xn--bnk-qla.example"
+    assert exact.local_name("xn--bnk-qla.example") == "xn--bnk-qla.example"
+    assert exact.local_name("bönk.example", codec=False) is None  # no codec call
+
+
+def test_a_local_name_of_an_unknown_spelling_needs_the_codec() -> None:
+    """A spelling the U-label index does not hold (NFD, here) is found through the codec;
+    without it (``codec=False``) it is not found."""
+    index = DomainIndex([DomainEntry("bänk.example", True)])
+    assert index.local_name("ba\u0308nk.example") == "xn--bnk-qla.example"
+    assert index.local_name("ba\u0308nk.example", codec=False) is None
+    assert index.local_name("mail.böänk.example") is None
+    assert index.local_name("other.example") is None
+    assert index.local_name("") is None

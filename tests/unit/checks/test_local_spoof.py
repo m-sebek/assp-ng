@@ -273,3 +273,25 @@ async def test_first_unauthenticated_in_order_and_no_services(
     assert r.reason == "unauthenticated local sender domain mail.example.com"
     e.ctx.services = None
     assert await run(e) == NEUTRAL
+
+
+async def test_a_raw_utf8_local_author_among_many_is_found_without_idna(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R36 (review C1(a)): with more than ten distinct author domains no non-ASCII
+    one is normalised; a local IDN domain among them is still found, by its U-label form
+    in the index (both forms are indexed), so the forged local author scores."""
+    from asspng.checks import message
+    index = DomainIndex([DomainEntry("example.com", True), DomainEntry("xn--bnk-qla.sk", True)])
+    many = ", ".join([f"a@\u00f6{n}.sk" for n in range(12)] + ["boss@mail.b\u00e4nk.sk"])
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", many)
+    assert e.ctx.services is not None
+    e.ctx.services = dataclasses.replace(e.ctx.services, domains=lambda: index)
+    real = message.normalize_domain
+
+    def ascii_only(name: str) -> str:
+        assert name.isascii(), name
+        return real(name)
+    monkeypatch.setattr(message, "normalize_domain", ascii_only)
+    res = await run(e)
+    assert res.hit and res.reason == "unauthenticated local sender domain mail.xn--bnk-qla.sk"

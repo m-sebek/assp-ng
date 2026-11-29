@@ -462,7 +462,7 @@ def test_install_script_packages_user_and_directories() -> None:
         "python3", "python3-dnspython", "python3-redis", "python3-pymysql",
         "python3-sqlalchemy", "python3-alembic", "python3-systemd", "python3-cryptography",
         "python3-tomlkit", "python3-spf", "python3-dkim", "python3-authres", "python3-regex",
-        "python3-nacl", "publicsuffix"])
+        "python3-nacl", "python3-idna", "publicsuffix"])
     adduser = next(w for w in words if w[0] == "adduser")
     assert "--system" in adduser and "--no-create-home" in adduser
     assert adduser[adduser.index("--shell") + 1] == "/usr/sbin/nologin"
@@ -491,3 +491,14 @@ def test_install_script_swaps_code_atomically() -> None:
     cleanup = position('rm -rf "$OLD"')
     assert extract < check < to_old < into_place < cleanup
     assert "--transform" in lines[extract] and "asspng.new" in lines[extract]
+
+
+def test_every_debian_package_list_names_python3_idna() -> None:
+    """Review N2: non-ASCII domains are normalised with IDNA 2008 through python3-idna, so
+    the CI jobs, the developer's list and the installation guide name it as install.sh
+    does."""
+    root = INSTALL.parents[1]
+    ci = (root / ".github/workflows/ci.yml").read_text()
+    assert ci.count("python3-idna") == 2  # the package list and the lint job
+    assert "python3-idna" in (root / "docs/development.md").read_text()
+    assert "`python3-idna`" in (root / "docs/installation.md").read_text()

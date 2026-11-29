@@ -71,6 +71,7 @@ import dns.exception
 import dns.name
 
 from asspng.auth.results import DkimSignature
+from asspng.smtp.address import AddressError, normalize_domain
 
 _MIN_KEY_BITS = 1024
 _QUERY_TIME_S = 5.0
@@ -572,12 +573,19 @@ def table_lookup(keys: KeyTable) -> Callable[..., bytes | None]:
 
 
 def _tags(header: bytes) -> tuple[str, str]:
-    """The lower-cased ``d=`` and the ``s=`` of a signature header; "" for what is missing."""
+    """The lower-cased ``d=`` and the ``s=`` of a signature header; "" for what is missing.
+    A non-ASCII ``d=`` (RFC 8616) is normalised to its A-labels (IDNA 2008, as authors are:
+    review N2), at most once per signature field of a message (``MAX_SIGNATURE_FIELDS``)."""
     try:
         tags = dkim.util.parse_tag_value(header)
     except Exception:
         return "", ""
-    domain = tags.get(b"d", b"").decode("ascii", "replace").strip().lower()
+    domain = tags.get(b"d", b"").decode("utf-8", "replace").strip().lower()
+    if not domain.isascii():
+        try:
+            domain = normalize_domain(domain)
+        except AddressError:
+            pass
     selector = tags.get(b"s", b"").decode("ascii", "replace").strip()
     return domain, selector
 

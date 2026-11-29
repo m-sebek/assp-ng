@@ -23,7 +23,7 @@ from asspng.state.base import StateStore
 
 if TYPE_CHECKING:
     from asspng.checks.lookups import Lookups
-    from asspng.checks.message import ParsedMessage
+    from asspng.checks.message import AuthorDomains, ParsedMessage
     from asspng.checks.services import CheckServices
 
 
@@ -191,7 +191,7 @@ class TransactionInfo:
     held_ip: list[tuple[int, str, str]] = field(default_factory=list)
     spf_ticket: Ticket | None = None  # the admission record of this transaction's SPF job
     authors: tuple[str, ...] | None = None  # the From: addresses (``message.authors``)
-    author_domains: tuple[str, ...] | None = None  # their domains (``authors_domains``)
+    author_domains: AuthorDomains | None = None  # ``message.transaction_author_domains``
     local_domains: tuple[str, ...] | None = None  # ``sender.local_sender_domains``
 
 

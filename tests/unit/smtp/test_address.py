@@ -97,3 +97,35 @@ def test_unquoted_at_sign_in_local_part_is_refused(text):
 
 def test_quoted_at_sign_in_local_part_still_parses():
     assert parse_path('<"a@b"@local.example>').local == '"a@b"'
+
+
+@pytest.mark.parametrize("name,alabel", [
+    ("großbank.example", "xn--grobank-2va.example"),  # IDNA 2003: grossbank.example
+    ("σοφίας.example", "xn--kxae4bobt.example"),  # final sigma
+    ("GROßBANK.Example.", "xn--grobank-2va.example"),
+    ("xn--grobank-2va.example", "xn--grobank-2va.example"),
+    ("bänk.example.net", "xn--bnk-qla.example.net"),
+    ("ba\u0308nk.example.net", "xn--bnk-qla.example.net"),  # NFD: UTS 46 maps it to NFC
+    ("一.丁.example", "xn--4gq.xn--5gq.example"),
+])
+def test_non_ascii_domains_normalise_with_idna_2008(name: str, alabel: str) -> None:
+    """Review N2: IDNA 2008 with UTS 46 non-transitional processing (python3-idna), as
+    registries and MUAs use, not Python's IDNA 2003 codec (ß to ss, a final sigma to a
+    different A-label, joiners dropped)."""
+    assert normalize_domain(name) == alabel
+
+
+def test_a_joiner_outside_its_context_is_no_domain() -> None:
+    """IDNA 2003 dropped a zero width joiner (a\u200db became ab); IDNA 2008 allows it only
+    after a virama (CONTEXTJ)."""
+    with pytest.raises(AddressError):
+        normalize_domain("a\u200db.example")
+
+
+def test_ascii_names_keep_their_reading() -> None:
+    """ASCII labels never go through the IDNA module: an underscore, a long name and an
+    A-label as written stay as the core read them."""
+    assert normalize_domain("_dmarc.Example.COM") == "_dmarc.example.com"
+    assert normalize_domain("XN--ZZZ.example") == "xn--zzz.example"
+    with pytest.raises(AddressError):
+        normalize_domain("x" * 64 + ".example")

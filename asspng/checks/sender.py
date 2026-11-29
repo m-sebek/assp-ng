@@ -16,8 +16,9 @@ from asspng.checks.base import (
     wait_budget,
 )
 from asspng.checks.lookups import collect_answers
-from asspng.checks.message import author_domains, authors_domains
+from asspng.checks.message import author_domains, transaction_author_domains
 from asspng.checks.services import CheckServices
+from asspng.domains.index import DomainIndex
 from asspng.smtp.address import AddressError, normalize_domain
 
 _NULL_MX = "0 ."
@@ -131,10 +132,24 @@ def local_sender_domains(ctx: CheckContext, services: CheckServices) -> tuple[st
     txn = ctx.txn
     assert txn is not None
     if txn.local_domains is None:
-        index = services.domains()
-        txn.local_domains = tuple(domain for domain in with_envelope(ctx, authors_domains(txn))
-                                  if index.is_local(domain))
+        authors = transaction_author_domains(txn)
+        txn.local_domains = local_domains_of(services.domains(),
+                                             with_envelope(ctx, authors.domains),
+                                             authors.unnormalised)
     return txn.local_domains
+
+
+def local_domains_of(index: DomainIndex, domains: Sequence[str],
+                     unnormalised: Sequence[str] = ()) -> tuple[str, ...]:
+    """The local domains among the normalised ``domains`` and the raw non-ASCII author
+    domains a message with too many authors left ``unnormalised``, each once, in order. The
+    latter are found by their U-label forms, without an IDNA call (ruling R36)."""
+    found = dict.fromkeys(domain for domain in domains if index.holds(domain))
+    for raw in unnormalised:
+        name = index.local_name(raw, codec=False)
+        if name is not None:
+            found[name] = None
+    return tuple(found)
 
 
 def with_envelope(ctx: CheckContext, from_domains: Sequence[str]) -> list[str]:

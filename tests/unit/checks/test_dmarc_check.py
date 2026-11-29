@@ -365,3 +365,25 @@ async def test_policy_reject_with_aligned_temperror_signature_is_neutral(
 
 async def _sink(ctx: object, score: int, reason: str, net: str) -> None:
     return None
+
+
+async def test_more_than_ten_raw_utf8_author_domains_fail_as_reject_without_idna(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R36 (review C1(a)): the rule counts the distinct raw author domains before any
+    IDNA work; eleven raw UTF-8 ones fail with the reject policy, without a query and
+    without normalising any of them."""
+    from asspng.checks import message
+    real = message.normalize_domain
+
+    def ascii_only(name: str) -> str:
+        assert name.isascii(), name
+        return real(name)
+    monkeypatch.setattr(message, "normalize_domain", ascii_only)
+    many = ", ".join(f"a@\u00e4{n}.example" for n in range(11))
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=none"),
+            header=f"From: {many}\r\n".encode(), **{"dmarc.action": "policy"})
+    r = await run(e)
+    assert r.reply == Reply.of(550, "5.7.1 DMARC: too many author domains")
+    assert e.txn.auth.dmarc == DmarcResult("fail", "", "reject")
+    assert e.dns.calls == []

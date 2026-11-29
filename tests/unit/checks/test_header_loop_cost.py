@@ -6,7 +6,12 @@ together stay under 50 ms for the worst crafted 255 KiB header the review measur
 signatures and about 10 000 authors under a signer whose organisational domain has public
 suffixes below it (``s3.amazonaws.com``, ``blob.core.windows.net``), and ``d=com`` against
 a local domain served with its subdomains. The ranking took 2.5-6.3 s there, a loop stall
-that turned R34's "unevaluated" into a delivered spoof."""
+that turned R34's "unevaluated" into a delivered spoof.
+
+Ruling R36 (review C1(a)): raw UTF-8 authors (RFC 6532) cost 269-604 ms through the IDNA
+codec, the stall of the review's resolver route. The raw domains are deduplicated before
+any IDNA work, more than ten distinct ones normalise no non-ASCII one, and a local IDN
+domain is found by its U-label form: the UTF-8 and mixed shapes stay under 50 ms too."""
 from __future__ import annotations
 
 import sys
@@ -19,34 +24,49 @@ import pytest
 from asspng.auth.dkim import header_signatures, signature_order
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.authchecks import _signature_priority
-from asspng.checks.message import author_addresses, author_domains
-from asspng.checks.sender import signer_covers
+from asspng.checks.message import author_addresses, read_author_domains
+from asspng.checks.sender import local_domains_of, signer_covers
 from asspng.domains.index import DomainEntry, DomainIndex
 
 LIMIT = 255 * 1024
 PSL = PublicSuffixList.load()
 
 
-def crafted(signer: str, author_suffix: str, signatures: int = 64) -> bytes:
+def crafted(signer: str, author: str, signatures: int = 64) -> bytes:
+    """64 signature fields of ``signer`` and a From: of as many distinct authors as fit in
+    255 KiB: ``author`` with ``{n}`` replaced by the author's number, or for a plain suffix
+    ``a@x{n}.<suffix>``."""
     field = (f"DKIM-Signature: v=1; a=rsa-sha256; d={signer}; s=s; h=from; bh=A; b=A\r\n"
              ).encode()
     head = field * signatures
+    shape = author if "{n}" in author else f"a@x{{n}}.{author}"
     parts, size, n = [], len(head) + 8, 0
     while True:
-        item = f"a@x{n}.{author_suffix},"
+        item = (shape.replace("{n}", str(n)) + ",").encode()
         if size + len(item) + 4 > LIMIT:
             break
         parts.append(item)
         size += len(item)
         n += 1
-    return head + b"From: " + "".join(parts).rstrip(",").encode() + b"\r\n"
+    return head + b"From: " + b"".join(parts).rstrip(b",") + b"\r\n"
 
 
+LOCAL = ("example.com", "xn--bnk-qla.sk")  # the second one: b\u00e4nk.sk
 CASES = {
     "plain organisation": ("attacker.example", "attacker.example", False),
     "s3.amazonaws.com": ("amazonaws.com", "s3.amazonaws.com", False),
     "blob.core.windows.net": ("windows.net", "blob.core.windows.net", False),
     "d=com, local subdomains": ("com", "example.com", True),
+    # ruling R36: raw UTF-8 authors, the review's shapes (``loop_cost.txt``)
+    "utf-8, one non-ASCII label": ("attacker.example", "a@\u00e4{n}.example", False),
+    "utf-8, distinct labels": ("attacker.example",
+                               "a@\u00e4{n}.\u00f6.\u00fc.\u00e9", False),
+    "utf-8, many 1-char labels": ("attacker.example", "a@\u00e4{n}" + ".\u00e4" * 40, False),
+    "utf-8, CJK labels": ("attacker.example", "a@\u4e00{n}.\u4e01.\u4e02", False),
+    "utf-8 under a local IDN with subdomains": (
+        "sk", "a@\u00e4{n}.b\u00e4nk.sk", True),
+    "mixed ASCII and UTF-8": ("example.com", "a@x{n}.example.com, b@\u00e4{n}.example.com",
+                              True),
 }
 
 
@@ -60,11 +80,11 @@ def tracing() -> bool:
 def on_the_loop(header: bytes, index: DomainIndex) -> list[int]:
     """What the HEADER prefetch and local_spoof do with the authors on the event loop."""
     services = cast(Any, SimpleNamespace(psl=PSL, domains=lambda: index))
-    domains = author_domains(author_addresses(header))
+    authors = read_author_domains(author_addresses(header))
     found = header_signatures(header)
-    # one is_local pass per transaction, shared by the ranking and local_spoof
-    local = [domain for domain in domains if index.is_local(domain)]
-    priority = _signature_priority(services, domains, local)
+    # one local pass per transaction, shared by the ranking and local_spoof
+    local = local_domains_of(index, authors.domains, authors.unnormalised)
+    priority = _signature_priority(services, authors.domains, local)
     return signature_order([(s.domain, s.selector) for s in found], priority, 5)
 
 
@@ -73,7 +93,7 @@ def test_all_on_loop_author_work_stays_under_50_ms(case: str) -> None:
     signer, suffix, subdomains = CASES[case]
     header = crafted(signer, suffix)
     assert len(header) <= LIMIT
-    index = DomainIndex([DomainEntry("example.com", subdomains)])
+    index = DomainIndex([DomainEntry(name, subdomains) for name in LOCAL])
     best = float("inf")
     for _ in range(3):
         started = time.perf_counter()

@@ -81,8 +81,9 @@ The work fails, even if every check runs, when:
 
 - Python 3.13, Debian 13 packages only (core spec 1.3). New runtime dependencies:
   `python3-spf` (pyspf 2.0.14), `python3-dkim` (dkimpy 1.1.8, which brings `python3-nacl` for
-  Ed25519), `python3-authres` (1.2.0), `python3-regex` (2024.11.6), and the data package
-  `publicsuffix`. `install.sh` and the CI package lists gain them.
+  Ed25519), `python3-authres` (1.2.0), `python3-regex` (2024.11.6), `python3-idna` (3.10,
+  IDNA 2008 for non-ASCII domain names, ruling R36), and the data package `publicsuffix`.
+  `install.sh` and the CI package lists gain them.
 - Existing engine semantics (core spec 5.1, 5.2): modes `off | block | monitor | score | test`,
   `[message, ip]` scores, `scoring.limit` 50, `scoring.warn` 35, checks run cheapest first in a
   phase, errors and timeouts are neutral (a check the proxy could not evaluate with its

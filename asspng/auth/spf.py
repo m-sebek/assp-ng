@@ -11,18 +11,31 @@ import spf  # type: ignore[import-untyped]
 from asspng.auth.results import SpfResult
 from asspng.checks.base import Unevaluated
 from asspng.checks.pool import CheckPool, PoolBusy, Ticket
+from asspng.smtp.address import AddressError, normalize_domain
 
 _RESULTS = frozenset({"pass", "fail", "softfail", "neutral", "none", "temperror", "permerror"})
 _QUERY_TIME_S = 5.0
 
 
+def _name(text: str) -> str:
+    """A domain as the core normalises it (IDNA 2008 for a non-ASCII one, review N2), or
+    lowercased when it does not normalise."""
+    name = text.strip().lower()
+    if name.isascii():
+        return name
+    try:
+        return normalize_domain(name)
+    except AddressError:
+        return name
+
+
 def spf_subject(sender: str, helo: str) -> tuple[str, str]:
     """The domain checked and the identity (``mailfrom`` or ``helo``): the sender's domain,
-    or for a null sender the HELO name."""
-    domain = sender.rpartition("@")[2].strip().lower() if "@" in sender else ""
+    or for a null sender the HELO name, a non-ASCII one as its A-labels."""
+    domain = _name(sender.rpartition("@")[2]) if "@" in sender else ""
     if domain:
         return domain, "mailfrom"
-    return helo.strip().lower(), "helo"
+    return _name(helo), "helo"
 
 
 def check_spf(ip: str, sender: str, helo: str, *, timeout_s: float) -> SpfResult:
@@ -31,7 +44,10 @@ def check_spf(ip: str, sender: str, helo: str, *, timeout_s: float) -> SpfResult
     domain, identity = spf_subject(sender, helo)
     if identity == "helo" and not domain:
         return SpfResult("none", "", "helo")
-    mail_from = sender if identity == "mailfrom" else f"postmaster@{domain}"
+    if identity == "mailfrom":  # pyspf queries the A-labels of a non-ASCII domain
+        mail_from = f"{sender.rpartition('@')[0]}@{domain}"
+    else:
+        mail_from = f"postmaster@{domain}"
     try:
         checker = cast(Any, spf).check2
         result, _explanation = checker(

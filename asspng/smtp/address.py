@@ -6,6 +6,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+import idna
+
 _BAD_DOMAIN_CHARS = frozenset(' \t\r\n\0<>@",:;()\\')
 _MAX_DOMAIN = 253
 
@@ -39,36 +41,57 @@ class Address:
 
 
 # A name that is already normalised: lower-case ASCII letters, digits and hyphens in labels
-# of 1-63 characters, no trailing dot. normalize_domain returns it unchanged (Python's IDNA
-# codec leaves ASCII labels as they are), so it skips the codec: the checks normalise up to
-# tens of thousands of author domains of one message on the event loop (ruling R35).
+# of 1-63 characters, no trailing dot. normalize_domain returns it unchanged (ASCII labels
+# are only lowercased), at once: the checks normalise up to tens of thousands of author
+# domains of one message on the event loop (ruling R35).
 _NORMALISED = re.compile(r"(?:[a-z0-9-]{1,63}\.)*[a-z0-9-]{1,63}")
+_MAX_LABEL = 63
 
 
 def normalize_domain(domain: str) -> str:
     """Lowercase, convert labels to IDNA A-labels and drop a trailing dot.
 
-    Address literals such as ``[192.0.2.1]`` are only lowercased.
+    A name with non-ASCII characters is mapped and converted with IDNA 2008 and UTS 46
+    non-transitional processing (python3-idna), as registries and MUAs do (review N2:
+    ``gro\u00dfbank`` is ``xn--grobank-2va``, not IDNA 2003's ``grossbank``); ASCII labels
+    are only lowercased (an underscore or an ``xn--`` label as written is kept). Address
+    literals such as ``[192.0.2.1]`` are only lowercased.
     """
     if len(domain) <= _MAX_DOMAIN and _NORMALISED.fullmatch(domain):
         return domain
-    domain = domain.lower()
-    if domain.startswith("["):
-        if not domain.endswith("]") or len(domain) < 3:
-            raise AddressError("malformed address literal")
-        return domain
+    if domain.isascii():
+        domain = domain.lower()
+        if domain.startswith("["):
+            if not domain.endswith("]") or len(domain) < 3:
+                raise AddressError("malformed address literal")
+            return domain
+    elif domain.startswith("["):
+        raise AddressError("malformed address literal")
     if domain.endswith("."):
         domain = domain[:-1]
     if not domain:
         return ""
-    try:
-        labels = [label.encode("idna").decode("ascii") for label in domain.split(".")]
-    except UnicodeError as exc:
-        raise AddressError("invalid domain label") from exc
+    labels = domain.split(".") if domain.isascii() else _idna_labels(domain)
+    if any(len(label) > _MAX_LABEL for label in labels):
+        raise AddressError("invalid domain label")
     result = ".".join(labels)
     if any(not label for label in labels) or len(result) > _MAX_DOMAIN:
         raise AddressError("invalid domain")
     return result
+
+
+def _idna_labels(domain: str) -> list[str]:
+    """The labels of a non-ASCII name as A-labels: the UTS 46 mapping (non-transitional,
+    without the STD3 rules, so ASCII stays as DNS allows it) of the whole name, then IDNA
+    2008 for each non-ASCII label."""
+    try:
+        mapped = idna.uts46_remap(domain, std3_rules=False, transitional=False)
+        if mapped.endswith("."):
+            mapped = mapped[:-1]
+        return [label if label.isascii() else idna.alabel(label).decode("ascii")
+                for label in mapped.split(".")]
+    except UnicodeError as exc:  # idna.IDNAError is one
+        raise AddressError("invalid domain label") from exc
 
 
 def split_path(text: str) -> tuple[str, str]:

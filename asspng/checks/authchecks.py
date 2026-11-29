@@ -21,7 +21,12 @@ from asspng.checks.base import (
     wait_budget,
 )
 from asspng.checks.lookups import Lookups
-from asspng.checks.message import authors_domains, header_block
+from asspng.checks.message import (
+    MAX_AUTHOR_DOMAINS,
+    authors_domains,
+    header_block,
+    transaction_author_domains,
+)
 from asspng.checks.pool import Ticket
 from asspng.checks.relay import admission_net, ip_for
 from asspng.checks.sender import local_sender_domains
@@ -384,10 +389,6 @@ class _LookupsDns:
         return answer
 
 
-# More distinct author domains than this are not looked up one by one (each costs up to two
-# DNS queries): RFC 7489 6.6.1 lets a receiver reject a message with several authors, and
-# such a message fails with the reject policy (ruling R34; legitimate mail has one author).
-MAX_AUTHOR_DOMAINS = 10
 _STRICTNESS = {"reject": 3, "quarantine": 2, "none": 1, "": 0}
 R_TOO_MANY_AUTHORS = Reply.of(550, "5.7.1 DMARC: too many author domains")
 
@@ -399,7 +400,8 @@ class DmarcCheck:
     author domains (several addresses in ``From:``, several ``From:`` fields; RFC 7489
     6.6.1, DMARCbis) each is evaluated: DMARC passes only when every one passes, and the
     failing domain with the strictest published policy (reject, quarantine, none) decides.
-    More than ``MAX_AUTHOR_DOMAINS`` fail with the reject policy; no author at all is
+    More than ``MAX_AUTHOR_DOMAINS`` distinct raw domains (counted before any IDNA work,
+    ruling R36) fail with the reject policy; no author at all is
     ``permerror``. ``dmarc.action`` says what a failure leads to: ``score`` adds the score
     of the published policy; ``policy`` follows it (``reject`` refuses the message,
     ``quarantine`` marks it). It fails only on evidence: with ``spf`` or ``dkim`` not
@@ -425,9 +427,9 @@ class DmarcCheck:
         dns = ctx.services.dns
         number = txn.number
 
-        domains = authors_domains(txn)  # on the event loop (ruling R34)
-        if len(domains) <= MAX_AUTHOR_DOMAINS:
-            for domain in domains:  # start the author queries now; the evaluation reuses them
+        found = transaction_author_domains(txn)  # on the event loop (ruling R34)
+        if not found.too_many:
+            for domain in found.domains:  # start the author queries now; the evaluation reuses them
                 name = f"_dmarc.{domain}"
                 lookups.start_dns(f"t{number}:dns:TXT:{name}", dns, name, "TXT")
 
@@ -440,11 +442,12 @@ class DmarcCheck:
         budget_s = wait_budget(cast(int, ctx.setting("checks.dmarc.timeout_ms")) / 1000)
         started = time.monotonic()
         deadline = asyncio.get_running_loop().time() + budget_s
-        domains = authors_domains(txn)
-        if not domains:
-            outcome = DmarcResult("permerror", "", "")
-        elif len(domains) > MAX_AUTHOR_DOMAINS:
+        found = transaction_author_domains(txn)
+        domains = found.domains
+        if found.too_many:
             outcome = DmarcResult("fail", "", "reject")
+        elif not domains:
+            outcome = DmarcResult("permerror", "", "")
         else:
             dns = _LookupsDns(ctx.lookups, ctx.services.dns, txn.number)
             psl, spf, dkim = ctx.services.psl, txn.auth.spf, txn.auth.dkim

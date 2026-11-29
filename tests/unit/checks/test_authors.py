@@ -23,6 +23,7 @@ from asspng.checks.message import (
     authors,
     from_addresses,
     parse_message,
+    read_author_domains,
 )
 
 ORDINARY = (b"Received: from a (a [1.2.3.4]) by mx.example.com; Thu, 19 Nov 2026\r\n"
@@ -182,3 +183,55 @@ def _timed(header: bytes) -> float:
     started = time.perf_counter()
     author_domains(author_addresses(header))
     return time.perf_counter() - started
+
+
+class CodecCalls:
+    """Counts the normalisations of non-ASCII names (the IDNA work on the event loop)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from asspng.checks import message
+        self.names: list[str] = []
+        real = message.normalize_domain
+
+        def counting(name: str) -> str:
+            if not name.isascii():
+                self.names.append(name)
+            return real(name)
+        monkeypatch.setattr(message, "normalize_domain", counting)
+
+
+def test_raw_author_domains_are_deduplicated_before_any_idna_work(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R36 (review C1(a)): 15 000 copies of one raw UTF-8 author domain, in mixed
+    ASCII case, cost one normalisation."""
+    calls = CodecCalls(monkeypatch)
+    addresses = [f"a{n}@Bänk.{'EXAMPLE' if n % 2 else 'example'}" for n in range(15000)]
+    found = read_author_domains(addresses)
+    assert found.domains == ("xn--bnk-qla.example",) and found.count == 1
+    assert not found.too_many and found.unnormalised == ()
+    assert len(calls.names) == 1
+
+
+def test_more_than_ten_raw_author_domains_normalise_no_non_ascii_one(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ">10 author domains" rule counts the distinct raw domains, before IDNA: such a
+    message fails DMARC with the reject policy without queries, so its non-ASCII domains
+    are never normalised (at most ten per message are); the ASCII ones still are (no
+    codec)."""
+    calls = CodecCalls(monkeypatch)
+    addresses = ["x@bank.example"] + [f"a@ä{n}.ö.ü.é" for n in range(15000)]
+    found = read_author_domains(addresses)
+    assert found.count == 15001 and found.too_many
+    assert found.domains == ("bank.example",)
+    assert len(found.unnormalised) == 15000 and found.unnormalised[0] == "ä0.ö.ü.é"
+    assert calls.names == []
+    ten = [f"a@ä{n}.example" for n in range(10)]
+    found = read_author_domains(ten)
+    assert found.count == 10 and not found.too_many and len(found.domains) == 10
+    assert len(calls.names) == 10
+    assert author_domains(ten) == found.domains
+
+
+def test_literals_and_invalid_ascii_names_do_not_count() -> None:
+    found = read_author_domains(["a@[192.0.2.1]", "b@x..example", "c@", "d", "e@ok.example"])
+    assert (found.domains, found.count) == (("ok.example",), 1)

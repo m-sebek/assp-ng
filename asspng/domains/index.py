@@ -13,6 +13,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import idna
+
 from asspng.smtp.address import AddressError, normalize_domain
 
 log = logging.getLogger(__name__)
@@ -37,10 +39,22 @@ def _is_storable(domain: str) -> bool:
     return "[" not in domain and "]" not in domain
 
 
+def _u_form(domain: str) -> str | None:
+    """The U-label form of a normalised name with an ``xn--`` label (IDNA 2008), or None."""
+    if "xn--" not in domain:
+        return None
+    try:
+        return idna.decode(domain)
+    except UnicodeError:  # an A-label that does not decode: no U-label form
+        return None
+
+
 class DomainIndex:
     """Set-based lookup of local domains.
 
-    ``len()`` counts the valid entries held, including disabled ones.
+    ``len()`` counts the valid entries held, including disabled ones. An IDN entry is held
+    in both forms, its A-labels and its U-labels (ruling R36): a raw UTF-8 author (RFC 6532)
+    is found without an IDNA call on the event loop.
     """
 
     def __init__(self, entries: Iterable[DomainEntry], available: bool = True) -> None:
@@ -48,6 +62,7 @@ class DomainIndex:
         self._count = 0
         self._exact: set[str] = set()
         self._with_subdomains: set[str] = set()
+        self._a_form: dict[str, str] = {}  # a U-label form -> its normalised name
         for entry in entries:
             try:
                 domain = normalize_domain(entry.domain)
@@ -60,9 +75,14 @@ class DomainIndex:
             self._count += 1
             if not entry.enabled:
                 continue
-            self._exact.add(domain)
+            forms = [domain]
+            u_form = _u_form(domain)
+            if u_form is not None and u_form != domain:
+                self._a_form[u_form] = domain
+                forms.append(u_form)
+            self._exact.update(forms)
             if entry.include_subdomains and not domain.startswith("["):
-                self._with_subdomains.add(domain)
+                self._with_subdomains.update(forms)
 
     @classmethod
     def unavailable(cls) -> "DomainIndex":
@@ -74,23 +94,59 @@ class DomainIndex:
     def is_local(self, domain: str) -> bool:
         if domain == "":
             return True
+        return self.local_name(domain) is not None
+
+    def holds(self, name: str) -> bool:
+        """Whether a name already normalised (``normalize_domain``) is local."""
+        return self._match(name) is not None
+
+    def local_name(self, domain: str, codec: bool = True) -> str | None:
+        """The normalised name of ``domain`` when it is local, else None. A non-ASCII name
+        is first looked up by its U-label form (lowercased, no IDNA call); when that does
+        not find it, it is normalised (IDNA 2008), unless ``codec`` is False: then it is not
+        found (a spelling the index does not hold, as NFD). Below a local name served with
+        its subdomains, a non-ASCII prefix needs the codec; without it the local name
+        itself is given."""
+        if domain.isascii():
+            try:
+                name = normalize_domain(domain)
+            except AddressError:
+                return None
+            return name if name and self._match(name) is not None else None
+        raw = domain.lower()
+        if raw.endswith("."):
+            raw = raw[:-1]
+        found = self._match(raw)
+        if found is not None and found in self._a_form:
+            prefix = raw[:len(raw) - len(found)]  # "" or "labels."
+            if not prefix:
+                return self._a_form[found]
+            if prefix.isascii() and all(0 < len(x) <= 63 for x in prefix[:-1].split(".")):
+                return prefix + self._a_form[found]
+            if not codec:
+                return self._a_form[found]
+        if not codec:
+            return None
         try:
             name = normalize_domain(domain)
         except AddressError:
-            return False
-        if name == "":
-            return False
+            return None
+        return name if name and self._match(name) is not None else None
+
+    def _match(self, name: str) -> str | None:
+        """The entry ``name`` falls under: itself, or the parent served with its
+        subdomains (either form), or None."""
         if name in self._exact:
-            return True
+            return name
         if name.startswith("[") or not self._with_subdomains:
-            return False
+            return None
         # Walk the parents: a.b.example.com -> b.example.com -> example.com -> com
         dot = name.find(".")
         while dot != -1:
             if name[dot + 1:] in self._with_subdomains:
-                return True
+                return name[dot + 1:]
             dot = name.find(".", dot + 1)
-        return False
+        return None
 
 
 def save_snapshot(path: Path, entries: Sequence[DomainEntry]) -> None:

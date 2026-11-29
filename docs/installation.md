@@ -33,7 +33,8 @@ It is safe to run again. It:
 
 1. installs the runtime packages (`python3-dnspython`, `python3-redis`, `python3-pymysql`,
    `python3-sqlalchemy`, `python3-alembic`, `python3-systemd`, `python3-cryptography`,
-   `python3-tomlkit`);
+   `python3-tomlkit`, and for the v1 checks `python3-spf`, `python3-dkim`, `python3-authres`,
+   `python3-regex`, `python3-nacl`, `python3-idna` and the data package `publicsuffix`);
 2. creates the `assp-ng` system user and group;
 3. creates `/etc/assp-ng` (`root:assp-ng`, mode 0750) with `domain.d/`, `user.d/` and `tls/`;
 4. copies the code to `/opt/assp-ng` and installs the `/usr/local/bin/assp-ng` command;

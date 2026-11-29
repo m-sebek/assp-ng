@@ -69,14 +69,25 @@ async def test_a_spoof_with_more_authors_is_rejected_by_the_strictest_policy(
     assert record.extra["dmarc"] == "fail(reject)"
 
 
+IDN_BANKS = {
+    "b\u00e4nk": ("b\u00e4nk.example.net", "xn--bnk-qla.example.net"),
+    # review N2: IDNA 2003 read it as grossbank.example.net, a domain anyone can register
+    "gro\u00dfbank": ("gro\u00dfbank.example.net", "xn--grobank-2va.example.net"),
+}
+
+
+@pytest.mark.parametrize("bank", list(IDN_BANKS))
 @pytest.mark.parametrize("form", ["a-label", "utf-8"])
 async def test_an_idn_authors_policy_applies_in_both_forms(
-        start: Start, etc_dir: Path, fake_clock: FakeClock, form: str) -> None:  # noqa: F811
+        start: Start, etc_dir: Path, fake_clock: FakeClock, form: str,  # noqa: F811
+        bank: str) -> None:
     """Review I1 (probe ``test_idn_author``): a p=reject IDN domain named in raw UTF-8
-    (RFC 6532) got 250 with dmarc=permerror(); its A-label form 550. Now both are 550."""
+    (RFC 6532) got 250 with dmarc=permerror(); its A-label form 550. Now both are 550.
+    Review N2 (probe ``test_idna2003_vs_2008``): the raw UTF-8 ``gro\u00dfbank`` got 250
+    ``dmarc=none()``, DMARC having asked ``_dmarc.grossbank``; IDNA 2008 (UTS 46,
+    non-transitional) gives the registered ``xn--grobank-2va``."""
     layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
-    uname = "b\u00e4nk.example.net"
-    aname = uname.encode("idna").decode("ascii")
+    uname, aname = IDN_BANKS[bank]
     dns = FakeDns({**records(), (aname, "TXT"): ["v=spf1 ip4:1.2.3.4 -all"],
                    (f"_dmarc.{aname}", "TXT"): ["v=DMARC1; p=reject"]})
     proxy = await start(OTHER_PEER, dns=dns)

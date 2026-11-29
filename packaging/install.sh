@@ -27,7 +27,8 @@ fi
 echo "==> Installing Debian packages"
 apt-get install -y python3 python3-dnspython python3-redis python3-pymysql \
     python3-sqlalchemy python3-alembic python3-systemd python3-cryptography python3-tomlkit \
-    python3-spf python3-dkim python3-authres python3-regex python3-nacl publicsuffix
+    python3-spf python3-dkim python3-authres python3-regex python3-nacl python3-idna \
+    publicsuffix
 
 echo "==> Creating the assp-ng system user and group"
 if ! getent group assp-ng > /dev/null; then

@@ -168,3 +168,12 @@ def test_parse_signatures_reads_the_same_fields() -> None:
     found = ours.parse_signatures(message + b"\r\nbody\r\n", timeout_s=1.0)
     assert found is not None and len(found.fields) == MAX_SIGNATURE_FIELDS
     assert found.tags == [(s.domain, s.selector) for s in header_signatures(message)]
+
+
+def test_a_non_ascii_signer_is_read_as_its_idna_2008_a_labels() -> None:
+    """Review N2: a raw UTF-8 ``d=`` (RFC 8616) is the name the core normalises it to, so the
+    ranking and DMARC compare it with the authors' A-labels."""
+    from asspng.auth.dkim import header_signatures
+    header = ("DKIM-Signature: v=1; a=rsa-sha256; d=gro\u00dfbank.example; s=s; h=from; "
+              "bh=A; b=A\r\nFrom: a@example.com\r\n").encode()
+    assert [s.domain for s in header_signatures(header)] == ["xn--grobank-2va.example"]
