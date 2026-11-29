@@ -5,14 +5,29 @@ Neither check puts message content into a reason; the subject is only hashed.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import logging
+import time
 from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, check_budget
+from asspng.checks.base import (
+    NEUTRAL,
+    CheckContext,
+    CheckResult,
+    Phase,
+    Unevaluated,
+    check_budget,
+    wait_budget,
+)
 from asspng.checks.message import header_block, normalize_subject, parsed
 from asspng.checks.regexfile import LOOP_SEARCH_S
 from asspng.checks.relay import net_for, received_by, received_values
+from asspng.net.looplag import late
 from asspng.smtp.replies import Reply
+from asspng.state.base import StateError
+
+_log = logging.getLogger(__name__)
 
 R_LOOP = Reply.of(554, "5.4.6 Routing loop detected")
 _MAX_TOTAL = 100  # RFC 5321 6.3: more Received fields than this is a loop
@@ -27,7 +42,13 @@ class SameSubjectCheck:
     ``same_subject.interval`` mark the subject for ``same_subject.expiry``; every message
     with a marked subject is a hit. Its IP score goes to ``net_for``: for relayed mail the
     originating network, and none when that is unknown (the message still counts). A
-    transaction that an earlier check already makes a 451 (ruling R34) is not counted."""
+    transaction that an earlier check already makes a 451 (ruling R34) is not counted.
+
+    The state calls end a margin before the engine's budget (review N5): a slow or failed
+    state store is neutral, logged and counted (``same_subject_state``), never "not
+    evaluated": the store's trouble is no evidence about the message, and the engine's
+    timeout would answer every message 451. A wait for the store that ended LATE (ruling
+    R36: the event loop's lateness) is not evaluated."""
 
     name = "same_subject"
     phases = frozenset({Phase.HEADER})
@@ -39,7 +60,10 @@ class SameSubjectCheck:
             # the message is answered 451 and retried: counting it would count it once per
             # attempt (review N6); it runs after SPF, DKIM and DMARC in HEADER
             return NEUTRAL
-        message = await parsed(ctx, check_budget(ctx, self.name))
+        budget_s = check_budget(ctx, self.name)
+        started = time.monotonic()
+        deadline = started + wait_budget(budget_s)
+        message = await parsed(ctx, budget_s)
         key = normalize_subject(message.subject)
         if not key:
             return NEUTRAL
@@ -53,16 +77,35 @@ class SameSubjectCheck:
                 or skip.matches_any(names, timeout_s=LOOP_SEARCH_S)):
             return NEUTRAL
         digest = hashlib.sha256(key.encode("utf-8", "replace")).hexdigest()
-        mark_key = f"ssmark:{digest}"
-        expiry = _seconds(ctx, "same_subject.expiry")
-        if await ctx.state.get_hash(mark_key):
-            await _mark(ctx, mark_key, expiry)  # refresh; a marked subject is not counted
-            return _hit(ctx, "same subject marked as repeated")
-        count = await ctx.state.incr_window(f"ss:{digest}", _seconds(ctx, "same_subject.interval"))
-        if count > int(cast(int, ctx.config.get("same_subject.limit"))):
-            await _mark(ctx, mark_key, expiry)
-            return _hit(ctx, f"same subject seen {count} times")
+        try:
+            async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                return await _count(ctx, digest)
+        except TimeoutError:
+            if late(started, deadline):
+                raise Unevaluated("the wait for the state store ended late",
+                                  self.maillog_field) from None
+            what = "did not answer in time"
+        except StateError as exc:  # the type only: never a key
+            what = f"failed: {type(exc).__name__}"
+        _log.info("s=%s check same_subject: the state store %s; neutral",
+                  ctx.session.session_id, what)
+        if ctx.services is not None:
+            ctx.services.health("same_subject_state")
         return NEUTRAL
+
+
+async def _count(ctx: CheckContext, digest: str) -> CheckResult:
+    """Count the subject ``digest`` and mark it past the limit (the state calls)."""
+    mark_key = f"ssmark:{digest}"
+    expiry = _seconds(ctx, "same_subject.expiry")
+    if await ctx.state.get_hash(mark_key):
+        await _mark(ctx, mark_key, expiry)  # refresh; a marked subject is not counted
+        return _hit(ctx, "same subject marked as repeated")
+    count = await ctx.state.incr_window(f"ss:{digest}", _seconds(ctx, "same_subject.interval"))
+    if count > int(cast(int, ctx.config.get("same_subject.limit"))):
+        await _mark(ctx, mark_key, expiry)
+        return _hit(ctx, f"same subject seen {count} times")
+    return NEUTRAL
 
 
 def _hit(ctx: CheckContext, reason: str) -> CheckResult:

@@ -2,20 +2,24 @@
 """SameSubject and mail loop checks."""
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import hashlib
+import logging
 import time
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from asspng.checks.base import Phase
+from asspng.checks.base import NEUTRAL, Phase, Unevaluated, check_budget
 from asspng.checks.content import MailLoopCheck, SameSubjectCheck
 from asspng.checks.message import ParsedMessage, normalize_subject
 from asspng.checks.penalty_box import PenaltyBox
 from asspng.checks.regexfile import RegexFile, RegexLibrary
 from asspng.checks.registry import default_checks
 from asspng.smtp.replies import Reply
+from asspng.state.base import StateError
 from tests.conftest import FakeClock
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
 
@@ -244,3 +248,70 @@ async def test_same_subject_sees_a_subject_with_blanks_before_its_colon(
         e.txn.parsed = parse_message(io.BytesIO(raw), 1000)
         results.append(await SameSubjectCheck().run(e.ctx, Phase.HEADER))
     assert [r.hit for r in results] == [False] * 5 + [True]
+
+
+# --- review N5: the state store is not sender evidence ------------------------------------
+
+
+class SlowStore:
+    """A state store double whose calls take ``delay_s`` each, or raise ``StateError``."""
+
+    def __init__(self, delay_s: float = 0.0, fail: bool = False) -> None:
+        self.delay_s = delay_s
+        self.fail = fail
+        self.calls: list[str] = []
+
+    async def _call(self, op: str) -> None:
+        self.calls.append(op)
+        await asyncio.sleep(self.delay_s)
+        if self.fail:
+            raise StateError(f"redis {op} failed: ConnectionError")
+
+    async def get_hash(self, key: str) -> dict[str, str]:
+        await self._call("get_hash")
+        return {}
+
+    async def incr_window(self, key: str, window_s: int) -> int:
+        await self._call("incr_window")
+        return 1
+
+
+@pytest.mark.parametrize("store", ["slow", "failed"])
+async def test_a_slow_or_failed_store_is_neutral_never_unevaluated(
+        etc_dir: Path, fake_clock: FakeClock, store: str,
+        caplog: pytest.LogCaptureFixture) -> None:
+    """Two state calls of 600 ms each (under ``redis.op_timeout_ms``, so the store neither
+    fails nor degrades) ran past the 1 s budget: the engine ended the check, which since
+    R35 is not evaluated, a 451 for all mail. The check bounds its state calls itself, a
+    margin before the engine's budget: a slow or failed store is neutral, logged and
+    counted."""
+    e = env(etc_dir, fake_clock)
+    double = SlowStore(0.6) if store == "slow" else SlowStore(fail=True)
+    e.ctx.state = cast(Any, double)
+    events: list[str] = []
+    assert e.ctx.services is not None
+    e.ctx.services = dataclasses.replace(e.ctx.services, health=events.append)
+    message(e, "Special offer 1")
+    budget_s = check_budget(e.ctx, "same_subject")
+    with caplog.at_level(logging.INFO, logger="asspng.checks.content"):
+        result = await asyncio.wait_for(SameSubjectCheck().run(e.ctx, Phase.HEADER), budget_s)
+    assert result == NEUTRAL
+    assert events == ["same_subject_state"]
+    assert any("state store" in r.getMessage() for r in caplog.records)
+
+
+async def test_a_state_wait_that_ended_late_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Ruling R36: the check's own wait for the store ended LATE (an event-loop stall
+    covered it): the proxy's lateness, not the store's, so not evaluated."""
+    from asspng.net import looplag
+    saved, looplag.LOOP_LAG = looplag.LOOP_LAG, looplag.LoopLag()
+    try:
+        e = env(etc_dir, fake_clock)
+        e.ctx.state = cast(Any, SlowStore(5.0))
+        message(e, "Special offer 1")
+        asyncio.get_running_loop().call_later(0.5, time.sleep, 0.8)  # across the deadline
+        with pytest.raises(Unevaluated, match="late"):
+            await SameSubjectCheck().run(e.ctx, Phase.HEADER)
+    finally:
+        looplag.LOOP_LAG = saved
