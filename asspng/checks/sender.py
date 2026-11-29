@@ -171,7 +171,7 @@ class LocalSpoofCheck:
     ``From:`` addresses come from the header block on the event loop (``message.authors``;
     any author counts), and a missing SPF or DKIM result is not neutral unless that check
     positively did not run (off, exempt, SPF without an originating address: ruling R35,
-    lateness is never evidence): the check is then not evaluated (the message is
+    a missing result is never neutral): the check is then not evaluated (the message is
     tempfailed in block or score mode), unless a definitive hit or an authenticating pass
     decides."""
 
@@ -215,7 +215,7 @@ class LocalSpoofCheck:
                 and spf.result in ("pass", "temperror")):
             return "ok"
         # a missing result is not evaluated unless its check positively did not run (off,
-        # exempt, no originating address: ruling R35, lateness is never evidence)
+        # exempt, no originating address: ruling R35, a missing result is never neutral)
         if dkim is None:
             return "ok" if "dkim" in txn.skipped else "unevaluated"
         if not is_envelope:

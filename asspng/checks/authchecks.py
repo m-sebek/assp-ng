@@ -472,7 +472,7 @@ class DmarcCheck:
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
         # a missing result is not evaluated unless its check positively did not run
-        # (ruling R35: lateness is never evidence)
+        # (ruling R35: a missing result is never neutral)
         missing = [name for name in ("spf", "dkim")
                    if getattr(txn.auth, name) is None and name not in txn.skipped]
         if outcome.result == "temperror" and outcome.policy and missing:

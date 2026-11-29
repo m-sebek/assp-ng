@@ -293,13 +293,15 @@ with a CPU-bound process (a 50 MiB base64 attachment: 1.6 s and 2.9 s). The key 
 at most a quarter of the budget (they end with the core resolver's `timeouts.dns`, 3 s), so
 the worker keeps at least 11.15 s, 2.0 times the shared-CPU case. The reviewer's forged CPU
 route takes 0.32 s on a shared CPU (R33). What is guaranteed for the DKIM evidence (rulings
-R34, R35): a job that its own network's or others' load keeps from its time, a key lookup of a
-local or aligned signature still pending when the keys budget ends (the resolver ends every
-query within `timeouts.dns`, so only our lateness leaves one pending; with a lowered DKIM
-budget whose key share is below `timeouts.dns` it stays `temperror`), the worker's deadline
-cutting such a signature (also at its key probe: never a reported `temperror`), and the
-engine ending its wait for the check (a stalled event loop) all make DKIM not evaluated, and
-the message tempfailed in block or score mode. What is not: an attacker-chosen body of a
+R34-R36): a job that its own network's or others' load keeps from its time, a key lookup of a
+local or aligned signature that ended LATE (ruling R36, 5.2: the resolver's lifetime expired
+100 ms or more after its deadline or over 100 ms of event-loop stall, or the keys budget did),
+the worker's deadline cutting such a signature (also at its key probe: never a reported
+`temperror`), and the engine ending its wait for the check (a stalled event loop) all make
+DKIM not evaluated, and the message tempfailed in block or score mode. A key lookup that
+ended with an error, or is still pending when the keys budget ends, on an on-time loop is DNS
+trouble: that signature is `temperror`, whatever its rank and `timeouts.dns` (R35's guard on
+`timeouts.dns` is gone); a LATE key of a rank-2 signature is `temperror` too. What is not: an attacker-chosen body of a
 sender's own valid signature, or a replay of genuine signatures, may take longer than the
 budget on a host short of CPU; that message is then tempfailed (10). DMARC and `local_spoof`
 run after DKIM, so their own budgets start once its result is in.
@@ -308,11 +310,18 @@ run after DKIM, so their own budgets start once its result is in.
 
 In-house, following RFC 7489:
 
-- **Author domains (rulings R34, R35):** the domains of every address in every `From`
+- **Author domains (rulings R34-R36):** the domains of every address in every `From`
   field, read by one bounded reader on the event loop over the buffered header block (never
   from the pooled parse). The field name may be followed by blanks before the colon (`From :`,
   RFC 5322 4.5.3 obs-from, which Postfix and MUAs read as `From:`), and the values are read as
-  UTF-8 (RFC 6532), so a raw UTF-8 author domain normalises to its A-label. One extraction
+  UTF-8 (RFC 6532), so a raw UTF-8 author domain normalises to its A-label, with IDNA 2008
+  and UTS 46 non-transitional processing (`python3-idna`, ruling R36, as registries and MUAs
+  do: `großbank` is `xn--grobank-2va`, not IDNA 2003's `grossbank`, a name anyone could
+  register; the same for the local domains, DKIM `d=`, DMARC and the SPF subject). The raw
+  domains are deduplicated (ASCII-lowercased) before any IDNA work, and the "more than 10"
+  rule below counts them: such a message normalises no non-ASCII author (at most ten IDNA
+  calls per message), and the local domain index, which holds both forms of an IDN entry,
+  finds a local one by its U-label. One extraction
   function serves the reader and the parse: up to 4 KiB of `From` values (and 64 fields) are
   parsed as address lists; longer values, and lists that do not parse, are scanned for
   `local@domain` candidates (the local part may be quoted or empty, the domain non-ASCII), and
@@ -322,7 +331,7 @@ In-house, following RFC 7489:
   next to a raw one.
   With several distinct author domains (RFC 7489 6.6.1, DMARCbis) each is evaluated: DMARC
   passes only when every author domain passes, and the failing domain with the strictest
-  published policy (`reject` > `quarantine` > `none`) decides. More than 10 distinct author
+  published policy (`reject` > `quarantine` > `none`) decides. More than 10 distinct raw author
   domains fail with the `reject` policy without a query (RFC 7489 6.6.1 allows rejecting such
   messages; each domain costs up to two queries). No author domain at all gives `permerror`
   and no policy (v1 has no equivalent; the score is that of `none`; 10).
@@ -423,7 +432,9 @@ prefixes removed, lower case, runs of digits replaced by `#`, whitespace collaps
 matching `/etc/assp-ng/regex/same-subject-skip.txt` (v1's `SameSubjectSkipRe`: delivery
 failures, newsletters, `List-Unsubscribe`) are skipped; that file is matched against the
 subject and the header field names. Empty subjects are skipped. A message counts once,
-whatever its number of recipients. State in the state store. The v1 counting is kept as is;
+whatever its number of recipients. State in the state store; its calls end a margin before the
+check's budget, and a slow or failed store is neutral, logged and counted `same_subject_state`
+(review N5: a slow Redis must not answer every message 451). The v1 counting is kept as is;
 its known risk is in 10.
 
 **`mail_loop`**: the message carries at least `mail_loop.max_own` (10) `Received` fields that
@@ -592,19 +603,43 @@ evaluated; a regex job that could not start (a full pool, no thread in time), or
 deadline cut a rule file after it waited for its thread or started (behind the parse it waited
 for) with less than one rule file's budget left. A regex file that reaches its own deadline
 (`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent.
-**Lateness is never evidence (ruling R35):** when the engine ends its wait for a check (its
-budget; a stalled event loop) or the check pool is full, the check is not evaluated (with its
-maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result as not evaluated
-unless that check positively did not run (off, exempt, SPF without an originating address:
-the engine records them), never as neutral. Never "unevaluated": any DNS outcome (SERVFAIL,
-NXDOMAIN, a lookup timeout within the resolver's lifetime: per-signature
+**The proxy's lateness at the end of DATA (rulings R35, R36).** When the engine ends its wait
+for a check (its budget; a stalled event loop) or the check pool is full, the check is not
+evaluated (with its maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result
+as not evaluated unless that check positively did not run (off, exempt, SPF without an
+originating address: the engine records them), never as neutral. An outcome decided by a
+timer is lateness-aware (ruling R36): a process-wide monitor runs a heartbeat on the event
+loop every 50 ms and records each stall (the heartbeat ran more than 50 ms late) in a ring of
+the last 256; a stall of 250 ms or more logs one warning and counts as `loop_stall` in the
+health counters. An outcome is LATE when its timer fired 100 ms or more after its deadline,
+or its window held 100 ms or more of stall: after a stall the resolver's lifetime timer runs
+before the wakeup of an answer that had arrived, and a delivered answer read as a DNS
+timeout (R35 review C1: a forged `p=reject` or local sender delivered as `temperror`). The
+core resolver gives such an expiry the status `late`, never `error`. At the end of DATA a
+LATE outcome is not evaluated: the key lookup of a DKIM signature of rank 0 or 1, any `_dmarc`
+lookup (any author, any policy), and the own wait of SPF, DKIM's keys budget, DMARC,
+`sender_domain`, `dnsbl`, `rwl`, the originating address's PTR (relayed mail) and
+`same_subject`'s state calls; a LATE key of rank 2 stays `temperror`. Never "unevaluated": a
+DNS outcome on an on-time loop (SERVFAIL, NXDOMAIN, a timeout: per-signature
 `temperror`/`permerror`, SPF `temperror`, DMARC `temperror`, including a `_dmarc` answer later
-than DMARC's own wait), a check that is off or exempt, DKIM without signatures, and the mail
-loop, which reads the `Received` fields from the header block on the event loop. Every on-loop
-step over a message's authors is linear (ruling R35, review C1(a): a DKIM ranking quadratic in
-the authors stalled the loop 2.5-6 s): for the review's worst 255 KiB headers (64 signatures,
-10 000 authors under a signer with public suffixes below it) the reader, the ranking and the
-local-domain pass take 24-38 ms together.
+than DMARC's own wait), a slow or failed state store (`same_subject` is then neutral, logged
+and counted `same_subject_state`: review N5), a check that is off or exempt, DKIM without
+signatures, and the mail loop, which reads the `Received` fields from the header block on the
+event loop. Not lateness-aware (their timeouts read as DNS trouble): the PTR resolver's own
+timeout and pyspf's DNS queries in its thread; a stall of less than 100 ms over a timer is not
+LATE. **Before DATA (decision 1)** the engine's timeout of a check (CONNECT to RCPT:
+greylisting and its RWL lookup, `helo_forged`, the rate limits) is logged and counted as
+unevaluated, but the check decides as without it: a stalled loop can still let a message pass
+greylisting, `helo_forged` or a rate limit, as before R35. No pre-DATA result feeds DMARC or
+`local_spoof` (SPF and the sender domain's lookups start there as prefetches; their end-of-DATA
+waits are lateness-aware). Every on-loop step over a message's authors is linear and its IDNA
+work bounded (rulings R35, R36; review C1(a): a DKIM ranking quadratic in the authors stalled
+the loop 2.5-6 s, and the IDNA codec over 15 000 raw UTF-8 authors 0.27-0.6 s): for the worst
+255 KiB headers measured (64 signatures and 8 500-15 000 authors: ASCII under a signer with
+public suffixes below it or `d=com` against a local domain with its subdomains; raw UTF-8
+with one non-ASCII label, distinct labels, 40 one-character labels or CJK labels, under a
+local IDN with its subdomains; ASCII and UTF-8 mixed) the reader, the ranking and the
+local-domain pass take 18-42 ms together.
 
 A check is *affected* when its mode for the recipient is `block` or `score` and its own result,
 or an input it needs (DMARC: DKIM, SPF; `local_spoof`: SPF, DKIM; the content checks: the
@@ -832,17 +867,25 @@ the check is neutral.
   share) a legitimate message can miss its deadline: it is answered 451 and delivered when its
   sender retries, not lost and not let through. A network is an IPv4 address (by
   `network.ipv4_prefix`) or an IPv6 /48 (by `checks.admission.ipv6_prefix`, ruling R35). The
-  measured cost (R35 report, production sizes, pyspf ending each hanging job after its 4.8 s):
+  measured cost (R36 report, production sizes, pyspf ending each hanging job after its 4.8 s):
   for the SPF lane, eight networks with four idle sessions each (one `MAIL` whose SPF hangs)
-  hold the 32 threads, and 32 more networks with one such session each wait ahead of a later
-  network's job; then that job gets no thread within its window: 40 IPv4 addresses or 40 /48s
-  and 64 sessions, repeated every 4.8 s (with 31 more the legitimate message still gets 250,
-  after 4.6 s). One /48 alone holds one share (64 sessions of one /48: 250). For the DKIM
-  workers it is `checks.dkim.processes` networks (4) keeping them busy with work they can force
-  (a valid signature of their own over a large body: 1.6-5.5 s per 50 MiB message with two
-  variants), for the parse and regex jobs `pool.threads / checks.pool.per_network` networks
-  (4). A provider whose outgoing servers share one /48 shares one share; an admin can raise
-  `checks.admission.ipv6_prefix`. A sender that retries from another network, or after the load
+  hold the 32 threads; a later network's job then gets its thread about 4.6 s after its
+  `MAIL`, which leaves pyspf about 0.35 s before the result is due. A legitimate evaluation
+  that takes longer (0.5 s: an uncached include chain) is then answered 451; an instant one
+  still gets 250, after 4.6 s; with seven such networks a free thread remains (250 for both).
+  So the cost for real SPF times is eight networks and 32 sessions, repeated every 4.8 s (R35
+  counted 40 networks and 64 sessions with an instant legitimate evaluation). One /48 alone
+  holds one share (64 sessions of one /48: 250). For the DKIM workers it is
+  `checks.dkim.processes` networks (4) keeping them busy with work they can force (a valid
+  signature of their own over a large body: 1.6-5.5 s per 50 MiB message with two variants),
+  for the parse and regex jobs `pool.threads / checks.pool.per_network` networks (4). A share
+  is a hard cap, also on an idle host: a network never runs more than its share while the
+  rest of the pool is free. Hosting co-tenants share one: providers assign their customers
+  /64s out of shared /48s, so one rented machine can keep its /48's single DKIM job
+  (`checks.dkim.per_network` 1) and its check-pool share busy with work it forces, and its
+  neighbours' mail is tempfailed while that lasts; a provider whose outgoing servers share one
+  /48 likewise gets one share (one DKIM worker for its whole burst of large messages). An admin
+  can raise `checks.admission.ipv6_prefix` (at most 64). A sender that retries from another network, or after the load
   passed, is checked in full. A legitimate network that sends many large messages at once
   queues behind its own jobs too (smallest first, aged after half the budget): its large
   messages may be tempfailed and retried.
@@ -903,5 +946,6 @@ the check is neutral.
 | `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |
 | DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22; the budget was 12000 in R33 and is 15000 since R34) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |
 | Load a sender can create never makes its own spoof "not evaluated": DKIM key lookups in the proxy, `b=` before the body hash, per-network admission to the DKIM workers and the check pool, one outstanding SPF job per session, self-inflicted delays counted as no evidence; `checks.dkim.timeout_ms` 12000 (ruling R33, user 2026-11-25; the self-inflicted rule is superseded by R34) | The R31 review showed four tiny messages with hanging key lookups, CPU contention, or one session's MAIL/RSET cycles letting a `p=reject` spoof through as `dmarc=temperror` |
-| Lateness is never evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
+| Timer-decided outcomes are lateness-aware: a loop-lag monitor (50 ms heartbeat, the last 256 stalls, `loop_stall` at 250 ms); LATE (fired 100 ms after its deadline, or 100 ms of stall in its window) is the resolver status `late` and not evaluated at the end of DATA for a DKIM key of rank 0/1, any `_dmarc` lookup and every end-of-DATA check's own wait; R35's `timeouts.dns` guard removed; the author reader deduplicates raw domains before IDNA (at most ten IDNA calls per message) and normalises with IDNA 2008 (`python3-idna`); the pooled parse reads obsolete field names; `same_subject`'s state calls are bounded and a slow store is neutral (ruling R36, user 2026-11-29) | The R35 review: a stall made the resolver's own lifetime timer turn delivered answers into DNS trouble (C1: three spoof routes delivered), the IDNA codec over raw UTF-8 authors was the stall (C1(a)), IDNA 2003 read `großbank` as `grossbank` (N2), `X-Foo : bar` hid the subject and the MIME body (I1), and a slow Redis answered every message 451 (N5) |
+| Engine lateness is not evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
 | A message the proxy could not check because of its own resources gets `451 4.3.0 Message could not be checked now, try again later` when a check that needs the missing evidence is in block or score mode (as Postfix's `milter_default_action = tempfail`); R33's self-inflicted outcomes are removed; SPF gets its own thread pool and a session's next transaction waits for its previous SPF job; one author reader on the event loop and DMARC for every author domain (strictest policy); a network's smallest DKIM message first; `checks.dkim.timeout_ms` 15000 (ruling R34, user 2026-11-27: tempfail what cannot be checked in time) | The R33 review: R33's SPF `none` scored better than the evaluation it replaced (B1), four networks still switched DMARC off through the shared pool (B2), the per-session rule and the self-inflicted DKIM rule rejected legitimate mail (B3, B4), a held-back parse scored as clean (B5), and a second author made a spoof's DMARC `permerror` |

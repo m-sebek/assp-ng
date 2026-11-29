@@ -349,9 +349,14 @@ networks and authenticated users never get it, and a tempfailed message adds no 
 score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=unevaluated`, the
 log has one INFO line per check with the client network and the reason, and the health
 endpoint counts `unevaluated_<check>`. Seeing these regularly means the server is short of
-threads, workers or CPU for its load. Keep `timeouts.dns` (default 3 s) below a quarter of
-`checks.dkim.timeout_ms` (3.75 s by default): a DKIM key lookup still pending after that
-quarter is then taken as the proxy's own lateness.
+threads, workers or CPU for its load. The proxy also watches its own event loop: a stall of
+250 ms or more logs `the event loop stalled for N ms` and counts as `loop_stall`. A DNS answer
+or a check's wait that a stall made late (100 ms or more) at the end of DATA is not evaluated
+either (a DKIM key of a local or aligned signature, any DMARC lookup, the checks' own waits);
+on an on-time loop a slow DNS answer stays a temporary DNS error, neutral. Before DATA
+(greylisting, the HELO and rate checks) a check that ran out of time is only logged and
+counted. A slow or failing state store (Redis) never tempfails: `same_subject` is then
+neutral and counts `same_subject_state`.
 
 DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
 `checks.dkim.timeout_ms` (default 15 s, twice the slowest legitimate message measured on a CPU
@@ -385,14 +390,19 @@ networks' jobs, and its waiting DKIM jobs go smallest message first (a job that 
 half of its time goes first), so a forwarder's small message is not held behind its large
 ones. A session runs one SPF evaluation at a time: a new transaction waits for the previous
 one's SPF (within its own SPF budget) and then evaluates. The measured cost of overloading the
-server: 40 networks (IPv4 addresses or IPv6 /48s) with 64 idle connections, each with one
-`MAIL FROM` whose SPF lookups hang, repeated every 4.8 s, hold the SPF threads long enough that
-another network's message gets no SPF evaluation in time (39 networks only delay it); four
-networks whose connections keep their DKIM jobs busy with large messages of their own, or four
-keeping the check pool busy, can make other networks' messages miss their budget. Those
-messages are tempfailed and delivered when their senders retry; none is let through
-unchecked. A provider whose outgoing servers all sit in one /48 gets one share; if that is too
-little for it, raise `checks.admission.ipv6_prefix` (at most 64).
+server: eight networks (IPv4 addresses or IPv6 /48s) with four idle connections each, every
+one with a `MAIL FROM` whose SPF lookups hang, repeated every 4.8 s, hold all 32 SPF threads;
+another network's message then gets its SPF thread about 4.6 s late, with about 0.35 s left
+for its evaluation, so a legitimate sender whose SPF takes longer (0.5 s for an uncached
+include chain) is tempfailed (an instant one is delivered after 4.6 s; seven such networks
+leave a thread free). Four networks whose connections keep their DKIM jobs busy with large
+messages of their own, or four keeping the check pool busy, can make other networks' messages
+miss their budget. Those messages are tempfailed and delivered when their senders retry; none
+is let through unchecked. A network's share is a hard limit, also when the server is idle.
+Hosting providers give their customers /64s out of shared /48s: one rented machine can keep
+its /48's single DKIM job and its check-pool share busy, and its neighbours' mail is
+tempfailed while that lasts; a provider whose outgoing servers all sit in one /48 gets one
+share. If that is too little, raise `checks.admission.ipv6_prefix` (at most 64).
 
 DKIM runs in separate worker processes, not in the proxy process: `checks.dkim.processes`
 (default: the number of CPUs, at most 4). They start and stop with the service; a changed

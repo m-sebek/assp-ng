@@ -184,7 +184,7 @@ class TransactionInfo:
     affected: list[str] = field(default_factory=list)
     # The checks that positively did not run for this transaction (off, exempt, or a check
     # that says so, as SPF without an originating address): a missing result of any other
-    # check is read as not evaluated (ruling R35: lateness is never evidence).
+    # check is read as not evaluated (ruling R35: a missing result is never neutral).
     skipped: set[str] = field(default_factory=set)
     # The IP scores of the end-of-DATA phases, sent once the message's outcome is known: a
     # message tempfailed as not checked adds none (its retry is checked again).
