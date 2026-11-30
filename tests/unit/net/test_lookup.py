@@ -130,17 +130,21 @@ class LifetimeResolver:
 async def test_a_lifetime_expiry_during_a_stall_is_late(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Ruling R36 (review C1(b)): the resolver's own timer turned an event-loop stall into
-    a DNS "error". A lifetime that expired late (the timer fired 100 ms after its deadline,
-    or the window held 100 ms of stall) is the status ``late``; an on-time expiry stays
-    ``error``."""
+    a DNS "error". A lifetime whose window held 100 ms of stall is the status ``late``; an
+    on-time expiry stays ``error``."""
     import asyncio
     import time
     from asspng.net import looplag
-    monkeypatch.setattr(looplag, "LOOP_LAG", looplag.LoopLag())
-    resolver = AsyncDns(0.2, resolver=LifetimeResolver())  # type: ignore[arg-type]
-    assert await resolver.query("example.org", "TXT") == Answer("error")
-    asyncio.get_running_loop().call_later(0.05, time.sleep, 0.4)
-    assert await resolver.query("example.org", "TXT") == Answer("late")
+    lag = looplag.LoopLag()
+    monkeypatch.setattr(looplag, "LOOP_LAG", lag)
+    lag.start()
+    try:
+        resolver = AsyncDns(0.2, resolver=LifetimeResolver())  # type: ignore[arg-type]
+        assert await resolver.query("example.org", "TXT") == Answer("error")
+        asyncio.get_running_loop().call_later(0.05, time.sleep, 0.4)
+        assert await resolver.query("example.org", "TXT") == Answer("late")
+    finally:
+        await lag.stop()
 
 
 async def test_two_name_servers_and_a_stall_just_past_the_deadline_are_late() -> None:
@@ -168,6 +172,28 @@ async def test_two_name_servers_and_a_stall_just_past_the_deadline_are_late() ->
             await asyncio.sleep(0.2)
         assert await dns_.query("k._domainkey.bank.example", "TXT") == Answer(
             "ok", ("v=DKIM1; p=AAAA",))
+    finally:
+        dns_.close()
+        await looplag.LOOP_LAG.stop()
+        looplag.LOOP_LAG = saved
+
+
+@pytest.mark.parametrize("servers", [1, 2])
+async def test_a_lame_name_server_without_a_stall_is_an_error_not_late(servers: int) -> None:
+    """The LATE diagnostic must not fire on an on-time loop: dnspython raises
+    ``LifetimeTimeout`` after its own backoff (0.1-0.2 s past the lifetime with one or two
+    lame servers), so the time it raised is no measure of the loop's lateness; only a stall
+    over the lifetime is (R37 measurement: route A's never-answering key was noted ``late``
+    without any stall)."""
+    from asspng.net import looplag
+    from tests.support.loopback_dns import NEVER, LoopbackDns
+    saved, looplag.LOOP_LAG = looplag.LOOP_LAG, looplag.LoopLag()
+    looplag.LOOP_LAG.start()
+    dns_ = LoopbackDns({}, {"never._domainkey.example.org": NEVER}, servers=servers,
+                       lifetime_s=1.0)
+    dns_.core._resolver.timeout = 0.6
+    try:
+        assert await dns_.query("never._domainkey.example.org", "TXT") == Answer("error")
     finally:
         dns_.close()
         await looplag.LOOP_LAG.stop()

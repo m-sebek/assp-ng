@@ -14,7 +14,7 @@ import asyncio
 import dataclasses
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
 import pytest
@@ -35,12 +35,15 @@ from tests.unit.checks.test_spf_check import env as spf_env, run as run_spf
 
 
 @pytest.fixture(autouse=True)
-def lag() -> Iterator[looplag.LoopLag]:
-    """A fresh monitor, started on the test's loop by the tests that need it."""
+async def lag() -> AsyncIterator[looplag.LoopLag]:
+    """A fresh monitor, running on the test's loop (a resolver expiry is LATE only over a
+    stall the monitor sees)."""
     monitor = looplag.LoopLag()
     saved = looplag.LOOP_LAG
     looplag.LOOP_LAG = monitor
+    monitor.start()
     yield monitor
+    await monitor.stop()
     looplag.LOOP_LAG = saved
 
 

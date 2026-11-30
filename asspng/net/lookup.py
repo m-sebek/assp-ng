@@ -17,7 +17,7 @@ from dns.rdtypes.ANY.TXT import TXT
 from dns.rdtypes.IN.A import A
 from dns.rdtypes.IN.AAAA import AAAA
 
-from asspng.net.looplag import late
+from asspng.net.looplag import stalled
 
 log = logging.getLogger(__name__)
 
@@ -42,11 +42,12 @@ class Dns(Protocol):
 
 def lifetime_expired(started: float, lifetime_s: float) -> Answer:
     """The answer for a query whose lifetime (``lifetime_s`` from ``started``, on
-    ``time.monotonic``) expired: ``late`` when the expiry was LATE (the timer fired 100 ms
-    after its deadline, or the window held 100 ms of event-loop stall: after a stall the
-    lifetime timer runs before the wakeup of an answer that had arrived, review R35 C1),
-    else ``error``."""
-    return Answer("late") if late(started, started + lifetime_s) else Answer("error")
+    ``time.monotonic``) expired: ``late`` when the window held 100 ms of event-loop stall,
+    recorded or in progress (after a stall the lifetime or attempt timer runs before the
+    wakeup of an answer that had arrived, reviews R35 C1 and R36 C1), else ``error``. The
+    time dnspython raised says nothing: it raises after its own backoff, up to 0.2 s past
+    the lifetime with lame servers. A diagnostic since ruling R37a."""
+    return Answer("late") if stalled(started, started + lifetime_s) else Answer("error")
 
 
 def _host(name: object) -> str:

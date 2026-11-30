@@ -101,6 +101,13 @@ class LoopLag:
 LOOP_LAG = LoopLag()  # the process's monitor: started by the service (and the test harness)
 
 
+def stalled(start: float, end: float) -> bool:
+    """Whether the window from ``start`` to ``end`` held at least ``LATE_S`` of event-loop
+    stall (recorded or in progress): LATE for an outcome whose own end time says nothing
+    about the loop (dnspython raises its lifetime timeout after its own backoff)."""
+    return LOOP_LAG.stalled_between(start, end) >= LATE_S - _EPSILON
+
+
 def late(start: float, deadline: float, now: float | None = None) -> bool:
     """Whether an outcome decided by a timer that ran from ``start`` to ``deadline`` (and
     fired ``now``) is LATE: it fired at least ``LATE_S`` after its deadline, or the window
