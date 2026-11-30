@@ -16,7 +16,12 @@ from asspng.checks.base import (
     wait_budget,
 )
 from asspng.checks.lookups import collect_answers, note_late
-from asspng.checks.message import author_domains, transaction_author_domains
+from asspng.checks.message import (
+    MAX_READ_AUTHORS,
+    AuthorDomains,
+    author_domains,
+    transaction_author_domains,
+)
 from asspng.checks.services import CheckServices
 from asspng.domains.index import DomainIndex
 from asspng.smtp.address import AddressError, normalize_domain
@@ -132,22 +137,28 @@ def local_sender_domains(ctx: CheckContext, services: CheckServices) -> tuple[st
     if txn.local_domains is None:
         authors = transaction_author_domains(txn)
         txn.local_domains = local_domains_of(services.domains(),
-                                             with_envelope(ctx, authors.domains),
-                                             authors.unnormalised)
+                                             with_envelope(ctx, authors.domains))
     return txn.local_domains
 
 
-def local_domains_of(index: DomainIndex, domains: Sequence[str],
-                     unnormalised: Sequence[str] = ()) -> tuple[str, ...]:
-    """The local domains among the normalised ``domains`` and the raw non-ASCII author
-    domains a message with too many authors left ``unnormalised``, each once, in order. The
-    latter are found by their U-label forms, without an IDNA call (ruling R36)."""
-    found = dict.fromkeys(domain for domain in domains if index.holds(domain))
-    for raw in unnormalised:
-        name = index.local_name(raw, codec=False)
+def local_domains_of(index: DomainIndex, domains: Sequence[str]) -> tuple[str, ...]:
+    """The local domains among the normalised ``domains``, each once, in order."""
+    return tuple(dict.fromkeys(domain for domain in domains if index.holds(domain)))
+
+
+# local_spoof reads at most this many distinct raw author domains by skeleton; a message
+# naming more is a hit (ruling R37b: no legitimate From: names 64 domains).
+MAX_SKELETON_AUTHORS = MAX_READ_AUTHORS
+
+
+def malformed_local_author(index: DomainIndex, authors: AuthorDomains) -> str | None:
+    """The local domain the first of ``authors``' raw domains names by its skeleton (ruling
+    R37b), or None; at most ``MAX_SKELETON_AUTHORS`` are looked at."""
+    for raw in authors.raw[:MAX_SKELETON_AUTHORS]:
+        name = index.skeleton_local(raw)
         if name is not None:
-            found[name] = None
-    return tuple(found)
+            return name
+    return None
 
 
 def with_envelope(ctx: CheckContext, from_domains: Sequence[str]) -> list[str]:
@@ -181,6 +192,14 @@ class LocalSpoofCheck:
         services, txn = ctx.services, ctx.txn
         if services is None or txn is None:
             return NEUTRAL
+        authors = transaction_author_domains(txn)
+        if len(authors.raw) > MAX_SKELETON_AUTHORS:
+            return CheckResult(True, reason="too-many-authors: more than "
+                               f"{MAX_SKELETON_AUTHORS} author domains")
+        if authors.malformed:  # such an author can never be authenticated (ruling R37b)
+            name = malformed_local_author(services.domains(), authors)
+            if name is not None:
+                return CheckResult(True, reason=f"malformed author of the local domain {name}")
         envelope = _domain(ctx)
         missing: list[str] = []
         # the authors come from the header block on the event loop (ruling R34)

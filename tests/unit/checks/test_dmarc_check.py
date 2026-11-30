@@ -188,21 +188,29 @@ async def test_reply_names_the_normalised_domain(etc_dir: Path, fake_clock: Fake
     assert "EXAMPLE" not in r.reply.lines[0]
 
 
-@pytest.mark.parametrize("header", [
-    b"To: x@example.net\r\n",
-    b"From: undisclosed-recipients:;\r\n",
-    b"From: a@[192.0.2.1]\r\n"])
-async def test_no_author_is_permerror(etc_dir: Path, fake_clock: FakeClock,
-                                      pool: CheckPool, tmp_path: Path,
-                                      header: bytes) -> None:
-    """No author domain at all keeps R31's permerror (spec 10: a known limit)."""
-    e = env(etc_dir, fake_clock, pool, tmp_path, header=header,
-            **{"checks.dmarc.score_none": 4})
+@pytest.mark.parametrize("header,why", [
+    (b"To: x@example.net\r\n", "no author"),
+    (b"From: undisclosed-recipients:;\r\n", "no author"),
+    (b"From: a@[192.0.2.1]\r\n", "no author"),  # the reader finds no address there
+    ("From: a@exa\u200dmple.com\r\n".encode(), "a domain that does not normalise"),
+    (b"From: a@example.com, nobody\r\n", "an address without a domain")])
+async def test_a_malformed_author_set_fails_with_reject(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        header: bytes, why: str) -> None:
+    """Ruling R37b: no usable author is a DMARC failure with the reject policy, without a
+    query (RFC 7489 6.6.1), never R31's permerror without a policy (spec 10 (c)'s limit
+    before). Under the score action DMARC's reject score, under policy a 550."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=none"), header=header)
     r = await run(e)
-    assert r.hit and r.msg_score == 4 and not r.enforce
-    assert r.reason == "DMARC permerror: no From: address"
-    assert e.txn.auth.dmarc == DmarcResult("permerror", "", "")
-    assert e.txn.log["dmarc"] == "permerror()"
+    assert r.hit and not r.enforce and r.msg_score == 30
+    assert r.reason == f"DMARC fail: malformed-author ({why})"
+    assert e.txn.auth.dmarc == DmarcResult("fail", "", "reject")
+    assert e.txn.log["dmarc"] == "fail(reject)"
+    assert e.txn.log["dmarc_reason"] == "malformed-author"
+    assert e.dns.calls == []
+    e = env(etc_dir, fake_clock, pool, tmp_path, header=header, **{"dmarc.action": "policy"})
+    r = await run(e)
+    assert r.hit and r.enforce and r.reply == Reply.of(550, "5.7.1 DMARC: malformed author")
     assert e.dns.calls == []
 
 
@@ -257,23 +265,27 @@ async def test_too_many_author_domains_fail_as_reject(
     """More than ``MAX_AUTHOR_DOMAINS`` distinct author domains are not looked up one by
     one (each costs DNS queries): RFC 7489 6.6.1 lets the receiver reject such a message,
     so it fails with the reject policy and no query is made."""
-    from asspng.checks.authchecks import MAX_AUTHOR_DOMAINS
+    from asspng.checks.message import MAX_AUTHOR_DOMAINS
     many = ", ".join(f"a@d{n}.com" for n in range(MAX_AUTHOR_DOMAINS + 1))
     e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=none"),
             header=f"From: {many}\r\n".encode(), **{"dmarc.action": "policy"})
     r = await run(e)
     assert r.hit and r.enforce
     assert r.reply == Reply.of(550, "5.7.1 DMARC: too many author domains")
-    assert r.reason == f"DMARC fail: more than {MAX_AUTHOR_DOMAINS} author domains"
+    assert r.reason == (f"DMARC fail: malformed-author (more than {MAX_AUTHOR_DOMAINS} "
+                        "author domains)")
+    assert e.txn.log["dmarc_reason"] == "malformed-author"
     assert e.txn.auth.dmarc == DmarcResult("fail", "", "reject")
     assert e.dns.calls == []
 
 
-async def test_permerror_scored_like_none_is_neutral_at_zero(
+async def test_a_message_without_author_is_refused_under_policy(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """R31 scored it like ``none`` (0): neutral. Ruling R37b: a failure with reject."""
     e = env(etc_dir, fake_clock, pool, tmp_path, header=b"To: x@example.net\r\n",
             **{"dmarc.action": "policy"})
-    assert await run(e) == NEUTRAL
+    r = await run(e)
+    assert r.hit and r.enforce
 
 
 async def test_prefetch_starts_the_author_query_once(

@@ -25,7 +25,7 @@ from asspng.auth.dkim import header_signatures, signature_order
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.authchecks import _signature_priority
 from asspng.checks.message import author_addresses, read_author_domains
-from asspng.checks.sender import local_domains_of, signer_covers
+from asspng.checks.sender import local_domains_of, malformed_local_author, signer_covers
 from asspng.domains.index import DomainEntry, DomainIndex
 
 LIMIT = 255 * 1024
@@ -67,6 +67,10 @@ CASES = {
         "sk", "a@\u00e4{n}.b\u00e4nk.sk", True),
     "mixed ASCII and UTF-8": ("example.com", "a@x{n}.example.com, b@\u00e4{n}.example.com",
                               True),
+    # ruling R37b: 64 distinct malformed domains of ~4 KiB of format and blank characters
+    # each, skeleton-checked against a local domain served with its subdomains
+    "64 malformed 4 KiB domains": ("example.com", "a@" + "\u200d\u00a0" * 1000
+                                   + "{n}.example\u200f.org", True),
 }
 
 
@@ -82,8 +86,11 @@ def on_the_loop(header: bytes, index: DomainIndex) -> list[int]:
     services = cast(Any, SimpleNamespace(psl=PSL, domains=lambda: index))
     authors = read_author_domains(author_addresses(header))
     found = header_signatures(header)
-    # one local pass per transaction, shared by the ranking and local_spoof
-    local = local_domains_of(index, authors.domains, authors.unnormalised)
+    # one local pass per transaction, shared by the ranking and local_spoof, and the
+    # skeleton pass of local_spoof over a malformed set (ruling R37b, at most 64 domains)
+    local = local_domains_of(index, authors.domains)
+    if authors.malformed:
+        malformed_local_author(index, authors)
     priority = _signature_priority(services, authors.domains, local)
     return signature_order([(s.domain, s.selector) for s in found], priority, 5)
 
@@ -126,3 +133,15 @@ def test_the_ranking_is_unchanged() -> None:
         else:
             expected = 2
         assert rank(signer) == expected, signer
+
+
+def test_one_huge_malformed_domain_stays_under_50_ms() -> None:
+    """One 250 KiB author domain of format, blank and dot look-alike characters."""
+    header = ("From: a@" + "\u200d\u00a0\u2024" * 28_000 + "example.com\r\n").encode()
+    index = DomainIndex([DomainEntry(name, True) for name in LOCAL])
+    best = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        on_the_loop(header, index)
+        best = min(best, time.perf_counter() - started)
+    assert best < (0.15 if tracing() else 0.05), best

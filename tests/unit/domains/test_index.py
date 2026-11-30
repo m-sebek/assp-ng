@@ -178,15 +178,32 @@ def test_a_local_idn_domain_is_found_by_its_u_label_without_the_codec(
     assert exact.local_name("bänk.example") == "xn--bnk-qla.example"
     assert subs.local_name("mail.bänk.example") == "mail.xn--bnk-qla.example"
     assert exact.local_name("xn--bnk-qla.example") == "xn--bnk-qla.example"
-    assert exact.local_name("bönk.example", codec=False) is None  # no codec call
 
 
 def test_a_local_name_of_an_unknown_spelling_needs_the_codec() -> None:
-    """A spelling the U-label index does not hold (NFD, here) is found through the codec;
-    without it (``codec=False``) it is not found."""
+    """A spelling the U-label index does not hold (NFD, here) is found through the codec
+    (ruling R37b removed the codec-free lookup: malformed authors are read by skeleton)."""
     index = DomainIndex([DomainEntry("bänk.example", True)])
     assert index.local_name("ba\u0308nk.example") == "xn--bnk-qla.example"
-    assert index.local_name("ba\u0308nk.example", codec=False) is None
     assert index.local_name("mail.böänk.example") is None
     assert index.local_name("other.example") is None
     assert index.local_name("") is None
+
+
+def test_a_local_domain_is_found_by_its_skeleton() -> None:
+    """Ruling R37b: ``local_spoof`` looks malformed authors up by their skeleton, with the
+    parent semantics of the index (a subdomain of a domain served with its subdomains)."""
+    index = DomainIndex([DomainEntry("example.com", True), DomainEntry("xn--bnk-qla.sk", False),
+                         DomainEntry("ours.org", False)])
+    assert index.skeleton_local("exa\u200dmple.com") == "example.com"
+    assert index.skeleton_local("mail.exa\u200dmple.com\u200f") == "example.com"
+    assert index.skeleton_local("\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com") == "example.com"
+    assert index.skeleton_local("\u00e4.example\u00a0.com") == "example.com"
+    assert index.skeleton_local("b\u00e4\u200dnk.sk") == "xn--bnk-qla.sk"
+    assert index.skeleton_local("XN--BNK-QLA.sk\u200e") == "xn--bnk-qla.sk"
+    assert index.skeleton_local("ours\u2024org") == "ours.org"
+    assert index.skeleton_local("mail.ours.org") is None  # served without subdomains
+    assert index.skeleton_local("ex\u0430mple.com") is None  # Cyrillic a
+    assert index.skeleton_local("[192.0.2.1]") is None
+    assert DomainIndex([DomainEntry("x.example", False, enabled=False)]).skeleton_local(
+        "x.example") is None

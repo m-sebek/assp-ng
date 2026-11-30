@@ -23,7 +23,7 @@ from asspng.checks.base import (
 )
 from asspng.checks.lookups import Lookups, note_late
 from asspng.checks.message import (
-    MAX_AUTHOR_DOMAINS,
+    AuthorDomains,
     authors_domains,
     header_block,
     transaction_author_domains,
@@ -387,6 +387,7 @@ class _LookupsDns:
 
 _STRICTNESS = {"reject": 3, "quarantine": 2, "none": 1, "": 0}
 R_TOO_MANY_AUTHORS = Reply.of(550, "5.7.1 DMARC: too many author domains")
+R_MALFORMED_AUTHOR = Reply.of(550, "5.7.1 DMARC: malformed author")
 
 
 class DmarcCheck:
@@ -396,9 +397,11 @@ class DmarcCheck:
     author domains (several addresses in ``From:``, several ``From:`` fields; RFC 7489
     6.6.1, DMARCbis) each is evaluated: DMARC passes only when every one passes, and the
     failing domain with the strictest published policy (reject, quarantine, none) decides.
-    More than ``MAX_AUTHOR_DOMAINS`` distinct raw domains (counted before any IDNA work,
-    ruling R36) fail with the reject policy; no author at all is
-    ``permerror``. ``dmarc.action`` says what a failure leads to: ``score`` adds the score
+    Ruling R37b: an author set that is not usable (``AuthorDomains``: no address, an
+    address without a domain, an address literal, a domain that does not normalise to LDH
+    labels, more than ``MAX_AUTHOR_DOMAINS`` distinct raw domains) fails with the reject
+    policy without a query (RFC 7489 6.6.1), maillog ``dmarc_reason=malformed-author``;
+    never ``permerror``. ``dmarc.action`` says what a failure leads to: ``score`` adds the score
     of the published policy; ``policy`` follows it (``reject`` refuses the message,
     ``quarantine`` marks it). It fails only on evidence. Ruling R37a: a ``temperror`` for
     any cause (a ``_dmarc`` lookup of an author or its organisational domain that errors,
@@ -424,7 +427,7 @@ class DmarcCheck:
         number = txn.number
 
         found = transaction_author_domains(txn)  # on the event loop (ruling R34)
-        if not found.too_many:
+        if not found.malformed:
             for domain in found.domains:  # start the author queries now; the evaluation reuses them
                 name = f"_dmarc.{domain}"
                 lookups.start_dns(f"t{number}:dns:TXT:{name}", dns, name, "TXT")
@@ -441,10 +444,9 @@ class DmarcCheck:
         outcomes: list[DmarcResult] = []
         found = transaction_author_domains(txn)
         domains = found.domains
-        if found.too_many:
-            outcome = DmarcResult("fail", "", "reject")
-        elif not domains:
-            outcome = DmarcResult("permerror", "", "")
+        if found.malformed:
+            outcome = DmarcResult("fail", "", "reject", cause="malformed-author")
+            txn.log["dmarc_reason"] = "malformed-author"
         else:
             dns = _LookupsDns(ctx.lookups, ctx.services.dns, txn.number)
             psl, spf, dkim = ctx.services.psl, txn.auth.spf, txn.auth.dkim
@@ -466,7 +468,7 @@ class DmarcCheck:
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
         if outcome.result == "temperror":  # no author domain fails (_strictest)
             self._tempfail(txn, outcomes)
-        return self._decide(ctx, outcome)
+        return self._decide(ctx, outcome, found)
 
     @staticmethod
     def _tempfail(txn: TransactionInfo, outcomes: Sequence[DmarcResult]) -> None:
@@ -485,25 +487,24 @@ class DmarcCheck:
                 raise Unevaluated(f"{' and '.join(missing)} not evaluated")
 
     @staticmethod
-    def _decide(ctx: CheckContext, outcome: DmarcResult) -> CheckResult:
-        if outcome.result not in ("fail", "permerror"):
+    def _decide(ctx: CheckContext, outcome: DmarcResult, authors: AuthorDomains
+                ) -> CheckResult:
+        if outcome.result != "fail":
             return NEUTRAL
-        permerror = outcome.result == "permerror"
-        policy = "none" if permerror else outcome.policy
-        action = "score" if permerror else cast(str, ctx.setting("dmarc.action"))
+        policy = outcome.policy
+        action = cast(str, ctx.setting("dmarc.action"))
         msg = cast(int, ctx.setting(f"checks.dmarc.score_{policy}"))
         ip_score = cast(int, ctx.setting(f"checks.dmarc.ip_score_{policy}"))
         by_policy = action == "policy" and policy in ("reject", "quarantine")
         would = ("reject" if policy == "reject" else "mark") if by_policy else "score"
-        if permerror:
-            reason = "DMARC permerror: no From: address"
-        elif not outcome.domain:
-            reason = f"DMARC fail: more than {MAX_AUTHOR_DOMAINS} author domains"
+        if not outcome.domain:
+            reason = f"DMARC fail: malformed-author ({authors.malformed})"
         else:
             reason = f"DMARC fail for {outcome.domain}, policy {policy}, action {would}"
         if by_policy and policy == "reject" and not outcome.domain:
+            reply = R_TOO_MANY_AUTHORS if authors.too_many else R_MALFORMED_AUTHOR
             return CheckResult(True, enforce=True, msg_score=msg, ip_score=ip_score,
-                               reason=reason, reply=R_TOO_MANY_AUTHORS)
+                               reason=reason, reply=reply)
         if by_policy and policy == "reject":
             text = f"5.7.1 DMARC policy of {outcome.domain} rejects this message"
             return CheckResult(True, enforce=True, msg_score=msg, ip_score=ip_score,

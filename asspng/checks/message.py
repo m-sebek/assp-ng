@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, BinaryIO
 from asspng.checks.base import Unevaluated, wait_budget
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net
-from asspng.smtp.address import AddressError, normalize_domain
+from asspng.smtp.address import AddressError, is_ldh_domain, normalize_domain
 from asspng.smtp.headers import split_header
 
 if TYPE_CHECKING:
@@ -296,6 +296,9 @@ def authors(txn: TransactionInfo) -> tuple[str, ...]:
 # such a message fails with the reject policy (ruling R34; legitimate mail has one author).
 # The count is taken over the raw domains, before any IDNA work (ruling R36).
 MAX_AUTHOR_DOMAINS = 10
+# Only the first this many distinct raw author domains are validated and read by skeleton:
+# a message naming more is malformed for DMARC and a hit for local_spoof (ruling R37b).
+MAX_READ_AUTHORS = 64
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 
 
@@ -303,33 +306,55 @@ _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrst
 class AuthorDomains:
     """A message's author domains, read on the event loop with bounded IDNA work (ruling
     R36, review C1(a): raw UTF-8 authors cost up to 0.6 s per header through the codec).
-    ``count`` is the number of distinct raw domains (ASCII-lowercased, a final dot dropped;
-    address literals and invalid ASCII names left out), the ``MAX_AUTHOR_DOMAINS`` rule's
-    count. ``domains`` are the distinct normalised ones, in order: all of them when
-    ``count`` is at most ``MAX_AUTHOR_DOMAINS`` (so at most ten non-ASCII names are
-    normalised), else only the ASCII ones (no IDNA call: DMARC fails such a message without
-    queries); ``unnormalised`` the distinct raw non-ASCII domains left out then, which the
-    local domain index reads by their U-label forms."""
+    ``raw`` are the distinct raw domains (ASCII-lowercased, a final dot dropped), ``count``
+    their number, the ``MAX_AUTHOR_DOMAINS`` rule's count. ``domains`` are the distinct
+    valid normalised ones among the first ``MAX_READ_AUTHORS`` raw domains, in order; at
+    most ten non-ASCII names are normalised (none when ``count`` is over
+    ``MAX_AUTHOR_DOMAINS``).
+
+    Ruling R37b: the set is USABLE only when it names at least one address, every address
+    has a domain that is no address literal and normalises (IDNA 2008, UTS 46
+    non-transitional with the STD3 rules) to LDH labels, and at most ``MAX_AUTHOR_DOMAINS``
+    distinct domains; else ``malformed`` says why (DMARC then fails with ``reject``;
+    ``local_spoof`` reads ``raw`` by skeleton)."""
 
     domains: tuple[str, ...]
     count: int
-    unnormalised: tuple[str, ...] = ()
+    raw: tuple[str, ...] = ()
+    malformed: str = ""
 
     @property
     def too_many(self) -> bool:
         return self.count > MAX_AUTHOR_DOMAINS
 
 
+_NO_DOMAIN = "an address without a domain"
+_LITERAL = "an address literal"
+_INVALID = "a domain that does not normalise"
+
+
+def _usable(name: str) -> str:
+    """``name`` normalised when it is a usable author domain (LDH labels), else ""."""
+    try:
+        domain = normalize_domain(name)
+    except AddressError:
+        return ""
+    return domain if is_ldh_domain(domain) else ""
+
+
 def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
-    """The ``AuthorDomains`` of ``addresses``: addresses without a domain, with an address
-    literal or a domain that does not normalise are left out. The raw domains are
-    deduplicated before any normalisation (linear on the event loop)."""
-    raws: dict[str, str | None] = {}  # its normalised form, "" (invalid) or None (non-ASCII)
+    """The ``AuthorDomains`` of ``addresses``. The raw domains are deduplicated before any
+    normalisation (linear on the event loop)."""
+    if not addresses:
+        return AuthorDomains((), 0, malformed="no author")
+    raws: dict[str, str | None] = {}  # its normalised form, "" (unusable) or None (non-ASCII)
     written: set[str] = set()  # the domains as written: a repeated one costs a set lookup
-    invalid = non_ascii = 0
+    problem = ""
+    non_ascii = 0
     for address in addresses:
         at = address.rfind("@")
         if at < 0:
+            problem = problem or _NO_DOMAIN
             continue
         raw = address[at + 1:]
         if raw in written:
@@ -339,35 +364,39 @@ def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
         raw = raw.lower() if plain else raw.translate(_ASCII_LOWER)
         if raw.endswith("."):
             raw = raw[:-1]
-        if not raw or raw in raws or raw[0] == "[":
+        if not raw:
+            problem = problem or _NO_DOMAIN
             continue
-        if not plain:
+        if raw in raws:
+            continue
+        if len(raws) >= MAX_READ_AUTHORS:  # malformed anyway: counted, not read
+            raws[raw] = ""
+        elif raw[0] == "[":
+            raws[raw] = ""
+            problem = problem or _LITERAL
+        elif not plain:
             raws[raw] = None
             non_ascii += 1
-            continue
-        try:
-            raws[raw] = normalize_domain(raw)  # ASCII: no IDNA work, the name itself
-        except AddressError:
-            raws[raw] = ""
-            invalid += 1
-    count = len(raws) - invalid
-    if not non_ascii:
-        return AuthorDomains(tuple(raw for raw, domain in raws.items() if domain), count)
-    bounded = count <= MAX_AUTHOR_DOMAINS
-    found: dict[str, None] = {}
-    left: list[str] = []
-    for raw, domain in raws.items():
-        if domain is None:
-            if not bounded:
-                left.append(raw)
-                continue
-            try:
-                domain = normalize_domain(raw)
-            except AddressError:
-                continue
-        if domain and domain[0] != "[":
-            found[domain] = None
-    return AuthorDomains(tuple(found), count, tuple(left))
+        else:  # ASCII, lowercased: an LDH name is normalised already (no IDNA work)
+            raws[raw] = raw if is_ldh_domain(raw) else ""
+            if not raws[raw]:
+                problem = problem or _INVALID
+    count = len(raws)
+    if count > MAX_AUTHOR_DOMAINS:
+        problem = f"more than {MAX_AUTHOR_DOMAINS} author domains"
+    elif not count:
+        problem = problem or "no author"
+    if non_ascii and count <= MAX_AUTHOR_DOMAINS:  # else malformed anyway: no IDNA work
+        for raw, domain in raws.items():
+            if domain is None:
+                raws[raw] = _usable(raw)
+                if not raws[raw]:
+                    problem = problem or _INVALID
+    if non_ascii:  # two raw spellings can normalise to one name
+        domains = tuple(dict.fromkeys(domain for domain in raws.values() if domain))
+    else:  # an ASCII raw domain is its own normalised name
+        domains = tuple(domain for domain in raws.values() if domain)
+    return AuthorDomains(domains, count, tuple(raws), problem)
 
 
 def author_domains(addresses: Sequence[str]) -> tuple[str, ...]:

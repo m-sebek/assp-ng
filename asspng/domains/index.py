@@ -9,13 +9,13 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Container, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 import idna
 
-from asspng.smtp.address import AddressError, normalize_domain
+from asspng.smtp.address import AddressError, domain_skeleton, normalize_domain
 
 log = logging.getLogger(__name__)
 
@@ -53,8 +53,9 @@ class DomainIndex:
     """Set-based lookup of local domains.
 
     ``len()`` counts the valid entries held, including disabled ones. An IDN entry is held
-    in both forms, its A-labels and its U-labels (ruling R36): a raw UTF-8 author (RFC 6532)
-    is found without an IDNA call on the event loop.
+    in both forms, its A-labels and its U-labels (ruling R36), and every entry by the
+    skeletons of both forms (ruling R37b: ``skeleton_local``, for authors that do not
+    normalise).
     """
 
     def __init__(self, entries: Iterable[DomainEntry], available: bool = True) -> None:
@@ -63,6 +64,8 @@ class DomainIndex:
         self._exact: set[str] = set()
         self._with_subdomains: set[str] = set()
         self._a_form: dict[str, str] = {}  # a U-label form -> its normalised name
+        self._skeletons: dict[str, str] = {}  # a skeleton -> its entry's normalised name
+        self._skeleton_subs: dict[str, str] = {}  # the same, served with its subdomains
         for entry in entries:
             try:
                 domain = normalize_domain(entry.domain)
@@ -81,8 +84,17 @@ class DomainIndex:
                 self._a_form[u_form] = domain
                 forms.append(u_form)
             self._exact.update(forms)
-            if entry.include_subdomains and not domain.startswith("["):
+            subdomains = entry.include_subdomains and not domain.startswith("[")
+            if subdomains:
                 self._with_subdomains.update(forms)
+            if not domain.startswith("["):
+                for form in forms:
+                    skeleton = domain_skeleton(form)
+                    self._skeletons.setdefault(skeleton, domain)
+                    if subdomains:
+                        self._skeleton_subs.setdefault(skeleton, domain)
+        self._longest = max(map(len, self._with_subdomains), default=0)
+        self._longest_skeleton = max(map(len, self._skeleton_subs), default=0)
 
     @classmethod
     def unavailable(cls) -> "DomainIndex":
@@ -100,13 +112,24 @@ class DomainIndex:
         """Whether a name already normalised (``normalize_domain``) is local."""
         return self._match(name) is not None
 
-    def local_name(self, domain: str, codec: bool = True) -> str | None:
+    def skeleton_local(self, raw: str) -> str | None:
+        """The normalised name of the local entry whose skeleton ``raw``'s skeleton is, or
+        falls under (a subdomain of an entry served with its subdomains), else None
+        (ruling R37b: an author domain that does not normalise, or one of a malformed
+        author set, can still name a local domain). Linear in ``raw``."""
+        if not raw or raw.startswith("["):
+            return None
+        skeleton = domain_skeleton(raw)
+        name = self._skeletons.get(skeleton)
+        if name is not None:
+            return name
+        parent = _parent(skeleton, self._skeleton_subs, self._longest_skeleton)
+        return None if parent is None else self._skeleton_subs[parent]
+
+    def local_name(self, domain: str) -> str | None:
         """The normalised name of ``domain`` when it is local, else None. A non-ASCII name
-        is first looked up by its U-label form (lowercased, no IDNA call); when that does
-        not find it, it is normalised (IDNA 2008), unless ``codec`` is False: then it is not
-        found (a spelling the index does not hold, as NFD). Below a local name served with
-        its subdomains, a non-ASCII prefix needs the codec; without it the local name
-        itself is given."""
+        is first looked up by its U-label form (lowercased, no IDNA call: a local IDN
+        domain or an ASCII prefix below it); else it is normalised (IDNA 2008)."""
         if domain.isascii():
             try:
                 name = normalize_domain(domain)
@@ -123,10 +146,6 @@ class DomainIndex:
                 return self._a_form[found]
             if prefix.isascii() and all(0 < len(x) <= 63 for x in prefix[:-1].split(".")):
                 return prefix + self._a_form[found]
-            if not codec:
-                return self._a_form[found]
-        if not codec:
-            return None
         try:
             name = normalize_domain(domain)
         except AddressError:
@@ -140,13 +159,19 @@ class DomainIndex:
             return name
         if name.startswith("[") or not self._with_subdomains:
             return None
-        # Walk the parents: a.b.example.com -> b.example.com -> example.com -> com
-        dot = name.find(".")
-        while dot != -1:
-            if name[dot + 1:] in self._with_subdomains:
-                return name[dot + 1:]
-            dot = name.find(".", dot + 1)
-        return None
+        return _parent(name, self._with_subdomains, self._longest)
+
+
+def _parent(name: str, parents: Container[str], longest: int) -> str | None:
+    """The deepest parent of ``name`` in ``parents`` (a.b.example.com -> b.example.com ->
+    example.com -> com). Only the suffixes at most ``longest`` long are tried: a long name
+    costs no more than a short one."""
+    dot = name.find(".", max(0, len(name) - longest - 1))
+    while dot != -1:
+        if name[dot + 1:] in parents:
+            return name[dot + 1:]
+        dot = name.find(".", dot + 1)
+    return None
 
 
 def save_snapshot(path: Path, entries: Sequence[DomainEntry]) -> None:

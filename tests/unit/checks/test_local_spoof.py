@@ -293,8 +293,8 @@ async def test_a_raw_utf8_local_author_among_many_is_found_without_idna(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Ruling R36 (review C1(a)): with more than ten distinct author domains no non-ASCII
-    one is normalised; a local IDN domain among them is still found, by its U-label form
-    in the index (both forms are indexed), so the forged local author scores."""
+    one is normalised; ruling R37b: such a set is malformed, and a local domain among it is
+    found by its skeleton (no IDNA call) and can never be authenticated: a hit."""
     from asspng.checks import message
     index = DomainIndex([DomainEntry("example.com", True), DomainEntry("xn--bnk-qla.sk", True)])
     many = ", ".join([f"a@\u00f6{n}.sk" for n in range(12)] + ["boss@mail.b\u00e4nk.sk"])
@@ -308,4 +308,32 @@ async def test_a_raw_utf8_local_author_among_many_is_found_without_idna(
         return real(name)
     monkeypatch.setattr(message, "normalize_domain", ascii_only)
     res = await run(e)
-    assert res.hit and res.reason == "unauthenticated local sender domain mail.xn--bnk-qla.sk"
+    assert res.hit and res.reason == "malformed author of the local domain xn--bnk-qla.sk"
+
+
+@pytest.mark.parametrize("from_header", ["a@exa\u200dmple.com", "a@example.com\u200f",
+                                         "a@example\u00a0.com",
+                                         "a@other.sk, b@x..example, c@example.com"])
+async def test_a_malformed_local_author_is_a_hit(etc_dir: Path, fake_clock: FakeClock,
+                                                 pool: CheckPool, tmp_path: Path,
+                                                 from_header: str) -> None:
+    """Review R36 C2: ``exa`` ZWJ ``mple.com`` was dropped by the reader and never scored.
+    Ruling R37b: a malformed author set's local domain, found by skeleton, is a hit, even
+    with a covering pass (such an author can never be authenticated)."""
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", from_header,
+            dkim=[sig("example.com")])
+    res = await run(e)
+    assert res.hit and res.reason == "malformed author of the local domain example.com"
+
+
+async def test_more_than_64_authors_is_a_hit(etc_dir: Path, fake_clock: FakeClock,
+                                             pool: CheckPool, tmp_path: Path) -> None:
+    """At most 64 distinct raw author domains are skeleton-checked; more is a hit
+    (``too-many-authors``), whoever they are."""
+    many = ", ".join(f"a@d{n}.other.sk" for n in range(65))
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", many)
+    res = await run(e)
+    assert res.hit and res.reason == "too-many-authors: more than 64 author domains"
+    few = ", ".join(f"a@d{n}.other.sk" for n in range(64))
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", few)
+    assert await run(e) == NEUTRAL

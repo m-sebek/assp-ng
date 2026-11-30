@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import functools
+import itertools
 import re
+import unicodedata
 from dataclasses import dataclass
 
 import idna
@@ -82,16 +85,59 @@ def normalize_domain(domain: str) -> str:
 
 def _idna_labels(domain: str) -> list[str]:
     """The labels of a non-ASCII name as A-labels: the UTS 46 mapping (non-transitional,
-    without the STD3 rules, so ASCII stays as DNS allows it) of the whole name, then IDNA
-    2008 for each non-ASCII label."""
+    with the STD3 rules: a code point mapped to a blank or another non-LDH character is no
+    domain, ruling R37b; R36 mapped NBSP to a space) of the whole name, then IDNA 2008 for
+    each non-ASCII label."""
     try:
-        mapped = idna.uts46_remap(domain, std3_rules=False, transitional=False)
+        mapped = idna.uts46_remap(domain, std3_rules=True, transitional=False)
         if mapped.endswith("."):
             mapped = mapped[:-1]
         return [label if label.isascii() else idna.alabel(label).decode("ascii")
                 for label in mapped.split(".")]
     except UnicodeError as exc:  # idna.IDNAError is one
         raise AddressError("invalid domain label") from exc
+
+
+def is_ldh_domain(name: str) -> bool:
+    """Whether a normalised name is an LDH domain (RFC 5321 ``Domain``; A-labels are LDH):
+    labels of 1-63 letters, digits and hyphens, none starting or ending with a hyphen, at
+    most 253 characters."""
+    return (len(name) <= _MAX_DOMAIN and _NORMALISED.fullmatch(name) is not None
+            and name[0] != "-" and name[-1] != "-" and ".-" not in name and "-." not in name)
+
+
+# Default_Ignorable_Code_Point (Unicode DerivedCoreProperties): never visible.
+_DEFAULT_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160),
+                      (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E),
+                      (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
+                      (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
+                      (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+_DOT_FORMS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": ".", "\u2024": "."})
+_BLANKS_BEFORE_DOT = re.compile(r"(?<!\s)\s++\.")  # from a run's start only: linear
+
+
+@functools.cache
+def _invisible() -> dict[int, None]:
+    """The code points a skeleton removes: Default_Ignorable and the format characters
+    (general category Cf, which Unicode assigns in the first two planes and plane 14)."""
+    table: dict[int, None] = {cp: None for low, high in _DEFAULT_IGNORABLE
+                              for cp in range(low, high + 1)}
+    for cp in itertools.chain(range(0x20000), range(0xE0000, 0xE1000)):
+        if unicodedata.category(chr(cp)) == "Cf":
+            table[cp] = None
+    return table
+
+
+def domain_skeleton(name: str) -> str:
+    """What a domain name looks like (ruling R37b, for ``local_spoof``): Default_Ignorable
+    and format code points (joiners, direction marks) removed, NFKC (fullwidth and other
+    compatibility forms), case folded, the dot look-alikes (U+3002, U+FF0E, U+FF61, U+2024)
+    and blanks before a dot (NBSP) as a dot, no final dot. Linear (C code and one regex that
+    starts only at a run of blanks); never an A-label (``normalize_domain``)."""
+    text = name.translate(_invisible()).translate(_DOT_FORMS)
+    text = unicodedata.normalize("NFKC", text).casefold().translate(_DOT_FORMS)
+    text = _BLANKS_BEFORE_DOT.sub(".", text)
+    return text[:-1] if text.endswith(".") else text
 
 
 def split_path(text: str) -> tuple[str, str]:

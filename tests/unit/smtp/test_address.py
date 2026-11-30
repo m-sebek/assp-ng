@@ -129,3 +129,57 @@ def test_ascii_names_keep_their_reading() -> None:
     assert normalize_domain("XN--ZZZ.example") == "xn--zzz.example"
     with pytest.raises(AddressError):
         normalize_domain("x" * 64 + ".example")
+
+
+@pytest.mark.parametrize("raw,skeleton", [
+    ("ba\u200dnk.example.net", "bank.example.net"),  # ZWJ
+    ("ba\u200cnk.example.net", "bank.example.net"),  # ZWNJ
+    ("bank.example.net\u200e", "bank.example.net"),  # LRM
+    ("bank.example.net\u200f", "bank.example.net"),  # RLM
+    ("bank.example.net\u202c", "bank.example.net"),  # PDF
+    ("\u2066bank.example.net", "bank.example.net"),  # LRI
+    ("ba\u2060nk.example.net", "bank.example.net"),  # word joiner
+    ("ba\u115fnk.example.net", "bank.example.net"),  # Hangul filler (Default_Ignorable)
+    ("bank\u2024example.net", "bank.example.net"),  # one-dot leader
+    ("bank\u00a0.example.net", "bank.example.net"),  # NBSP before the dot
+    ("bank\u2000 .example.net", "bank.example.net"),
+    ("bank\u3002example\uff0enet\uff61", "bank.example.net"),
+    ("\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.COM", "example.com"),  # fullwidth
+    ("B\u00c4NK.Example.", "b\u00e4nk.example"),
+    ("ex\u0430mple.com", "ex\u0430mple.com"),  # Cyrillic a: a different domain
+])
+def test_a_domain_skeleton(raw: str, skeleton: str) -> None:
+    """Ruling R37b: the skeleton by which ``local_spoof`` recognises a local domain written in
+    a form that does not normalise: Default_Ignorable and format (Cf) code points removed,
+    NFKC, case folded, the dot look-alikes and blanks before a dot as a dot, no final dot."""
+    from asspng.smtp.address import domain_skeleton
+    assert domain_skeleton(raw) == skeleton
+
+
+def test_the_skeleton_is_linear() -> None:
+    import time
+
+    from asspng.smtp.address import domain_skeleton
+    for raw in ("\u00a0" * 250_000 + "x", "\u200d" * 250_000, " " * 250_000 + ".",
+                "a\u00a0" * 120_000):
+        started = time.perf_counter()
+        domain_skeleton(raw)
+        assert time.perf_counter() - started < 0.05
+
+
+@pytest.mark.parametrize("name", ["bank\u00a0.example.net", "bank\u2024example.net",
+                                  "a_b.b\u00e4nk.example"])
+def test_a_non_ascii_name_must_map_to_ldh_labels(name: str) -> None:
+    """Ruling R37b: UTS 46 with the STD3 rules: a mapping to a blank or another non-LDH
+    character is no domain (R36 mapped NBSP to a space: ``bank .example.net``)."""
+    with pytest.raises(AddressError):
+        normalize_domain(name)
+
+
+def test_ldh_domains() -> None:
+    from asspng.smtp.address import is_ldh_domain
+    assert is_ldh_domain("bank.example.net") and is_ldh_domain("xn--bnk-qla.example")
+    assert is_ldh_domain("localhost") and is_ldh_domain("a-b.c0.example")
+    for bad in ("_dmarc.example.com", "-a.example", "a-.example", "a..b", "", "a b.example",
+                "[192.0.2.1]", "x" * 64 + ".example", ("a" * 60 + ".") * 5 + "example"):
+        assert not is_ldh_domain(bad), bad

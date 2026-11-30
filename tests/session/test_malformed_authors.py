@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Ruling R37b: an author set the reader cannot use fails DMARC with ``reject``. Every review
+round since R33 found another author the reader dropped, and a dropped author made DMARC
+``permerror`` without a policy: the last ones (review R36 C2) one invisible character in the
+bank's domain (ZWJ, a direction mark), which IDNA 2008 refuses, delivered a ``p=reject``
+spoof under the policy action and hid a forged local sender. R37b closes the class by
+outcome: the author set is USABLE only when it names at least one address and at most ten
+distinct domains, each normalising (IDNA 2008, UTS 46 non-transitional) to LDH labels, no
+address literal; anything else is MALFORMED: DMARC ``fail`` with ``reject``, no query
+(RFC 7489 6.6.1), maillog ``dmarc_reason=malformed-author``. ``local_spoof`` finds a local
+domain among malformed authors by its skeleton (format and ignorable code points removed,
+NFKC, case folded, dot look-alikes as dots); such an author can never be authenticated."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from asspng.domains.index import DomainEntry, DomainIndex
+from asspng.smtp.replies import Reply
+from tests.conftest import FakeClock
+from tests.session.test_v1_checks_e2e import (  # noqa: F401 (the start fixture)
+    BANK,
+    LOCAL,
+    OTHER,
+    OTHER_PEER,
+    RCPT,
+    Start,
+    envelope,
+    greylist_round,
+    layer,
+    plain,
+    records,
+    start,
+)
+from tests.support.fake_dns import FakeDns
+
+MALFORMED = Reply.of(550, "5.7.1 DMARC: malformed author")
+BANK_FORMS = {
+    "ZWJ": "ba\u200dnk.example.net",
+    "ZWNJ": "ba‌nk.example.net",
+    "LRM": f"{BANK}‎",
+    "RLM": f"{BANK}‏",
+    "PDF": f"{BANK}‬",
+    "LRI": f"⁦{BANK}",
+    "one-dot leader": "bank․example.net",
+    "NBSP before the dot": "bank .example.net",
+}
+LOCAL_FORMS = {
+    "ZWJ": "exa\u200dmple.com",
+    "RLM": f"{LOCAL}‏",
+    "NBSP before the dot": "example .com",
+    "one-dot leader": "example․com",
+}
+FILLER = ", ".join(f"a{n}@filler{n}.example" for n in range(11))
+
+
+async def deliver(start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+                  from_value: str | None, subject: str = "Your monthly statement"
+                  ) -> tuple[Reply, dict[str, str], bytes]:
+    proxy = await start(OTHER_PEER, dns=FakeDns(records()))
+    helo, sender = f"mx.{OTHER}", f"x@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    message = plain(sender, subject)
+    field = f"From: {sender}\r\n".encode()
+    message = message.replace(field, b"" if from_value is None
+                              else f"From:{from_value}\r\n".encode("utf-8"))
+    async with proxy.dialog() as c:
+        assert (await envelope(c, helo, sender)).code == 250
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(message + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == sender][-1]
+    wire = b""
+    if reply.code == 250:
+        [wire] = [m for m in proxy.fake.messages if subject.encode() in m]
+    return reply, dict(record.extra), wire
+
+
+@pytest.mark.parametrize("action", ["policy", "score"])
+@pytest.mark.parametrize("form", list(BANK_FORMS))
+async def test_an_invisible_character_in_the_banks_domain_fails_dmarc_with_reject(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        form: str, action: str) -> None:
+    """Review R36 C2 (probe ``test_probe_authors_r36.py``): 250 ``dmarc=permerror()`` under
+    the policy action, 0 points under score. Now 550 under policy, DMARC's reject score
+    (30) under score."""
+    if action == "policy":
+        layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    reply, extra, wire = await deliver(start, etc_dir, fake_clock,
+                                       f" <service@{BANK_FORMS[form]}>")
+    assert extra["dmarc"] == "fail(reject)", (reply, extra)
+    assert extra["dmarc_reason"] == "malformed-author"
+    if action == "policy":
+        assert reply == MALFORMED, (reply, extra)
+    else:
+        assert reply.code == 250 and b"dmarc=30" in wire, (reply, extra)
+
+
+@pytest.mark.parametrize("form", list(LOCAL_FORMS))
+async def test_a_local_domain_in_a_malformed_form_is_a_forged_local_sender(
+        start: Start, etc_dir: Path, fake_clock: FakeClock, form: str) -> None:  # noqa: F811
+    """Review R36 C2: ``carol@exa`` ZWJ ``mple.com`` or ``carol@example.com`` RLM was 250
+    without a score. Its skeleton is the local domain: ``local_spoof`` hits, and with
+    DMARC's reject score the default score action refuses the message (50 points)."""
+    reply, extra, _ = await deliver(start, etc_dir, fake_clock,
+                                    f" carol@{LOCAL_FORMS[form]}", "Lunch")
+    assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, extra)
+    assert extra["dmarc_reason"] == "malformed-author"
+
+
+@pytest.mark.parametrize("author", ["carol@ä.example.com",
+                                    "carol@ｅｘａｍｐｌｅ.com",
+                                    "carol@sub.example.com"])
+async def test_a_local_author_among_more_than_ten_is_found(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, author: str) -> None:
+    """Review R36 I1: among more than ten authors a non-ASCII subdomain of a local domain
+    served with its subdomains, or its fullwidth form, was not found: 250 with DMARC's 30
+    points only. Found by its skeleton now: 554 under the default score action."""
+    import tests.session.test_v1_checks_e2e as e2e
+    index = DomainIndex([DomainEntry(LOCAL, True)])  # example.com with its subdomains
+    monkeypatch.setattr(e2e, "local", lambda: index)
+    reply, extra, _ = await deliver(start, etc_dir, fake_clock, f" {author}, {FILLER}",
+                                    "Lunch")
+    assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, extra)
+    assert extra["dmarc"] == "fail(reject)" and extra["dmarc_reason"] == "malformed-author"
+
+
+@pytest.mark.parametrize("value", [None, "", " undisclosed-recipients:;", " user@[192.0.2.1]",
+                                   " nobody"])
+async def test_no_usable_author_fails_dmarc_with_reject(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        value: str | None) -> None:
+    """No ``From:``, an empty or group-only one, an address literal, an address without a
+    domain: ``permerror`` without a policy before (spec 10 (c)'s limit), ``fail(reject)``
+    now, without a query."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    reply, extra, _ = await deliver(start, etc_dir, fake_clock, value)
+    assert reply == MALFORMED, (reply, extra)
+    assert extra["dmarc"] == "fail(reject)" and extra["dmarc_reason"] == "malformed-author"
+
+
+@pytest.mark.parametrize("value,dmarc", [
+    (f" x@{OTHER}", "none()"),
+    (f' "boss@{BANK}" <x@{OTHER}>', "none()"),  # an address in a display name: no author
+    (f" Service <service@{BANK}>", "fail(reject)"),
+])
+async def test_legitimate_and_ordinary_authors_keep_their_verdict(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        value: str, dmarc: str) -> None:
+    reply, extra, _ = await deliver(start, etc_dir, fake_clock, value)
+    assert extra["dmarc"] == dmarc and "dmarc_reason" not in extra, (reply, extra)
+    assert reply.code == 250

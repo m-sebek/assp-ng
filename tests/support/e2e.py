@@ -36,7 +36,8 @@ from tests.support.smtp_client import SmtpDialog, client_tls_context, smtp_dialo
 
 HOSTNAME = "proxy.test"
 LOCAL_DOMAIN = "example.com"
-BODY = b"Subject: hello\r\n\r\nhello world\r\n"
+# an ordinary message: with its author (ruling R37b: no From: fails DMARC with reject)
+BODY = b"From: sender@remote.test\r\nSubject: hello\r\n\r\nhello world\r\n"
 AUTH_PLAIN = base64.b64encode(b"\0test\0secret").decode()  # FakeMta's valid credentials
 
 

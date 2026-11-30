@@ -22,6 +22,7 @@ from asspng.checks.message import (
     author_domains,
     authors,
     from_addresses,
+    MAX_AUTHOR_DOMAINS,
     parse_message,
     read_author_domains,
 )
@@ -208,7 +209,7 @@ def test_raw_author_domains_are_deduplicated_before_any_idna_work(
     addresses = [f"a{n}@Bänk.{'EXAMPLE' if n % 2 else 'example'}" for n in range(15000)]
     found = read_author_domains(addresses)
     assert found.domains == ("xn--bnk-qla.example",) and found.count == 1
-    assert not found.too_many and found.unnormalised == ()
+    assert not found.too_many and found.raw == ("bänk.example",)
     assert len(calls.names) == 1
 
 
@@ -222,8 +223,9 @@ def test_more_than_ten_raw_author_domains_normalise_no_non_ascii_one(
     addresses = ["x@bank.example"] + [f"a@ä{n}.ö.ü.é" for n in range(15000)]
     found = read_author_domains(addresses)
     assert found.count == 15001 and found.too_many
+    assert found.malformed == f"more than {MAX_AUTHOR_DOMAINS} author domains"
     assert found.domains == ("bank.example",)
-    assert len(found.unnormalised) == 15000 and found.unnormalised[0] == "ä0.ö.ü.é"
+    assert len(found.raw) == 15001 and found.raw[1] == "ä0.ö.ü.é"
     assert calls.names == []
     ten = [f"a@ä{n}.example" for n in range(10)]
     found = read_author_domains(ten)
@@ -232,6 +234,52 @@ def test_more_than_ten_raw_author_domains_normalise_no_non_ascii_one(
     assert author_domains(ten) == found.domains
 
 
-def test_literals_and_invalid_ascii_names_do_not_count() -> None:
-    found = read_author_domains(["a@[192.0.2.1]", "b@x..example", "c@", "d", "e@ok.example"])
-    assert (found.domains, found.count) == (("ok.example",), 1)
+def test_literals_and_invalid_names_make_the_set_malformed() -> None:
+    """Ruling R37b: an author the reader cannot use is no longer left out silently."""
+    found = read_author_domains(["a@[192.0.2.1]", "b@x..example", "e@ok.example"])
+    assert found.domains == ("ok.example",) and found.count == 3
+    assert found.raw == ("[192.0.2.1]", "x..example", "ok.example")
+    assert found.malformed == "an address literal"
+    assert read_author_domains(["b@x..example", "e@ok.example"]).malformed == (
+        "a domain that does not normalise")
+    assert read_author_domains(["c@", "e@ok.example"]).malformed == (
+        "an address without a domain")
+    assert read_author_domains(["d", "e@ok.example"]).malformed == (
+        "an address without a domain")
+    assert read_author_domains([]).malformed == "no author"
+    assert read_author_domains(["a@_x.example"]).malformed == (
+        "a domain that does not normalise")
+
+
+@pytest.mark.parametrize("domain", [
+    "ba\u200dnk.example.net", "ba\u200cnk.example.net", "bank.example.net\u200e",
+    "bank.example.net\u200f", "bank.example.net\u202c", "\u2066bank.example.net",
+    "bank\u2024example.net", "bank\u00a0.example.net", "bank\u2000.example.net"])
+def test_an_author_domain_that_does_not_normalise_makes_the_set_malformed(
+        domain: str) -> None:
+    """Review R36 C2: the reader dropped these authors (``count`` 1, ``domains`` empty) and
+    DMARC was permerror without a policy."""
+    found = read_author_domains([f"service@{domain}"])
+    assert found.malformed == "a domain that does not normalise", domain
+    assert found.domains == () and found.raw == (domain.lower().rstrip("."),)
+
+
+@pytest.mark.parametrize("header,domains", [
+    (b"From: Service <service@Bank.Example.NET>\r\n", ("bank.example.net",)),
+    (b"From: \"boss@bank.example\" <x@sender.example>\r\n", ("sender.example",)),
+    ("From: <service@b\u00e4nk.example.net>\r\n".encode(), ("xn--bnk-qla.example.net",)),
+    (b"From: <service@xn--bnk-qla.example.net>\r\n", ("xn--bnk-qla.example.net",)),
+    ("From: <a@\uff45\uff58\uff41\uff4d\uff50\uff4c\uff45.com>\r\n".encode(),
+     ("example.com",)),
+    ("From: <a@ba\u2060nk.example.net>\r\n".encode(), ("bank.example.net",)),
+])
+def test_usable_authors(header: bytes, domains: tuple[str, ...]) -> None:
+    found = read_author_domains(author_addresses(header))
+    assert found.malformed == "" and found.domains == domains
+
+
+@pytest.mark.parametrize("header", [b"To: x@example.net\r\n", b"From:\r\n",
+                                    b"From: undisclosed-recipients:;\r\n",
+                                    b"From: user@[192.0.2.1]\r\n", b"From: nobody\r\n"])
+def test_no_usable_author(header: bytes) -> None:
+    assert read_author_domains(author_addresses(header)).malformed
