@@ -162,7 +162,9 @@ allowlist zone (7 by default), the sender domain's MX, A and AAAA, the PTR looku
 running SPF evaluation (at most `checks.spf.threads`, 32, in all). With one author it is about
 20. At `limits.instance.concurrent` (500) that is up to 20 000 outstanding queries. A resolver
 that runs out of room drops or delays everyone's queries; those count as DNS trouble
-(temporary errors), so DMARC and `local_spoof` then stay neutral for the messages concerned.
+(temporary errors): the DNS lists and the sender domain check stay neutral, but a DMARC
+temporary error is answered 451 (the sender retries), so a starved resolver delays the mail
+of every domain that publishes DMARC.
 For a busy server give unbound more room than Debian's defaults (1024 queries per thread,
 4096 outgoing ports per thread):
 
@@ -349,14 +351,21 @@ networks and authenticated users never get it, and a tempfailed message adds no 
 score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=unevaluated`, the
 log has one INFO line per check with the client network and the reason, and the health
 endpoint counts `unevaluated_<check>`. Seeing these regularly means the server is short of
-threads, workers or CPU for its load. The proxy also watches its own event loop: a stall of
-250 ms or more logs `the event loop stalled for N ms` and counts as `loop_stall`. A DNS answer
-or a check's wait that a stall made late (100 ms or more) at the end of DATA is not evaluated
-either (a DKIM key of a local or aligned signature, any DMARC lookup, the checks' own waits);
-on an on-time loop a slow DNS answer stays a temporary DNS error, neutral. Before DATA
-(greylisting, the HELO and rate checks) a check that ran out of time is only logged and
-counted. A slow or failing state store (Redis) never tempfails: `same_subject` is then
-neutral and counts `same_subject_state`.
+threads, workers or CPU for its load. A DMARC temporary error is answered 451 too, whatever
+its cause (`dmarc=temperror(...)` in the maillog): a sender domain whose `_dmarc` or DKIM key
+DNS is broken (SERVFAIL, name servers that do not answer) gets 451 until it is fixed, and its
+mail bounces after the sender's queue lifetime. This is intended: the proxy cannot tell its
+own lateness from the sender's DNS trouble reliably enough to let a possible spoof through.
+The same holds for a message from a local domain that no signature or SPF authenticates and
+whose evidence had a temporary error. The proxy also watches its own event loop: a stall of
+250 ms or more logs `the event loop stalled for N ms` and counts as `loop_stall`; a DNS
+answer or a wait that a stall made late shows in the maillog field `late` and the counter
+`dns_late`. Before DATA (greylisting, the HELO and rate checks) a check that ran out of time
+is only logged and counted. A slow or failing state store (Redis) never tempfails:
+`same_subject` is then neutral and counts `same_subject_state`. A message whose `From:`
+names no usable author (none, an address literal, a domain with invisible or direction
+characters, more than ten domains) fails DMARC with the reject policy
+(`dmarc_reason=malformed-author`).
 
 DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
 `checks.dkim.timeout_ms` (default 15 s, twice the slowest legitimate message measured on a CPU
