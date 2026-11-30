@@ -23,7 +23,8 @@ class FakeDns(Dns):
     a query for a name in ``delays`` (lower case, no final dot) that many seconds instead (a
     name server that never answers: a large value). Like the core resolver (``AsyncDns``,
     ``timeouts.dns``) a query ends after at most ``lifetime_s``, on the loop's clock, with the
-    status ``error``, or ``late`` when the expiry was LATE (ruling R36; None: never).
+    status ``error``, or ``late`` when the expiry was LATE (ruling R36; None: never); a
+    single lifetime timer, not dnspython's attempts (``query``).
 
     pyspf resolves synchronously in the check pool, through its own hook: ``spf_lookup`` (for
     ``spf.DNSLookup``) answers from the same table, so one ``FakeDns`` serves every check (the
@@ -53,9 +54,11 @@ class FakeDns(Dns):
 
     async def query(self, name: str, rdtype: str) -> Answer:
         """The answer arrives after the name's delay; the query waits for it at most
-        ``lifetime_s`` on the loop's clock, as the core resolver over dnspython does: after
-        a stall the expired lifetime timer runs before the answer's wakeup, so it wins even
-        when the answer had arrived (review R35 C1)."""
+        ``lifetime_s`` on the loop's clock: after a stall the expired lifetime timer runs
+        before the answer's wakeup, so it wins even when the answer had arrived (review R35
+        C1). One timer and one name server: dnspython's per-attempt timer and its move to
+        the next server (review R36 C1) are not modelled; ``tests.support.loopback_dns``
+        runs the real resolver for that."""
         self.calls.append((name, rdtype))
         delay = self._delay(name)
         if delay:

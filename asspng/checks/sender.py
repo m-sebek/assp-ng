@@ -58,6 +58,7 @@ class SenderDomainCheck:
     name = "sender_domain"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "sender_domain"  # shows "unevaluated" (review R36 N4)
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
         if trigger is Phase.MAIL:

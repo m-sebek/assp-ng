@@ -35,6 +35,7 @@ class PtrCheck:
     name = "ptr"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "ptr"  # shows "unevaluated" (review R36 N4)
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
         if trigger is not Phase.HEADER or not ctx.session.relay:

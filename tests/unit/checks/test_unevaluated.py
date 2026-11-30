@@ -178,3 +178,25 @@ async def test_the_debug_tap_shows_it(etc_dir: Path) -> None:
     assert any("check=dkim outcome=unevaluated" in line and "reason=no thread in time" in line
                for line in lines), lines
     assert any("check=unevaluated outcome=tempfail" in line for line in lines), lines
+
+
+@pytest.mark.parametrize("name", ["sender_domain", "dnsbl", "rwl", "ptr"])
+async def test_the_dns_checks_name_their_maillog_field(etc_dir: Path, name: str) -> None:
+    """Review R36 N4: a 451 caused by ``sender_domain``, ``dnsbl``, ``rwl`` or ``ptr``
+    showed no maillog field naming the check."""
+    from asspng.checks.dnsbl import DnsblCheck, RwlCheck
+    from asspng.checks.ptr import PtrCheck
+    from asspng.checks.sender import SenderDomainCheck
+    real = {"sender_domain": SenderDomainCheck, "dnsbl": DnsblCheck, "rwl": RwlCheck,
+            "ptr": PtrCheck}[name]
+
+    class Slow(real):  # type: ignore[valid-type,misc]
+        async def run(self, ctx: object, phase: Phase) -> CheckResult:
+            await asyncio.sleep(10)
+            raise AssertionError("not reached")
+    check = Slow()
+    assert check.maillog_field == name
+    env = Env(etc_dir, domain_policy=policy(**{name: "score"})
+              + f"checks.{name}.timeout_ms = 20\n")
+    assert await end_of_data(env, cast(Any, check)) == (Outcome.TEMPFAIL, UNCHECKED)
+    assert env.txn is not None and env.txn.log == {name: "unevaluated"}

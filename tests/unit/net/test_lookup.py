@@ -117,8 +117,9 @@ async def test_unsupported_rdtype_raises() -> None:
 
 
 class LifetimeResolver:
-    """dnspython's lifetime as a timer on the loop: the query ends with LifetimeTimeout
-    ``lifetime`` after it started, whatever happens meanwhile."""
+    """A resolver double whose query ends with LifetimeTimeout ``lifetime`` after it
+    started, whatever happens meanwhile: one timer, no attempts and no second name server
+    (dnspython's real behaviour is tested over loopback servers below)."""
 
     async def resolve(self, qname: Any, rdtype: str, *, lifetime: float, **kw: Any) -> Any:
         import asyncio

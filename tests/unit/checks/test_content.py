@@ -315,3 +315,24 @@ async def test_a_state_wait_that_ended_late_is_not_evaluated(
             await SameSubjectCheck().run(e.ctx, Phase.HEADER)
     finally:
         looplag.LOOP_LAG = saved
+
+
+async def test_a_parse_that_leaves_the_store_no_time_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review R36 N2: when the parse used the budget, a store timeout is the proxy's own
+    budget, not a slow store: with less than ``STORE_FLOOR_S`` left after the parse it is
+    not evaluated."""
+    from asspng.checks import content
+    e = env(etc_dir, fake_clock)
+    e.ctx.state = cast(Any, SlowStore(0.5))
+    parsed_message = ParsedMessage(fields=(("Subject", "x"),), subject="Special offer 1",
+                                   from_addresses=(), from_fields=0, received=(),
+                                   body_text="", charsets=(), header_text="")
+
+    async def slow_parse(ctx: object, budget_s: float) -> ParsedMessage:
+        await asyncio.sleep(budget_s - 0.1)  # ends 50 ms before the store's deadline
+        return parsed_message
+    monkeypatch.setattr(content, "parsed", slow_parse)
+    with pytest.raises(Unevaluated, match="no time"):
+        await SameSubjectCheck().run(e.ctx, Phase.HEADER)
+    assert content.STORE_FLOOR_S == 0.1

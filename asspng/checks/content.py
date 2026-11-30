@@ -28,6 +28,9 @@ from asspng.smtp.replies import Reply
 from asspng.state.base import StateError
 
 _log = logging.getLogger(__name__)
+# Less than this left for the state store after the parse: a store timeout is the proxy's
+# own budget (the parse used it), not a slow store (review R36 N2).
+STORE_FLOOR_S = 0.1
 
 R_LOOP = Reply.of(554, "5.4.6 Routing loop detected")
 _MAX_TOTAL = 100  # RFC 5321 6.3: more Received fields than this is a loop
@@ -48,7 +51,8 @@ class SameSubjectCheck:
     state store is neutral, logged and counted (``same_subject_state``), never "not
     evaluated": the store's trouble is no evidence about the message, and the engine's
     timeout would answer every message 451. A wait for the store that ended LATE (ruling
-    R36: the event loop's lateness) is not evaluated."""
+    R36: the event loop's lateness), or that had less than ``STORE_FLOOR_S`` left after the
+    parse, is not evaluated: the proxy's own budget."""
 
     name = "same_subject"
     phases = frozenset({Phase.HEADER})
@@ -64,6 +68,7 @@ class SameSubjectCheck:
         started = time.monotonic()
         deadline = started + wait_budget(budget_s)
         message = await parsed(ctx, budget_s)
+        left_s = deadline - time.monotonic()  # for the state store
         key = normalize_subject(message.subject)
         if not key:
             return NEUTRAL
@@ -83,6 +88,9 @@ class SameSubjectCheck:
         except TimeoutError:
             if late(started, deadline):
                 raise Unevaluated("the wait for the state store ended late",
+                                  self.maillog_field) from None
+            if left_s < STORE_FLOOR_S:
+                raise Unevaluated("the parse left the state store no time",
                                   self.maillog_field) from None
             what = "did not answer in time"
         except StateError as exc:  # the type only: never a key

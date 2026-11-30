@@ -235,6 +235,7 @@ class DnsblCheck:
     name = "dnsbl"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "dnsbl"  # shows "unevaluated" (review R36 N4)
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
         _prefetch(ctx, trigger, "dnsbl", zones_of(ctx, "dnsbl.zones"))
@@ -323,6 +324,7 @@ class RwlCheck:
     name = "rwl"
     phases = frozenset({Phase.HEADER})
     exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "rwl"  # shows "unevaluated" (review R36 N4)
 
     def prefetch(self, ctx: CheckContext, trigger: Phase) -> None:
         _prefetch(ctx, trigger, "rwl", zones_of(ctx, "rwl.zones"))
