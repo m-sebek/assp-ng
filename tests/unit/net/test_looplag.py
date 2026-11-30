@@ -79,3 +79,41 @@ def test_the_late_rule(monkeypatch: pytest.MonkeyPatch) -> None:
     lag.record(11.0, 11.12)
     assert late(10.0, 13.0, now=13.0)  # 120 ms of stall inside the window
     assert not late(12.0, 13.0, now=13.0)  # that stall was before this window
+
+
+async def test_a_stall_in_progress_counts_before_the_heartbeat_runs() -> None:
+    """Review R36 C1: after a stall the resolver's task can run before the heartbeat in the
+    same loop iteration, so a stall the heartbeat has not recorded yet must count: the beat
+    that is overdue marks the stall in progress."""
+    lag = LoopLag()
+    lag.start()
+    try:
+        await asyncio.sleep(0.12)
+        seen: list[float] = []
+        before = time.monotonic()
+
+        def stall_then_ask() -> None:
+            time.sleep(0.3)
+            seen.append(lag.stalled_between(before, time.monotonic()))
+        asyncio.get_running_loop().call_soon(stall_then_ask)
+        await asyncio.sleep(0.12)
+        assert 0.25 <= seen[0] <= 0.4, seen
+    finally:
+        await lag.stop()
+
+
+async def test_a_stall_is_recorded_from_the_previous_beat() -> None:
+    """Review R36 N3: the stall may begin right after the previous beat ran, up to 50 ms
+    before the late beat's schedule; the recorded interval starts at the previous beat (a
+    150 ms sleep was recorded as 0.101 s)."""
+    lag = LoopLag()
+    lag.start()
+    try:
+        await asyncio.sleep(0.12)
+        before = time.monotonic()
+        time.sleep(0.15)
+        after = time.monotonic()
+        await asyncio.sleep(0.12)
+        assert lag.stalled_between(before - 0.1, after + 0.1) >= 0.15
+    finally:
+        await lag.stop()

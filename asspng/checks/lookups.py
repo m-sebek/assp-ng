@@ -16,10 +16,15 @@ import asyncio
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from functools import partial
+from typing import TYPE_CHECKING
 
 from asspng.log.debug import DNS
 from asspng.net.looplag import late
 from asspng.net.lookup import Answer, Dns
+
+if TYPE_CHECKING:
+    from asspng.checks.base import TransactionInfo
+    from asspng.checks.services import CheckServices
 
 
 class Lookups:
@@ -86,6 +91,19 @@ class Lookups:
     def _line(self, text: str) -> None:
         if self._tap is not None:
             self._tap(DNS, text)
+
+
+def note_late(txn: TransactionInfo | None, services: CheckServices | None,
+              check: str) -> None:
+    """Note that ``check`` saw a LATE DNS answer or wait (ruling R36): the maillog field
+    ``late`` lists such checks and the health counter ``dns_late`` counts them. A diagnostic
+    only since ruling R37a: the answer is read like an error."""
+    if txn is not None:
+        seen = txn.log.get("late", "")
+        if check not in seen.split(","):
+            txn.log["late"] = f"{seen},{check}" if seen else check
+    if services is not None:
+        services.health("dns_late")
 
 
 async def collect_answers(lookups: Lookups, keys: Sequence[str], timeout_s: float

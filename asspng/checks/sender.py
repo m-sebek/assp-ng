@@ -15,7 +15,7 @@ from asspng.checks.base import (
     Unevaluated,
     wait_budget,
 )
-from asspng.checks.lookups import collect_answers
+from asspng.checks.lookups import collect_answers, note_late
 from asspng.checks.message import author_domains, transaction_author_domains
 from asspng.checks.services import CheckServices
 from asspng.domains.index import DomainIndex
@@ -47,8 +47,8 @@ def _known_tld(ctx: CheckContext, domain: str) -> bool:
 
 class SenderDomainCheck:
     """Outcomes ``invalid_tld``, ``no_mx_no_a`` (also a null MX, RFC 7505) and ``no_mx``.
-    A lookup that fails, times out or answers with an error is neutral; one that ended LATE
-    (ruling R36: the proxy's lateness) where its answer could decide is not evaluated."""
+    A lookup that fails, times out, answers with an error or ended LATE is neutral (ruling
+    R37a: a LATE answer is a diagnostic, noted in the maillog field ``late``)."""
 
     name = "sender_domain"
     phases = frozenset({Phase.HEADER})
@@ -82,8 +82,8 @@ class SenderDomainCheck:
         answers = await collect_answers(
             ctx.lookups, [f"t{number}:{k}" for k in ("mx", "a", "aaaa")], timeout_s)
         mx, a, aaaa = answers
-        if mx is not None and mx.status == "late":
-            raise Unevaluated("the sender domain's MX lookup ended late")
+        if any(x is not None and x.status == "late" for x in answers):
+            note_late(ctx.txn, ctx.services, self.name)
         if mx is None or (mx.status != "ok" and mx.status not in _EMPTY):
             return NEUTRAL
         if mx.status == "ok":
@@ -92,8 +92,6 @@ class SenderDomainCheck:
             return NEUTRAL
         if any(x is not None and x.status == "ok" for x in (a, aaaa)):
             return self._hit(ctx, "no_mx", f"sender domain {domain} has no MX")
-        if any(x is not None and x.status == "late" for x in (a, aaaa)):
-            raise Unevaluated("the sender domain's address lookup ended late")
         if all(x is not None and x.status in _EMPTY for x in (a, aaaa)):
             return self._hit(ctx, "no_mx_no_a",
                              f"sender domain {domain} has no MX and no address")
@@ -200,20 +198,23 @@ class LocalSpoofCheck:
     def _status(ctx: CheckContext, services: CheckServices, domain: str,
                 is_envelope: bool) -> str:
         """``forged`` when the evidence says ``domain`` is not authenticated; ``ok`` when SPF
-        or DKIM passed for it, its own check hit a temporary error (ruling R16: DNS trouble
-        is neutral), or the evidence is missing because DKIM (or for the envelope domain
-        SPF) was not run (off, exempt); ``unevaluated`` when that evidence is missing because
+        or DKIM passed for it, or the evidence is missing because DKIM (or for the envelope
+        domain SPF) was not run (off, exempt); ``unevaluated`` when, without a pass, a
+        covering signature or the envelope's SPF is ``temperror`` (ruling R37a: any
+        temporary error is the 451, whatever its cause) or the evidence is missing because
         the proxy could not evaluate it (ruling R34)."""
         txn = ctx.txn
         assert txn is not None
         dkim, spf = txn.auth.dkim, txn.auth.spf
-        if dkim is not None and any(sig.result in ("pass", "temperror")
-                                    and _dkim_covers(services, sig, domain) for sig in dkim):
+        covering = [sig for sig in dkim or () if _dkim_covers(services, sig, domain)]
+        own_spf = (is_envelope and spf is not None and spf.identity == "mailfrom"
+                   and spf.domain == domain)
+        if any(sig.result == "pass" for sig in covering) or (
+                own_spf and spf is not None and spf.result == "pass"):
             return "ok"
-        if is_envelope and spf is not None and (
-                spf.identity == "mailfrom" and spf.domain == domain
-                and spf.result in ("pass", "temperror")):
-            return "ok"
+        if any(sig.result == "temperror" for sig in covering) or (
+                own_spf and spf is not None and spf.result == "temperror"):
+            return "unevaluated"
         # a missing result is not evaluated unless its check positively did not run (off,
         # exempt, no originating address: ruling R35, a missing result is never neutral)
         if dkim is None:

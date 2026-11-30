@@ -56,7 +56,7 @@ class _Error(Exception):
 
 
 class _Late(_Error):
-    """The query's lifetime expired LATE (ruling R36): the proxy's lateness."""
+    """The query's lifetime expired LATE (ruling R36): a diagnostic since R37a."""
 
 
 async def _find(dns: Dns, name: str) -> DmarcRecord | None:
@@ -77,17 +77,19 @@ def _aligned(psl: PublicSuffixList, mode: str, from_domain: str, domain: str) ->
 
 
 def _unprovable(psl: PublicSuffixList, record: DmarcRecord, from_domain: str,
-                spf: SpfResult | None, dkim: Sequence[DkimSignature] | None) -> bool:
-    """Whether the evidence for a failure is missing or temporary: DKIM or SPF was not
-    evaluated (``None``: off, exempt, pool busy, timeout, no originating address), an aligned
-    signature has a temporary error, or SPF has a temporary error for an aligned domain. Our
-    own trouble must never turn into a DMARC failure."""
-    if dkim is None or spf is None:
-        return True
-    if any(sig.result == "temperror" and _aligned(psl, record.adkim, from_domain, sig.domain)
-           for sig in dkim):
-        return True
-    return spf.result == "temperror" and _aligned(psl, record.aspf, from_domain, spf.domain)
+                spf: SpfResult | None, dkim: Sequence[DkimSignature] | None) -> str:
+    """Why the evidence for a failure is temporary or missing, or "": an aligned signature
+    or SPF for an aligned domain has a temporary error (``temporary``), or DKIM or SPF was
+    not evaluated (``missing``: off, exempt, pool busy, timeout, no originating address).
+    Our own trouble must never turn into a DMARC failure."""
+    if dkim is not None and any(
+            sig.result == "temperror" and _aligned(psl, record.adkim, from_domain, sig.domain)
+            for sig in dkim):
+        return "temporary"
+    if spf is not None and spf.result == "temperror" and _aligned(
+            psl, record.aspf, from_domain, spf.domain):
+        return "temporary"
+    return "missing" if dkim is None or spf is None else ""
 
 
 async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
@@ -95,9 +97,8 @@ async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
                          dkim: Sequence[DkimSignature] | None) -> DmarcResult:
     """DMARC result for the (normalised) author domain from the SPF and DKIM results.
     ``None`` means that check was not evaluated; without an aligned pass the result is then
-    ``temperror`` (neutral), never ``fail``, as it is when an aligned result is temporary.
-    A ``_dmarc`` query whose lifetime expired LATE gives the result ``late`` (ruling R36:
-    not evaluated, whatever the policy)."""
+    ``temperror``, never ``fail``, as it is when an aligned result is temporary or a
+    ``_dmarc`` query fails; ``cause`` says which (``DmarcResult``)."""
     try:
         record = await _find(dns, f"_dmarc.{from_domain}")
         policy = record.p if record is not None else ""
@@ -108,9 +109,9 @@ async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
                 if record is not None:
                     policy = record.sp or record.p
     except _Late:
-        return DmarcResult("late", from_domain, "")
+        return DmarcResult("temperror", from_domain, "", cause="late")
     except _Error:
-        return DmarcResult("temperror", from_domain, "")
+        return DmarcResult("temperror", from_domain, "", cause="dns")
     if record is None:
         return DmarcResult("none", from_domain, "")
     if record.pct < 100 or record.testing:
@@ -122,6 +123,7 @@ async def evaluate_dmarc(dns: Dns, psl: PublicSuffixList, from_domain: str,
         for sig in dkim)
     if spf_ok or dkim_ok:
         return DmarcResult("pass", from_domain, policy)
-    if _unprovable(psl, record, from_domain, spf, dkim):
-        return DmarcResult("temperror", from_domain, policy)
+    cause = _unprovable(psl, record, from_domain, spf, dkim)
+    if cause:
+        return DmarcResult("temperror", from_domain, policy, cause=cause)
     return DmarcResult("fail", from_domain, policy)

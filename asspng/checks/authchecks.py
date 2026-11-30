@@ -17,10 +17,11 @@ from asspng.checks.base import (
     CheckContext,
     CheckResult,
     Phase,
+    TransactionInfo,
     Unevaluated,
     wait_budget,
 )
-from asspng.checks.lookups import Lookups
+from asspng.checks.lookups import Lookups, note_late
 from asspng.checks.message import (
     MAX_AUTHOR_DOMAINS,
     authors_domains,
@@ -211,10 +212,9 @@ class DkimCheck:
     and the core resolver. The job goes to a worker once the lookups are in, or when
     ``DKIM_KEYS_SHARE`` of the budget is over, with the records as data: a lookup that ended
     with an error, or still pending when that share ends, is a ``temperror`` signature and
-    holds no worker, unless it ended LATE (ruling R36: the resolver's lifetime expired late,
-    or the share ended late or held 100 ms of event-loop stall): that is our own lateness,
-    not evaluated for a signature of rank 0 or 1, ``temperror`` for rank 2. A signature over
-    the size
+    holds no worker, LATE or not (ruling R37a: DMARC's and ``local_spoof``'s temperror for an
+    aligned or local signature is the 451; a LATE lookup is noted in the maillog field
+    ``late``). A signature over the size
     bounds is ``permerror`` unseen (ruling R29), and so is one that needs a body variant
     beyond ``checks.dkim.max_body_variants`` (ruling R31). The job ends two margins before
     the check's budget. Ruling R34: a message with signatures whose job could not run or
@@ -262,12 +262,8 @@ class DkimCheck:
             keys_s = timeout_s * DKIM_KEYS_SHARE
             keys, pending, ended_late = await _dkim_keys(lookups, services.dns, txn.number,
                                                          chosen, started + keys_s)
-            if pending and late(started, started + keys_s):
-                ended_late |= pending  # the keys budget ended late (ruling R36)
-            if any(sig.key in ended_late and priority(sig.domain) <= RANKED_EVIDENCE
-                   for sig in chosen):
-                raise Unevaluated("a key lookup of a local or aligned signature ended late",
-                                  "dkim")
+            if ended_late or (pending and late(started, started + keys_s)):
+                note_late(txn, services, "dkim")  # a diagnostic: temperror (ruling R37a)
             if not any(_needs_worker(sig, keys) for sig in chosen):
                 return [DkimSignature(sig.domain, sig.selector, "permerror") for sig in chosen]
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
@@ -404,14 +400,14 @@ class DmarcCheck:
     ruling R36) fail with the reject policy; no author at all is
     ``permerror``. ``dmarc.action`` says what a failure leads to: ``score`` adds the score
     of the published policy; ``policy`` follows it (``reject`` refuses the message,
-    ``quarantine`` marks it). It fails only on evidence: with ``spf`` or ``dkim`` not
-    evaluated (off, exempt, no originating address) the result is ``temperror``, which is
-    neutral, as it is when the ``_dmarc`` queries do not answer within the check's
-    timeout on an on-time loop. Ruling R34: when SPF or DKIM could not be evaluated because
-    of the proxy's own resources and no aligned pass decides, DMARC is not evaluated either
-    (the message is tempfailed in score mode). Ruling R36: nor is it when a ``_dmarc``
-    query of any author ended LATE (its lifetime expired late) or the check's own wait
-    did, whatever the policy."""
+    ``quarantine`` marks it). It fails only on evidence. Ruling R37a: a ``temperror`` for
+    any cause (a ``_dmarc`` lookup of an author or its organisational domain that errors,
+    times out or ended LATE; an aligned DKIM key or SPF ``temperror``; the check's own wait
+    expiring; SPF or DKIM that the proxy could not evaluate, ruling R34) is not evaluated:
+    the 451 in block or score mode. A failure of any author domain decides first (the
+    strictest policy), then any temperror. Only a ``temperror`` because SPF or DKIM
+    positively did not run (off, exempt, no originating address) stays neutral: a retry
+    could not change it."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
@@ -442,6 +438,7 @@ class DmarcCheck:
         budget_s = wait_budget(cast(int, ctx.setting("checks.dmarc.timeout_ms")) / 1000)
         started = time.monotonic()
         deadline = asyncio.get_running_loop().time() + budget_s
+        outcomes: list[DmarcResult] = []
         found = transaction_author_domains(txn)
         domains = found.domains
         if found.too_many:
@@ -457,28 +454,35 @@ class DmarcCheck:
                     async with asyncio.timeout_at(deadline):
                         return await evaluate_dmarc(dns, psl, domain, spf, dkim)
                 except TimeoutError:  # the _dmarc queries did not answer in time
-                    if late(started, started + budget_s):
-                        return DmarcResult("late", domain, "")
-                    return DmarcResult("temperror", domain, "")
-            try:
-                outcomes = await asyncio.gather(*(one(domain) for domain in domains))
-            except Exception:  # a lookup that failed
-                return NEUTRAL
-            ended_late = [o.domain for o in outcomes if o.result == "late"]
-            if ended_late:  # whatever the policy (ruling R36)
-                raise Unevaluated(f"the DMARC lookup of {','.join(ended_late)} ended late",
-                                  "dmarc")
+                    cause = "late" if late(started, started + budget_s) else "timeout"
+                    return DmarcResult("temperror", domain, "", cause=cause)
+                except Exception:  # a lookup that failed (cancelled): no evidence
+                    return DmarcResult("temperror", domain, "", cause="dns")
+            outcomes = list(await asyncio.gather(*(one(domain) for domain in domains)))
+            if any(o.cause == "late" for o in outcomes):
+                note_late(txn, ctx.services, self.name)
             outcome = _strictest(outcomes)
         txn.auth.dmarc = outcome
         txn.log["dmarc"] = f"{outcome.result}({outcome.policy})"
-        # a missing result is not evaluated unless its check positively did not run
-        # (ruling R35: a missing result is never neutral)
+        if outcome.result == "temperror":  # no author domain fails (_strictest)
+            self._tempfail(txn, outcomes)
+        return self._decide(ctx, outcome)
+
+    @staticmethod
+    def _tempfail(txn: TransactionInfo, outcomes: Sequence[DmarcResult]) -> None:
+        """Ruling R37a: a DMARC temperror is not evaluated (the 451), unless every author's
+        temperror is due only to SPF or DKIM that positively did not run (off, exempt, no
+        originating address: a retry would not change it; ruling R35, a missing result of
+        a check that ran is never neutral)."""
         missing = [name for name in ("spf", "dkim")
                    if getattr(txn.auth, name) is None and name not in txn.skipped]
-        if outcome.result == "temperror" and outcome.policy and missing:
-            # a published policy and no aligned pass: the missing evidence decides (R34)
-            raise Unevaluated(f"{' and '.join(missing)} not evaluated")
-        return self._decide(ctx, outcome)
+        for o in outcomes:
+            if o.result != "temperror":
+                continue
+            if o.cause != "missing":
+                raise Unevaluated(f"DMARC temperror ({o.cause}) for {o.domain}")
+            if missing:
+                raise Unevaluated(f"{' and '.join(missing)} not evaluated")
 
     @staticmethod
     def _decide(ctx: CheckContext, outcome: DmarcResult) -> CheckResult:

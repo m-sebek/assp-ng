@@ -140,3 +140,34 @@ async def test_a_lifetime_expiry_during_a_stall_is_late(
     assert await resolver.query("example.org", "TXT") == Answer("error")
     asyncio.get_running_loop().call_later(0.05, time.sleep, 0.4)
     assert await resolver.query("example.org", "TXT") == Answer("late")
+
+
+async def test_two_name_servers_and_a_stall_just_past_the_deadline_are_late() -> None:
+    """Review R36 C1: with two name servers dnspython's attempt timer ends the query and
+    ``LifetimeTimeout`` is raised in the same task step, before the heartbeat records the
+    stall: the expiry read as ``error``. The monitor now counts the stall in progress: the
+    status is ``late`` (a diagnostic since R37a). Real ``AsyncDns``, loopback servers only."""
+    import asyncio
+    import time
+
+    from asspng.net import looplag
+    from tests.support.loopback_dns import LoopbackDns, stalled_at
+    saved, looplag.LOOP_LAG = looplag.LOOP_LAG, looplag.LoopLag()
+    looplag.LOOP_LAG.start()
+    dns_ = LoopbackDns({("k._domainkey.bank.example", "TXT"): ["v=DKIM1; p=AAAA"]},
+                       {"k._domainkey.bank.example": 0.05}, servers=2, lifetime_s=1.5)
+    dns_.core._resolver.timeout = 1.0  # the attempt timer: 1 s of the 1.5 s lifetime
+    try:
+        loop = asyncio.get_running_loop()
+        for after in (0.02, 0.05, 0.08):
+            started = time.monotonic()
+            loop.call_later(0.01, stalled_at, started, 1.5 + after)
+            answer = await dns_.query("k._domainkey.bank.example", "TXT")
+            assert answer == Answer("late"), (after, answer)
+            await asyncio.sleep(0.2)
+        assert await dns_.query("k._domainkey.bank.example", "TXT") == Answer(
+            "ok", ("v=DKIM1; p=AAAA",))
+    finally:
+        dns_.close()
+        await looplag.LOOP_LAG.stop()
+        looplag.LOOP_LAG = saved

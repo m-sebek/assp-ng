@@ -25,10 +25,9 @@ from asspng.checks.base import (
     CheckContext,
     CheckResult,
     Phase,
-    Unevaluated,
     wait_budget,
 )
-from asspng.checks.lookups import collect_answers
+from asspng.checks.lookups import collect_answers, note_late
 from asspng.checks.relay import ip_for, net_for
 from asspng.net.ipnet import IPAddress, is_private
 from asspng.net.lookup import Answer
@@ -196,11 +195,11 @@ def _start(ctx: CheckContext, prefix: str, zones: Sequence[Zone]) -> None:
                               query_name(ip, zone.name), "A")
 
 
-async def _collect(ctx: CheckContext, prefix: str, zones: Sequence[Zone], timeout_s: float,
-                   strict: bool = False) -> dict[str, Answer]:
-    """The answers that arrived within ``timeout_s``; failed and missing ones are left out
-    (their zones count as neutral), and so are those that ended LATE (ruling R36), unless
-    ``strict``: an end-of-DATA check is then not evaluated (``Unevaluated``)."""
+async def _collect(ctx: CheckContext, prefix: str, zones: Sequence[Zone], timeout_s: float
+                   ) -> dict[str, Answer]:
+    """The answers that arrived within ``timeout_s``; failed, missing and LATE ones are left
+    out (their zones count as neutral; ruling R37a: a LATE answer is a diagnostic, noted in
+    the maillog field ``late``)."""
     lookups = ctx.lookups
     ip = ip_for(ctx)
     if lookups is None or ip is None:
@@ -209,9 +208,8 @@ async def _collect(ctx: CheckContext, prefix: str, zones: Sequence[Zone], timeou
     answers = await collect_answers(lookups, [_key(ctx, prefix, n) for n in names],
                                     timeout_s)
     found = {name: a for name, a in zip(names, answers, strict=True) if a is not None}
-    late = sorted(name for name, a in found.items() if a.status == "late")
-    if late and strict:
-        raise Unevaluated(f"the {prefix} lookup of {','.join(late)} ended late")
+    if any(a.status == "late" for a in found.values()):
+        note_late(ctx.txn, ctx.services, prefix)
     return {name: a for name, a in found.items() if a.status != "late"}
 
 
@@ -244,8 +242,7 @@ class DnsblCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         zones = zones_of(ctx, "dnsbl.zones")
         _start(ctx, "dnsbl", zones)
-        answers = await _collect(ctx, "dnsbl", zones, wait_budget(_timeout(ctx, "dnsbl")),
-                                 strict=True)
+        answers = await _collect(ctx, "dnsbl", zones, wait_budget(_timeout(ctx, "dnsbl")))
         max_weight = cast(int, ctx.setting("dnsbl.max_weight"))
         max_hits = cast(int, ctx.setting("dnsbl.max_hits"))
         listing: list[str] = []
@@ -279,15 +276,13 @@ class DnsblCheck:
             score_only=True, reason=f"partially listed in {names}", ip_net=net_for(ctx))
 
 
-async def _trust(ctx: CheckContext, timeout_s: float | None = None, strict: bool = False
-                 ) -> tuple[int, str] | None:
+async def _trust(ctx: CheckContext, timeout_s: float | None = None) -> tuple[int, str] | None:
     """The highest trust level (0-3) and its zone over the RWL zones, or None; the answers
     are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms`` less a margin, so that
-    the rwl check keeps the answers that arrived before the engine ends it). ``strict``: a
-    LATE answer is not evaluated (``_collect``)."""
+    the rwl check keeps the answers that arrived before the engine ends it)."""
     zones = zones_of(ctx, "rwl.zones")
     wait_s = wait_budget(_timeout(ctx, "rwl")) if timeout_s is None else timeout_s
-    answers = await _collect(ctx, "rwl", zones, wait_s, strict)
+    answers = await _collect(ctx, "rwl", zones, wait_s)
     best: tuple[int, str] | None = None
     for zone in zones:
         answer = answers.get(zone.name)
@@ -311,7 +306,7 @@ async def _trust(ctx: CheckContext, timeout_s: float | None = None, strict: bool
 async def rwl_trust(ctx: CheckContext, timeout_s: float | None = None) -> int | None:
     """The highest RWL trust level of the client (in a relay session: of the message's
     originating address), or ``None`` (not listed, no lookups, timeout, a LATE answer or
-    error: before DATA lateness reads as before, decision 1). The answers
+    error). The answers
     are awaited for ``timeout_s`` (default: ``checks.rwl.timeout_ms``). Greylisting uses it
     at RCPT, where the recipient's policy decides: when the ``rwl`` check is on for the
     recipient, the queries start here if the prefetch did not start them; when it is off,
@@ -334,7 +329,7 @@ class RwlCheck:
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         _start(ctx, "rwl", zones_of(ctx, "rwl.zones"))
-        found = await _trust(ctx, strict=True)
+        found = await _trust(ctx)
         if found is None or found[0] == 0:
             return NEUTRAL
         trust, zone = found

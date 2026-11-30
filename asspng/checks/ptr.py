@@ -12,10 +12,10 @@ from asspng.checks.base import (
     CheckContext,
     CheckResult,
     Phase,
-    Unevaluated,
     wait_budget,
     weighted_hit,
 )
+from asspng.checks.lookups import note_late
 from asspng.checks.regexfile import LOOP_SEARCH_S, name_weight
 from asspng.checks.relay import net_for
 from asspng.net.dns import PtrResult
@@ -29,9 +29,8 @@ class PtrCheck:
     exempts it. A temporary DNS failure is neutral. The client's PTR comes from the
     session (looked up at connect); for a relay session (spec 5.4) the PTR of each message's
     originating address is looked up at HEADER with the core's resolver (``services.ptr``),
-    and the check is neutral when that address is unknown; it is not evaluated when its
-    wait for that lookup ended LATE (ruling R36; the resolver's own timeout is not
-    lateness-aware: a temporary result)."""
+    and the check is neutral when that address is unknown or its lookup did not end in
+    time, LATE or not (ruling R37a; a LATE wait is noted in the maillog field ``late``)."""
 
     name = "ptr"
     phases = frozenset({Phase.HEADER})
@@ -64,8 +63,7 @@ class PtrCheck:
     async def _origin_ptr(ctx: CheckContext) -> PtrResult | None:
         """The PTR of the originating address, if its lookup finished within the check's
         timeout less a margin for the rule searches that follow (so the check, not the
-        engine, decides); None when there is no lookup or it failed. A wait that ended LATE
-        with the lookup still pending raises ``Unevaluated`` (ruling R36)."""
+        engine, decides); None when there is no lookup, it failed or did not end in time."""
         lookups, txn = ctx.lookups, ctx.txn
         if lookups is None or txn is None or txn.origin_ip is None:
             return None
@@ -81,7 +79,7 @@ class PtrCheck:
             if pending:
                 task.cancel()
         if pending and late(started, started + wait_s):
-            raise Unevaluated("the wait for the originating address's PTR ended late")
+            note_late(txn, ctx.services, "ptr")
         if pending or task.cancelled() or task.exception() is not None:
             return None
         found = task.result()

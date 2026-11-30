@@ -2,16 +2,19 @@
 """The process-wide event-loop lag monitor and the LATE rule (ruling R36).
 
 A heartbeat task on the event loop wakes every ``INTERVAL_S``. When it runs more than an
-interval after its schedule the loop was blocked: the interval from its schedule to its run
-is recorded as a stall in a bounded ring (the last ``RING`` stalls), on the monotonic clock.
+interval after its schedule the loop was blocked: the interval from the previous beat (the
+stall may have begun right after it, review R36 N3) to its run is recorded as a stall in a
+bounded ring (the last ``RING`` stalls), on the monotonic clock. A beat that is overdue and
+has not run yet marks a stall in progress, which ``stalled_between`` counts too: after a
+stall another task can run before the heartbeat in the same loop iteration (review R36 C1).
 A stall of ``WARN_S`` or more logs one warning and is reported to ``on_stall`` (a health
 counter).
 
 An outcome decided by a timer (the resolver's lifetime, a check's own wait) is LATE when the
 timer fired at least ``LATE_S`` after its deadline, or ``stalled_between`` its start and its
-deadline is at least ``LATE_S`` (both: the timeout callback can run before the heartbeat in
-the iteration that ends a stall). A LATE outcome is the proxy's own lateness, not evidence
-about the sender.
+deadline is at least ``LATE_S``. Since ruling R37a LATE is a diagnostic (the maillog field
+``late``, the health counter ``dns_late``), and only an end-of-DATA check's own wait for its
+job turns it into "not evaluated"; a LATE DNS answer is read like an error.
 """
 from __future__ import annotations
 
@@ -40,6 +43,8 @@ class LoopLag:
         self._clock = clock
         self._stalls: collections.deque[tuple[float, float]] = collections.deque(maxlen=RING)
         self._task: asyncio.Task[None] | None = None
+        self._last: float | None = None  # when the running heartbeat last ran
+        self._due: float | None = None  # when it is to run next
 
     def start(self) -> None:
         """Run the heartbeat on the running loop (again, when it ran on another one)."""
@@ -51,6 +56,7 @@ class LoopLag:
 
     async def stop(self) -> None:
         task, self._task = self._task, None
+        self._last = self._due = None
         if task is None or task.done():
             return
         task.cancel()
@@ -71,16 +77,25 @@ class LoopLag:
                 log.exception("the loop stall callback failed")
 
     def stalled_between(self, t0: float, t1: float) -> float:
-        """The seconds of recorded stall that overlap the window from ``t0`` to ``t1``."""
-        return sum(max(0.0, min(end, t1) - max(start, t0)) for start, end in self._stalls)
+        """The seconds of stall that overlap the window from ``t0`` to ``t1``: the recorded
+        ones and a stall still in progress (the heartbeat overdue by more than an interval)."""
+        total = sum(max(0.0, min(end, t1) - max(start, t0)) for start, end in self._stalls)
+        last, due = self._last, self._due
+        if last is not None and due is not None:
+            now = self._clock()
+            if now - due > INTERVAL_S:
+                total += max(0.0, min(now, t1) - max(last, t0))
+        return total
 
     async def _beat(self) -> None:
+        last = self._clock()
         while True:
-            due = self._clock() + INTERVAL_S
+            self._last, self._due = last, last + INTERVAL_S
             await asyncio.sleep(INTERVAL_S)
             now = self._clock()
-            if now - due > INTERVAL_S:  # it ran more than an interval after its schedule
-                self.record(due, now)
+            if now - (last + INTERVAL_S) > INTERVAL_S:  # more than an interval overdue
+                self.record(last, now)  # from the previous beat: the stall's earliest start
+            last = now
 
 
 LOOP_LAG = LoopLag()  # the process's monitor: started by the service (and the test harness)

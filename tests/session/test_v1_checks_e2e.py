@@ -614,10 +614,12 @@ async def test_slow_dns_does_not_stall_other_sessions(
         # Review M4: B was served while A was provably still waiting for its checks
         assert not a_reply.done()
         reply = await a_reply
-    assert reply == QUEUED  # the DNS-based checks timed out, which is neutral
+    # the DNS-based checks timed out, which is neutral, except DMARC's: ruling R37a makes a
+    # DMARC temperror, whatever its cause, the 451 (before R37: delivered)
+    assert reply == Reply.of(451, "4.3.0 Message could not be checked now, try again later")
     await proxy.wait_sessions()
     [record] = [r for r in proxy.maillog if r.txn is not None]  # A's message
-    assert record.result == "accepted"
+    assert record.result == "tempfailed"
     assert record.extra["spf"] == "temperror" and record.extra["grey"] == "passed"
     # its _dmarc query never came back: the check ended itself before the engine's timeout
     assert record.extra["dmarc"] == "temperror()"

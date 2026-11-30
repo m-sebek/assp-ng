@@ -83,8 +83,8 @@ async def test_policy_none_scores_zero_is_neutral(etc_dir: Path, fake_clock: Fak
     assert r.hit and r.msg_score == 3
 
 
-async def test_pass_none_and_temperror_are_neutral(etc_dir: Path, fake_clock: FakeClock,
-                                                   pool: CheckPool, tmp_path: Path) -> None:
+async def test_pass_and_none_are_neutral(etc_dir: Path, fake_clock: FakeClock,
+                                         pool: CheckPool, tmp_path: Path) -> None:
     e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"))
     e.txn.auth.spf = SpfResult("pass", "example.com", "mailfrom")
     assert await run(e) == NEUTRAL
@@ -92,9 +92,38 @@ async def test_pass_none_and_temperror_are_neutral(etc_dir: Path, fake_clock: Fa
     e = env(etc_dir, fake_clock, pool, tmp_path)
     assert await run(e) == NEUTRAL
     assert e.txn.log["dmarc"] == "none()"
-    e = env(etc_dir, fake_clock, pool, tmp_path, {(TXT, "TXT"): Answer("error")})
-    assert await run(e) == NEUTRAL
+
+
+@pytest.mark.parametrize("answer", ["error", "late"])
+async def test_a_dmarc_lookup_error_is_a_tempfail(etc_dir: Path, fake_clock: FakeClock,
+                                                  pool: CheckPool, tmp_path: Path,
+                                                  answer: str) -> None:
+    """Ruling R37a: DMARC temperror is the R34 451, for any cause; a ``_dmarc`` lookup that
+    errors (SERVFAIL, a timeout) or ended late is one. Before: neutral."""
+    recs = {(TXT, "TXT"): Answer(answer)}  # type: ignore[arg-type]
+    e = env(etc_dir, fake_clock, pool, tmp_path, recs)  # type: ignore[arg-type]
+    with pytest.raises(Unevaluated, match="temperror"):
+        await run(e)
     assert e.txn.auth.dmarc == DmarcResult("temperror", "example.com", "")
+    assert e.txn.log["dmarc"] == "temperror()"
+
+
+async def test_an_organisational_dmarc_lookup_error_is_a_tempfail(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, {("_dmarc.example.com", "TXT"): Answer("error")},
+            header=b"From: a@mail.example.com\r\n")
+    with pytest.raises(Unevaluated, match="temperror"):
+        await run(e)
+    assert e.txn.auth.dmarc == DmarcResult("temperror", "mail.example.com", "")
+
+
+async def test_dmarcs_wait_expiring_is_a_tempfail(etc_dir: Path, fake_clock: FakeClock,
+                                                  pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=none"),
+            **{"checks.dmarc.timeout_ms": 300})
+    e.dns.delays[TXT] = 2.0
+    with pytest.raises(Unevaluated, match="temperror"):
+        await run(e)
     assert e.txn.log["dmarc"] == "temperror()"
 
 
@@ -354,13 +383,44 @@ async def test_policy_reject_without_evidence_is_temperror(
     assert e.txn.log["dmarc"] == "temperror(reject)"
 
 
-async def test_policy_reject_with_aligned_temperror_signature_is_neutral(
-        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+@pytest.mark.parametrize("action", ["score", "policy"])
+async def test_an_aligned_temperror_signature_is_a_tempfail(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        action: str) -> None:
+    """Ruling R37a (review R36 C1 route B): an aligned key that did not answer, for any
+    reason, made DMARC neutral and delivered a ``p=reject`` spoof."""
     e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=reject"),
-            **{"dmarc.action": "policy"})
+            **{"dmarc.action": action})
     e.txn.auth.dkim = [DkimSignature("example.com", "s", "temperror")]
-    assert await run(e) == NEUTRAL
+    with pytest.raises(Unevaluated, match="temperror"):
+        await run(e)
     assert e.txn.log["dmarc"] == "temperror(reject)"
+
+
+async def test_an_aligned_spf_temperror_is_a_tempfail(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, record("v=DMARC1; p=none"))
+    e.txn.auth.spf = SpfResult("temperror", "example.com", "mailfrom")
+    with pytest.raises(Unevaluated, match="temperror"):
+        await run(e)
+
+
+async def test_several_authors_a_failure_wins_over_a_temperror(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path) -> None:
+    """Ruling R37a: DMARC fails when any author domain fails (the strictest policy), else
+    it is a temperror (the 451) when any is one, else pass or none as before."""
+    recs = {(TXT, "TXT"): ["v=DMARC1; p=reject"], ("_dmarc.other.example", "TXT"): Answer("error")}
+    e = env(etc_dir, fake_clock, pool, tmp_path, recs,  # type: ignore[arg-type]
+            header=b"From: a@example.com, b@other.example\r\n", **{"dmarc.action": "policy"})
+    r = await run(e)
+    assert r.hit and r.enforce and e.txn.log["dmarc"] == "fail(reject)"
+    recs = {(TXT, "TXT"): ["v=DMARC1; p=reject"], ("_dmarc.other.example", "TXT"): Answer("error")}
+    e = env(etc_dir, fake_clock, pool, tmp_path, recs,  # type: ignore[arg-type]
+            header=b"From: a@example.com, b@other.example\r\n")
+    e.txn.auth.spf = SpfResult("pass", "example.com", "mailfrom")  # example.com passes
+    with pytest.raises(Unevaluated, match="other.example"):
+        await run(e)
+    assert e.txn.log["dmarc"] == "temperror()"
 
 
 async def _sink(ctx: object, score: int, reason: str, net: str) -> None:

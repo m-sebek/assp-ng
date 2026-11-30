@@ -151,16 +151,30 @@ async def test_null_sender_and_no_domain_from_ignored(
     assert await run(e) == NEUTRAL
 
 
-async def test_temperror_spf_is_neutral(etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
-                                        tmp_path: Path) -> None:
+async def test_temperror_spf_is_a_tempfail(etc_dir: Path, fake_clock: FakeClock,
+                                           pool: CheckPool, tmp_path: Path) -> None:
+    """Ruling R37a: a local author without an authenticating pass and a temperror input is
+    the R34 451 (before: neutral, review R36 C1 route C)."""
     e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf("temperror"))
-    assert await run(e) == NEUTRAL
+    with pytest.raises(Unevaluated, match="example.com"):
+        await run(e)
 
 
-async def test_temperror_dkim_is_neutral(etc_dir: Path, fake_clock: FakeClock,
-                                         pool: CheckPool, tmp_path: Path) -> None:
+async def test_temperror_dkim_is_a_tempfail(etc_dir: Path, fake_clock: FakeClock,
+                                            pool: CheckPool, tmp_path: Path) -> None:
     e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@mail.example.com",
             dkim=[sig("example.com", "temperror")])
+    with pytest.raises(Unevaluated, match="mail.example.com"):
+        await run(e)
+
+
+async def test_a_pass_decides_before_a_temperror(etc_dir: Path, fake_clock: FakeClock,
+                                                 pool: CheckPool, tmp_path: Path) -> None:
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@example.com", None, spf("pass"),
+            dkim=[sig("example.com", "temperror")])
+    assert await run(e) == NEUTRAL
+    e = env(etc_dir, fake_clock, pool, tmp_path, "a@other.sk", "a@example.com",
+            dkim=[sig("example.com", "temperror"), sig("example.com")])
     assert await run(e) == NEUTRAL
 
 

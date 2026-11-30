@@ -2,7 +2,7 @@
 """Result types of the email authentication evaluators (SPF, DKIM, DMARC)."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import authres  # type: ignore[import-untyped]
 import authres.dmarc  # type: ignore[import-untyped]
@@ -27,6 +27,9 @@ class DmarcResult:
     result: str
     domain: str
     policy: str  # reject quarantine none, or "" when there is no policy
+    # why a temperror (``dns``, ``late``, ``timeout``, ``temporary``: an aligned temperror,
+    # ``missing``: SPF or DKIM absent) or a fail (``malformed-author``); not compared
+    cause: str = field(default="", compare=False)
 
 
 @dataclass
