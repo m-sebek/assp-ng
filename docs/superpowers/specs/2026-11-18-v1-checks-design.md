@@ -641,10 +641,12 @@ process-wide monitor runs a heartbeat on the event loop every 50 ms and records 
 and counts a stall still in progress (an overdue beat: after a stall another task can run
 before the heartbeat); a stall of 250 ms or more logs one warning and counts as
 `loop_stall`. An outcome decided by a timer is LATE when its timer fired 100 ms or more after
-its deadline, or its window held 100 ms or more of stall. The core resolver gives such a
-lifetime expiry the status `late`, and with the stall in progress counted it does so also
-with two name servers, where dnspython's attempt timer ends the query in the same task step
-as the lifetime (review R36 C1); LATE is a diagnostic since ruling R37a: the maillog field
+its deadline, or its window held 100 ms or more of stall. The core resolver gives a lifetime
+expiry the status `late` when its window held that stall only (dnspython raises after its
+own backoff, up to 0.2 s past the lifetime with lame servers, so its raise time says
+nothing), and with the stall in progress counted it does so also with two name servers,
+where dnspython's attempt timer ends the query in the same task step as the lifetime
+(review R36 C1); LATE is a diagnostic since ruling R37a: the maillog field
 `late` lists the checks that saw a LATE answer or wait and the health counter `dns_late`
 counts them. Only an end-of-DATA check's own wait for its job turns LATE into "not
 evaluated": SPF's wait for its pyspf job and `same_subject`'s state calls. A LATE DNS answer
