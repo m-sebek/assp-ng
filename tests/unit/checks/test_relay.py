@@ -468,7 +468,8 @@ async def test_spf_null_sender_and_no_origin(etc_dir: Path, fake_clock: FakeCloc
     e = spf_env(etc_dir, fake_clock, pool, origin=None)
     check.prefetch(e.ctx, Phase.HEADER)
     assert await check.run(e.ctx, Phase.HEADER) == NEUTRAL
-    assert e.txn.auth.spf is None and calls == []
+    # ruling R38b: no SPF evidence, never "positively not run"
+    assert e.txn.auth.spf == SpfResult("none", "example.com", "mailfrom") and calls == []
 
 
 async def test_spf_of_a_direct_client_still_starts_at_mail(
@@ -723,3 +724,20 @@ def test_a_relay_is_admitted_by_its_origin_grouped_the_same_way(
     assert admission_net(unknown.ctx) == "2001:db8:5::/48"  # the relay's own address
     v4 = relay_env(etc_dir, fake_clock)
     assert admission_net(v4.ctx) == ORIGIN_NET
+
+
+@pytest.mark.parametrize("received,expected", [
+    # review R37 I1: the relay's MTA writes a HELO with blanks as it came; the from part
+    # ended at the HELO's own "by" and no address was read (no origin)
+    ("from a by x (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
+     ORIGIN),
+    ("from a by (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
+     ORIGIN),
+    # a HELO with a comment and an address of its own: the MTA's address is the last one
+    ("from x (y [10.1.2.3]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)",
+     ORIGIN),
+    ("from x (y [9.9.9.9]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)", ORIGIN),
+])
+def test_a_helo_with_blanks_cannot_hide_or_choose_the_origin(received: str,
+                                                             expected: str) -> None:
+    assert originating_ip([received], is_relay) == parse_ip(expected)

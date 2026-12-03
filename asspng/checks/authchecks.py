@@ -48,7 +48,8 @@ class SpfCheck:
     and the maillog. For a relay session (spec 5.4) it starts at HEADER for the message's
     originating address, never for the relay's own; the origin's HELO name is not reliably
     known, so it is empty (ruling R21b: a null sender gets ``none``). Without an originating
-    address SPF is skipped (neutral).
+    address SPF is ``none``, no evidence and neutral for its own score (ruling R38b: never
+    "positively not run").
 
     The job runs in the SPF lane (``CheckServices.spf_pool``, ruling R34: never in the
     threads of the parse and the regex jobs) and counts for the client network there
@@ -103,8 +104,15 @@ class SpfCheck:
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None:
             return NEUTRAL
-        if ip_for(ctx) is None:  # relayed mail without an originating address: not run
-            ctx.txn.skipped.add(self.name)
+        if ip_for(ctx) is None:
+            # relayed mail without an originating address: no SPF evidence (ruling R38b,
+            # review R37 I1: the sender can make the origin unreadable), never "positively
+            # not run": DMARC decides on DKIM alone, local_spoof sees no SPF pass
+            sender = ctx.txn.mail_from
+            address = f"{sender.local}@{sender.domain}" if sender is not None else ""
+            domain, identity = spf_subject(address, "")
+            ctx.txn.auth.spf = SpfResult("none", domain, identity)
+            ctx.txn.log["spf"] = "none"
             return NEUTRAL
         # Off in the default policy but on for this recipient: the prefetch at MAIL (which
         # sees the default policy) did not start it (review I6).

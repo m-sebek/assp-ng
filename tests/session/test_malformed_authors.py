@@ -194,3 +194,51 @@ async def test_every_malformed_spelling_of_the_local_domain_is_a_forged_local_se
     the local domain: ``local_spoof`` hits, 554 under the default score action."""
     reply, extra, _ = await deliver(start, etc_dir, fake_clock, SKELETON_FORMS[form], "Lunch")
     assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, extra)
+
+
+RELAY_PEER = ("4.4.4.4", 40000)
+
+
+def relayed(helo: str, address: str, author: str, sender: str) -> bytes:
+    """A message as the relay's MTA received it from ``address`` with ``helo``."""
+    received = (f"Received: from {helo} (unknown [{address}])\r\n"
+                f"\tby backup.{LOCAL} (Postfix) with ESMTP id 4AbC\r\n"
+                f"\tfor <{RCPT}>; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+    return received + plain(sender).replace(f"From: {sender}".encode(),
+                                            f"From: {author}".encode())
+
+
+@pytest.mark.parametrize("origin", ["helo with by", "unreadable"])
+@pytest.mark.parametrize("who", ["bank", "local"])
+async def test_a_relayed_spoof_without_a_readable_origin_is_refused(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        who: str, origin: str) -> None:
+    """Review R37 I1 (probe ``B-relay``): through a relay, ``HELO a by x`` ended the parser's
+    from part at the HELO's own "by", the origin was unknown, SPF was "positively not run",
+    and DMARC and ``local_spoof`` were neutral: 250 for the bank spoof under policy and a
+    forged local sender under score. The parser now reads the origin (8.8.4.4); and with an
+    origin it cannot use (here a private address) ruling R38b reads SPF as no evidence:
+    DMARC decides on DKIM alone, ``local_spoof`` sees a forgery."""
+    (etc_dir / "relay-networks.txt").write_text("4.4.4.4/32\n", encoding="utf-8")
+    if who == "bank":
+        layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    dns = FakeDns({**records(), (f"_dmarc.{LOCAL}", "TXT"): ["v=DMARC1; p=reject"]})
+    proxy = await start(RELAY_PEER, dns=dns)
+    helo, address = ("a by x", "8.8.4.4") if origin == "helo with by" else (
+        "mail.attacker.example", "10.1.2.3")
+    if who == "bank":
+        sender, author = f"x@{OTHER}", f"service@{BANK}"
+    else:
+        sender = author = f"ceo@{LOCAL}"
+    async with proxy.dialog() as c:  # a relay session is not greylisted
+        assert (await envelope(c, f"backup.{LOCAL}", sender)).code == 250
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(relayed(helo, address, author, sender) + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == sender][-1]
+    if who == "bank":
+        assert reply == Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message"), \
+            (reply, record.extra)
+    else:
+        assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, record.extra)

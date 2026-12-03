@@ -85,8 +85,11 @@ def received_values(header: bytes) -> list[str]:
 def _from_address(value: str) -> IPAddress | None:
     """The client address of a ``Received`` value, read by the relay MTA's layout (ruling
     R25c). The value starts with ``from``; the word after it (the client's HELO) is skipped
-    whole. The from part then ends at the first word ``by`` outside every comment (the
-    parenthesis depth never goes below 0). The candidates are the address literals inside
+    whole. The from part then ends at the last word ``by`` outside every comment (the
+    parenthesis depth never goes below 0): the MTA writes the client's HELO as it came, and
+    a HELO with blanks can hold a ``by`` and comments of its own (``HELO a by x``, review
+    R37 I1), always before the MTA's own comment and ``by``. The candidates are the address
+    literals inside
     comments, except those Exim writes right after ``helo=`` or ``ident=``, and bare addresses
     (``user@`` allowed) that fill a parenthesised group; the last one that parses wins.
     Postfix, Sendmail and Exim write the address last, Microsoft and qmail after the HELO.
@@ -96,6 +99,7 @@ def _from_address(value: str) -> IPAddress | None:
     if start is None:
         return None
     candidates: list[str] = []
+    before_by: int | None = None  # how many candidates precede the latest depth-0 "by"
     depth = 0
     group: list[str] | None = None  # the runs since the latest "(", None after a ")"
     for piece in _PIECE.finditer(value, start.end()):
@@ -113,7 +117,7 @@ def _from_address(value: str) -> IPAddress | None:
         elif depth == 0:
             if text.lower() == "by" and value[piece.start() - 1].isspace() and (
                     piece.end() == len(value) or value[piece.end()].isspace()):
-                break
+                before_by = len(candidates)
         else:
             if group is not None:
                 group.append(text)
@@ -123,6 +127,8 @@ def _from_address(value: str) -> IPAddress | None:
                 at = literal.start()
                 if not text[max(0, at - _CLIENT_TEXT_MAX):at].lower().endswith(_CLIENT_TEXT):
                     candidates.append(literal.group(1))
+    if before_by is not None:
+        del candidates[before_by:]  # the by part's own comments are no client address
     if not candidates:
         first = _FIRST_LITERAL.fullmatch(start.group(1))
         if first is not None:

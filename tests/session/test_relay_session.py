@@ -109,10 +109,12 @@ async def test_without_an_origin_the_ip_checks_are_skipped(
     assert len(fake.messages) == 1 and proxy.check_errors == []
 
 
-async def test_without_an_origin_a_local_sender_is_not_a_spoof(
+async def test_without_an_origin_a_local_sender_is_a_spoof_unless_dkim_covers_it(
         proxy_with: StartProxy, etc_dir: Path) -> None:
-    """Review I3 (Task 25 M2): SPF cannot run without the originating address, so the missing
-    evidence is neutral for local_spoof instead of a hit with IP score."""
+    """Review I3 (Task 25 M2) made the missing SPF evidence neutral for local_spoof here.
+    Ruling R38b (review R37 I1): the sender can make the origin unreadable (a HELO with
+    " by "), so without an origin SPF is no evidence (``none``) and a local sender that no
+    DKIM signature covers is a forged local sender."""
     fake = FakeBackend()
     proxy = await start(proxy_with, etc_dir, fake, default_layer={
         "checks.spf.mode": "score", "checks.dkim.mode": "score",
@@ -127,9 +129,9 @@ async def test_without_an_origin_a_local_sender_is_not_a_spoof(
         assert await c.reply() == QUEUED
     await proxy.wait_sessions()
     [wire] = fake.messages
-    assert b"local_spoof" not in wire and proxy.check_errors == []
+    assert b"local_spoof=20" in wire and proxy.check_errors == []
     [record] = proxy.maillog
-    assert "spf" not in record.extra and record.extra["dkim"] == "none"
+    assert record.extra["spf"] == "none" and record.extra["dkim"] == "none"
 
 
 async def test_trusted_wins_over_relay(proxy_with: StartProxy, etc_dir: Path) -> None:

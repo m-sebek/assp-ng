@@ -175,12 +175,15 @@ async def test_run_starts_the_evaluation_when_not_prefetched(
     assert r.hit and r.reason == "SPF fail for example.com"
 
 
-async def test_no_originating_address_is_neutral(etc_dir: Path, fake_clock: FakeClock,
-                                                 pool: CheckPool,
-                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_no_originating_address_is_no_evidence(etc_dir: Path, fake_clock: FakeClock,
+                                                     pool: CheckPool,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling R38b (review R37 I1): a relayed message whose origin cannot be read has no SPF
+    evidence (``none``): it is not "positively not run", which DMARC and ``local_spoof`` read
+    as neutral; the sender could reach that state with a HELO containing " by "."""
     fake_result(monkeypatch, "fail")
     e = env(etc_dir, fake_clock, pool)
     e.session.relay = True  # a relayed message whose origin could not be read
     assert await SpfCheck().run(e.ctx, Phase.HEADER) == NEUTRAL
-    assert e.txn.auth.spf is None
-    assert "spf" in e.txn.skipped  # positively did not run: DMARC reads it as neutral
+    assert e.txn.auth.spf == SpfResult("none", "example.com", "mailfrom")
+    assert "spf" not in e.txn.skipped and e.txn.log["spf"] == "none"
