@@ -459,3 +459,37 @@ async def test_more_than_ten_raw_utf8_author_domains_fail_as_reject_without_idna
     assert r.reply == Reply.of(550, "5.7.1 DMARC: too many author domains")
     assert e.txn.auth.dmarc == DmarcResult("fail", "", "reject")
     assert e.dns.calls == []
+
+
+@pytest.mark.parametrize("bank,other,expected", [
+    ("error", "v=DMARC1; p=none", "temperror"),  # unknown policy: counts as reject
+    ("error", "v=DMARC1; p=quarantine", "temperror"),
+    ("temporary-reject", "v=DMARC1; p=quarantine", "temperror"),  # a stricter known policy
+    ("temporary-none", "v=DMARC1; p=quarantine", "fail(quarantine)"),
+    ("temporary-quarantine", "v=DMARC1; p=quarantine", "fail(quarantine)"),
+    ("error", "v=DMARC1; p=reject", "fail(reject)"),  # fail(reject) always decides
+])
+async def test_several_authors_a_temperror_is_not_beaten_by_a_weaker_failure(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        bank: str, other: str, expected: str) -> None:
+    """Ruling R38a (review R37 C1): a failure decides only when no temperror author has an
+    unknown policy or one stricter than the strongest failure; else the temperror (the
+    451). Author 1 (bank.example): its ``_dmarc`` lookup errors (unknown policy), or its
+    aligned key is ``temperror`` under a known policy; author 2 (other.example) fails."""
+    recs: dict[tuple[str, str], Answer | list[str]] = {
+        ("_dmarc.other.example", "TXT"): [other]}
+    if bank == "error":
+        recs[("_dmarc.bank.example", "TXT")] = Answer("error")
+    else:
+        recs[("_dmarc.bank.example", "TXT")] = [f"v=DMARC1; p={bank.split('-')[1]}"]
+    e = env(etc_dir, fake_clock, pool, tmp_path, recs,
+            header=b"From: a@bank.example, b@other.example\r\n", **{"dmarc.action": "policy"})
+    if bank != "error":
+        e.txn.auth.dkim = [DkimSignature("bank.example", "s", "temperror")]
+    if expected == "temperror":
+        with pytest.raises(Unevaluated, match="temperror"):
+            await run(e)
+        assert e.txn.log["dmarc"].startswith("temperror(")
+    else:
+        r = await run(e)
+        assert r.hit and e.txn.log["dmarc"] == expected

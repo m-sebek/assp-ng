@@ -331,6 +331,10 @@ class AuthorDomains:
 _NO_DOMAIN = "an address without a domain"
 _LITERAL = "an address literal"
 _INVALID = "a domain that does not normalise"
+_TOO_LONG = "a domain too long for DMARC"
+# ``_dmarc.`` and a longer author domain exceed 253 characters: no record can exist there
+# (dnspython refuses the query; ruling R38a: such an author is malformed, never temperror)
+_DMARC_DOMAIN_MAX = 253 - len("_dmarc.")
 
 
 def _usable(name: str) -> str:
@@ -377,10 +381,14 @@ def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
         elif not plain:
             raws[raw] = None
             non_ascii += 1
-        else:  # ASCII, lowercased: an LDH name is normalised already (no IDNA work)
-            raws[raw] = raw if is_ldh_domain(raw) else ""
-            if not raws[raw]:
-                problem = problem or _INVALID
+        elif not is_ldh_domain(raw):  # ASCII, lowercased: LDH is normalised already
+            raws[raw] = ""
+            problem = problem or _INVALID
+        elif len(raw) > _DMARC_DOMAIN_MAX:
+            raws[raw] = ""
+            problem = problem or _TOO_LONG
+        else:
+            raws[raw] = raw
     count = len(raws)
     if count > MAX_AUTHOR_DOMAINS:
         problem = f"more than {MAX_AUTHOR_DOMAINS} author domains"
@@ -389,9 +397,13 @@ def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
     if non_ascii and count <= MAX_AUTHOR_DOMAINS:  # else malformed anyway: no IDNA work
         for raw, domain in raws.items():
             if domain is None:
-                raws[raw] = _usable(raw)
-                if not raws[raw]:
+                domain = _usable(raw)
+                if not domain:
                     problem = problem or _INVALID
+                elif len(domain) > _DMARC_DOMAIN_MAX:
+                    domain = ""
+                    problem = problem or _TOO_LONG
+                raws[raw] = domain
     if non_ascii:  # two raw spellings can normalise to one name
         domains = tuple(dict.fromkeys(domain for domain in raws.values() if domain))
     else:  # an ASCII raw domain is its own normalised name

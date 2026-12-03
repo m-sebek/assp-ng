@@ -28,16 +28,20 @@ from tests.session.test_v1_checks_e2e import (  # noqa: F401 (the start fixture)
     BANK,
     BANK_PEER,
     LOCAL,
+    RCPT,
     OTHER,
     OTHER_PEER,
     Start,
+    bank_key,
     envelope,
     greylist_round,
+    layer,
     plain,
     records,
     signed,
     start,
 )
+from tests.support.dkim_keys import sign
 from tests.support.fake_dns import FakeDns
 from tests.support.loopback_dns import NEVER, LoopbackDns, stalled_at
 
@@ -139,3 +143,73 @@ async def test_a_dark_list_zone_and_an_unrelated_stall_deliver_legitimate_mail(
     record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == sender][-1]
     assert reply.code == 250, (reply, record.extra)
     assert record.extra["dmarc"] == "pass(reject)"
+
+
+# --- ruling R38a: several authors, a temperror is not beaten by a weaker failure -------------
+
+@pytest.mark.parametrize("after_deadline", [0.02, 0.05, 0.08])
+async def test_route_a_with_a_p_none_co_author_is_never_250(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        after_deadline: float) -> None:
+    """Review R37 C1 (probe ``B-routeA-2authors-delayed``): the bank's subdomain author ends
+    ``temperror`` (its ``_dmarc`` answer lost to a stall, two name servers), and a second
+    author of the attacker's own ``p=none`` domain fails: ``fail(none)`` beat the temperror,
+    250 without a point. Ruling R38a: a failure decides only when no temperror author has
+    an unknown or stricter policy; else the temperror, the 451."""
+    dns = loopback(**{"never._domainkey.third.example": NEVER})
+    dns.set(f"_dmarc.{ATTACKER}", "TXT", ["v=DMARC1; p=none"])
+    proxy = await start(OTHER_PEER, dns=dns, config=PRODUCTION)
+    helo, sender = f"mx.{OTHER}", f"x@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    value = f"service@secure7.{ORGBANK}, x@{ATTACKER}"
+    message = plain(sender).replace(f"From: {sender}".encode(), f"From: {value}".encode())
+    message = sign(message, "third.example", "never", bank_key()[0])
+    loop = asyncio.get_running_loop()
+    stalls: list[float] = []
+
+    def on_start(name: str) -> None:
+        if name == TARGETS["A"] and not stalls:
+            started = time.monotonic()
+            stalls.append(started)
+            loop.call_later(0.02, stalled_at, started, 3.0 + after_deadline)
+    dns.on_start = on_start
+    try:
+        reply = await deliver(proxy, helo, sender, message)
+    finally:
+        dns.close()
+    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == sender][-1]
+    assert stalls, "route A's query was not made"
+    assert reply == UNCHECKED, (reply, record.extra)
+
+
+def long_bank_subdomain() -> str:
+    """A 249-character subdomain of the bank: its ``_dmarc`` name (256) cannot exist."""
+    base = ".".join(["a" * 63, "b" * 63, "c" * 63]) + "." + BANK
+    name = "d" * (249 - len(base) - 1) + "." + base
+    assert 247 <= len(name) <= 253, len(name)
+    return name
+
+
+@pytest.mark.parametrize("fields", ["one", "two"])
+@pytest.mark.parametrize("second", ["none", "quarantine"])
+async def test_a_long_bank_subdomain_with_a_co_author_is_refused(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        second: str, fields: str) -> None:
+    """Review R37 C1 (probes ``B-long``, ``B-long-2fields``): no stall needed. The bank's
+    249-character subdomain made dnspython refuse its ``_dmarc`` query (temperror), and a
+    ``p=none`` or ``quarantine`` co-author's failure beat it: 250 under policy, also with
+    the co-author in a second From: field. Ruling R38a: a ``_dmarc`` name longer than 253
+    characters cannot exist: that author is malformed, 550 under policy."""
+    layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    dns = FakeDns({**records(), (f"_dmarc.{ATTACKER}", "TXT"): [f"v=DMARC1; p={second}"]})
+    proxy = await start(OTHER_PEER, dns=dns, config=PRODUCTION)
+    helo, sender = f"mx.{OTHER}", f"x@{OTHER}"
+    await greylist_round(proxy, fake_clock, helo, sender)
+    bank = f"service@{long_bank_subdomain()}"
+    value = (f"From: {bank}, x@{ATTACKER}" if fields == "one"
+             else f"From: Bank Service <{bank}>\r\nFrom: x@{ATTACKER}")
+    message = plain(sender).replace(f"From: {sender}".encode(), value.encode())
+    reply = await deliver(proxy, helo, sender, message)
+    record = [r for r in proxy.maillog if r.txn is not None and r.mail_from == sender][-1]
+    assert reply == Reply.of(550, "5.7.1 DMARC: malformed author"), (reply, record.extra)
+    assert record.extra["dmarc_reason"] == "malformed-author"

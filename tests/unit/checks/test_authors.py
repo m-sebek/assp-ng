@@ -283,3 +283,15 @@ def test_usable_authors(header: bytes, domains: tuple[str, ...]) -> None:
                                     b"From: user@[192.0.2.1]\r\n", b"From: nobody\r\n"])
 def test_no_usable_author(header: bytes) -> None:
     assert read_author_domains(author_addresses(header)).malformed
+
+
+def test_an_author_whose_dmarc_name_cannot_exist_makes_the_set_malformed() -> None:
+    """Ruling R38a: ``_dmarc.`` and a domain of more than 246 characters is longer than 253:
+    no record can exist there (dnspython refuses the query, a temperror that a co-author's
+    failure used to beat). Such an author is malformed."""
+    base = ".".join(["a" * 63, "b" * 63, "c" * 63]) + ".bank.example.net"
+    ok = "d" * (246 - len(base) - 1) + "." + base
+    long = "d" * (247 - len(base) - 1) + "." + base
+    assert len(ok) == 246 and len(long) == 247
+    assert read_author_domains([f"a@{ok}"]).malformed == ""
+    assert read_author_domains([f"a@{long}"]).malformed == "a domain too long for DMARC"

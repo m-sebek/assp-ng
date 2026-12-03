@@ -517,12 +517,27 @@ class DmarcCheck:
         return CheckResult(True, msg_score=msg, ip_score=ip_score, reason=reason)
 
 
+def _temporary_strictness(outcome: DmarcResult) -> int:
+    """How strict a temperror author's policy may be: its policy, or ``reject`` when it is
+    unknown (the ``_dmarc`` lookup itself failed)."""
+    return _STRICTNESS.get(outcome.policy, 0) if outcome.policy else _STRICTNESS["reject"]
+
+
 def _strictest(outcomes: Sequence[DmarcResult]) -> DmarcResult:
-    """The result of several author domains (RFC 7489 6.6.1): a failure with the strictest
-    policy, else a temporary error, else a domain without a policy, else the first pass."""
+    """The result of several author domains (RFC 7489 6.6.1). Ruling R38a: a failure with
+    ``reject`` decides; another failure decides only when no temperror author has an
+    unknown policy or one stricter than the strongest failure (review R37 C1: a co-author's
+    ``p=none`` failure beat the bank's temperror); else the strictest temperror (the 451,
+    R37a); then a domain without a policy; then the first pass."""
     failed = [o for o in outcomes if o.result == "fail"]
+    temporary = [o for o in outcomes if o.result == "temperror"]
     if failed:
-        return max(failed, key=lambda o: _STRICTNESS.get(o.policy, 0))
+        worst = max(failed, key=lambda o: _STRICTNESS.get(o.policy, 0))
+        bound = _STRICTNESS.get(worst.policy, 0)
+        if worst.policy == "reject" or all(_temporary_strictness(o) <= bound
+                                           for o in temporary):
+            return worst
+        return max(temporary, key=_temporary_strictness)
     for result in ("temperror", "none"):
         found = [o for o in outcomes if o.result == result]
         if found:
