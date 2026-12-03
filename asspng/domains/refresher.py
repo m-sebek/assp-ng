@@ -71,7 +71,9 @@ class DomainRefresher:
             return
         self._down_since = None
         self._loaded = True
-        self._holder.index = DomainIndex(entries)
+        # off the event loop: two skeletons per entry (ruling R37b), 85 ms for 15 500 local
+        # domains (review R37 N2)
+        self._holder.index = await asyncio.to_thread(DomainIndex, entries)
         self._holder.origin = "db"
         try:
             await asyncio.to_thread(save_snapshot, self._snapshot, entries)
@@ -99,7 +101,7 @@ class DomainRefresher:
             self._holder.index = DomainIndex.unavailable()
             self._holder.origin = "none"
             return
-        self._holder.index = DomainIndex(entries)
+        self._holder.index = await asyncio.to_thread(DomainIndex, entries)
         self._holder.origin = "snapshot"
 
     async def run(self) -> None:

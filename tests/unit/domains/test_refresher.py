@@ -195,3 +195,27 @@ def test_holder_starts_unavailable() -> None:
     holder = DomainHolder()
     assert holder.origin == "none"
     assert not holder().available
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+async def test_the_index_is_built_off_the_event_loop(tmp_path: Path, fallback: bool,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review R37 N2: with two skeletons per entry, building the index of 15 500 local
+    domains took 85 ms on the event loop at every refresh, a stall of its own."""
+    import threading
+
+    from asspng.domains.index import DomainIndex
+    threads: list[bool] = []
+
+    def recording(entries: list[DomainEntry]) -> DomainIndex:
+        threads.append(threading.current_thread() is threading.main_thread())
+        return DomainIndex(entries)
+    source = Source()
+    if fallback:
+        save_snapshot(tmp_path / "snap.json", ENTRIES)
+        source.fail = True
+    r, holder = make(tmp_path, source)
+    monkeypatch.setattr(refresher_mod, "DomainIndex", recording)
+    await r.refresh()
+    assert holder().is_local("example.com")
+    assert threads == [False]

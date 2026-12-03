@@ -193,7 +193,7 @@ async def test_reply_names_the_normalised_domain(etc_dir: Path, fake_clock: Fake
     (b"From: undisclosed-recipients:;\r\n", "no author"),
     (b"From: a@[192.0.2.1]\r\n", "no author"),  # the reader finds no address there
     ("From: a@exa\u200dmple.com\r\n".encode(), "a domain that does not normalise"),
-    (b"From: a@example.com, nobody\r\n", "an address without a domain")])
+    (b"From: nobody\r\n", "no author")])
 async def test_a_malformed_author_set_fails_with_reject(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         header: bytes, why: str) -> None:

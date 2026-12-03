@@ -144,6 +144,7 @@ async def test_no_usable_author_fails_dmarc_with_reject(
 
 @pytest.mark.parametrize("value,dmarc", [
     (f" x@{OTHER}", "none()"),
+    (f" Doe, John <x@{OTHER}>", "none()"),  # review R37 N1: an unquoted comma
     (f' "boss@{BANK}" <x@{OTHER}>', "none()"),  # an address in a display name: no author
     (f" Service <service@{BANK}>", "fail(reject)"),
 ])

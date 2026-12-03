@@ -303,3 +303,14 @@ def test_an_invalid_a_label_makes_the_set_malformed(domain: str) -> None:
     """Review R37 C2: the R36 C2 shapes spelled as A-labels were usable authors."""
     assert read_author_domains([f"a@{domain}"]).malformed == "a domain that does not normalise"
     assert read_author_domains(["a@xn--bnk-qla.example.net"]).malformed == ""
+
+
+def test_a_bare_word_next_to_an_address_is_no_author() -> None:
+    """Review R37 N1: ``getaddresses`` splits an unquoted comma in a display name into a
+    bare word and the address; the bare word names no domain, so nothing can hide behind
+    it: the address is the author. A ``From:`` without any address stays malformed."""
+    found = read_author_domains(author_addresses(b"From: Doe, John <john@example.org>\r\n"))
+    assert (found.domains, found.malformed) == (("example.org",), "")
+    assert read_author_domains(author_addresses(b"From: root\r\n")).malformed == "no author"
+    assert read_author_domains(["a@example.org", "b@"]).malformed == (
+        "an address without a domain")

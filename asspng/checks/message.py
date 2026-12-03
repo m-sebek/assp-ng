@@ -253,7 +253,9 @@ def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
         except Exception:  # malformed address list
             listed = ()
         if any("@" in address for address in listed):  # an "address" without one is none
-            return listed
+            # a bare word next to real addresses (an unquoted comma in a display name,
+            # ``Doe, John <john@example.org>``) names no domain: no author (review R37 N1)
+            return tuple(address for address in listed if "@" in address)
     found = _candidates("\n".join(values))
     if found or not within:
         return found
