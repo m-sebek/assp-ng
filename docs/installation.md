@@ -363,9 +363,13 @@ answer or a wait that a stall made late shows in the maillog field `late` and th
 `dns_late`. Before DATA (greylisting, the HELO and rate checks) a check that ran out of time
 is only logged and counted. A slow or failing state store (Redis) never tempfails:
 `same_subject` is then neutral and counts `same_subject_state`. A message whose `From:`
-names no usable author (none, an address literal, a domain with invisible or direction
-characters, more than ten domains) fails DMARC with the reject policy
-(`dmarc_reason=malformed-author`).
+names no usable author (none, `From: root`, an address literal, a domain with invisible or
+direction characters or written as an invalid `xn--` label, a domain too long for DMARC, an
+underscore in a domain, more than ten domains) fails DMARC with the reject policy
+(`dmarc_reason=malformed-author`); an unquoted comma in a display name (`Doe, John
+<john@example.org>`) is read as the address. Mail from a relay network (a backup MX, a
+forwarding host) whose `Received` field gives no usable originating address has no SPF
+evidence: it passes DMARC only with an aligned DKIM signature.
 
 DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
 `checks.dkim.timeout_ms` (default 15 s, twice the slowest legitimate message measured on a CPU

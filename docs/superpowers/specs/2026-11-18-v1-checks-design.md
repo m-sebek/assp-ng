@@ -214,8 +214,10 @@ domain in its envelope sender or in `From:`, and that domain is not authenticate
 pass for the envelope domain nor a valid DKIM signature for the local domain. This covers v1's
 NoSpoofing and NoValidLocalSender. It hits only on definitive evidence (final review): DKIM was
 evaluated without a covering pass and, for the envelope domain, SPF was evaluated and did not
-pass. DKIM or SPF not run (off, exempt, a relayed message without an originating address) or a
-temporary DNS error is neutral, so the check needs `spf` and `dkim` on. Evidence the proxy
+pass. DKIM or SPF not run (off or exempt) is neutral, so the check needs `spf` and `dkim` on;
+a relayed message without an originating address has no SPF evidence (`none`, ruling R38b),
+so its local envelope sender needs a covering DKIM signature; a temporary error without a
+pass is the 451 (ruling R37a). Evidence the proxy
 could not produce with its own resources (ruling R34, 5.2) is neither evidence nor neutral:
 unless a definitive hit or an authenticating pass decides, the check is not evaluated and the
 message is tempfailed. The `From:` addresses come from the header block, read on the event
@@ -312,7 +314,7 @@ run after DKIM, so their own budgets start once its result is in.
 
 In-house, following RFC 7489:
 
-- **Author domains (rulings R34-R37):** the domains of every address in every `From`
+- **Author domains (rulings R34-R38):** the domains of every address in every `From`
   field, read by one bounded reader on the event loop over the buffered header block (never
   from the pooled parse). The field name may be followed by blanks before the colon (`From :`,
   RFC 5322 4.5.3 obs-from, which Postfix and MUAs read as `From:`), and the values are read as
@@ -330,26 +332,39 @@ In-house, following RFC 7489:
   every candidate counts as an author, so padding with comments cannot hide one. Only when the
   raw text names no author at all, the RFC 2047 decoded text of values within the 4 KiB bound
   is scanned too (an address in an encoded word); a decoded display name never adds an author
-  next to a raw one.
+  next to a raw one. A bare word that `getaddresses` splits off next to real addresses (an
+  unquoted comma in a display name, `Doe, John <john@example.org>`) names no domain and is no
+  author (review R37 N1).
   With several distinct author domains (RFC 7489 6.6.1, DMARCbis) each is evaluated: DMARC
-  passes only when every author domain passes, and the failing domain with the strictest
-  published policy (`reject` > `quarantine` > `none`) decides; else any author's
-  `temperror` (the 451, ruling R37a). **Ruling R37b:** the author set is USABLE only when it
-  names at least one address, every author domain normalises to valid LDH labels (A-labels),
-  none is an address literal, and there are at most 10 distinct domains. Every other set is
-  MALFORMED (no `From:`, an empty or group-only one, an address without a domain, a domain
-  that does not normalise: ZWJ, ZWNJ, the direction marks LRM, RLM, PDF, LRI and other format
-  code points, U+2024, NBSP before a dot, more than 10 distinct domains) and fails DMARC with
-  the `reject` policy without a query (RFC 7489 6.6.1), maillog `dmarc_reason=malformed-author`:
-  550 under the policy action, the reject score under `score`. Never `permerror` for an
-  author (R31 to R36 gave `permerror` without a policy, and a dropped author let a
-  `p=reject` spoof through: review R36 C2).
-- **local_spoof and malformed authors (ruling R37b):** a malformed author set is read by
-  skeleton: for each of the first 64 distinct raw domains, Default_Ignorable and format (Cf)
-  code points removed, NFKC, case folded, U+3002, U+FF0E, U+FF61, U+2024 and blanks before a
-  dot as a dot, no final dot; a skeleton equal to a local domain's (either form), or under one
-  served with its subdomains, names that local domain, and such an author can never be
-  authenticated: `local_spoof` hits. A message with more than 64 distinct author domains is a
+  passes only when every author domain passes. **Ruling R38a** combines the outcomes: a
+  failure with `reject` decides; another failure decides only when no `temperror` author has
+  an unknown policy (its `_dmarc` lookup failed) or a policy stricter than the strongest
+  failure; else the `temperror` (the 451, ruling R37a); then `none`, then `pass` (review R37
+  C1: before R38a any failure beat a `temperror`, so a second author of the attacker's own
+  `p=none` domain beat the bank's `temperror`). **Ruling R37b:** the author set is USABLE only
+  when it names at least one address, every author domain normalises to valid LDH labels
+  (every `xn--` label a valid A-label: it decodes under IDNA 2008 with the CONTEXTJ and
+  CONTEXTO rules and encodes back to itself, ruling R38, review R37 C2), its `_dmarc` name
+  can exist (at most 253 characters: the domain at most 246, ruling R38a), none is an address
+  literal, and there are at most 10 distinct domains. Every other set is MALFORMED (no
+  `From:`, an empty or group-only one, an address without a domain, a domain that does not
+  normalise: ZWJ, ZWNJ, the direction marks LRM, RLM, PDF, LRI and other format code points,
+  U+2024, NBSP before a dot, the same shapes spelled as invalid A-labels such as
+  `xn--bank-676a`, a domain too long for DMARC, more than 10 distinct domains) and fails DMARC
+  with the `reject` policy without a query (RFC 7489 6.6.1), maillog
+  `dmarc_reason=malformed-author`: 550 under the policy action, the reject score under
+  `score`. Never `permerror` for an author (R31 to R36 gave `permerror` without a policy, and
+  a dropped author let a `p=reject` spoof through: review R36 C2).
+- **local_spoof and malformed authors (rulings R37b, R38):** a malformed author set is read
+  by skeleton: for each of the first 64 distinct raw domains (from the address-list reader
+  and from the > 4 KiB scan alike, from the text right after the `@`), NFKC, case folded, the
+  dot look-alikes U+3002, U+FF0E, U+FF61, U+2024, U+00B7, U+2027, U+0701 and U+2E3C as dots,
+  and only letters, decimal digits, combining marks, `-` and `.` kept: every blank (NBSP,
+  U+3000, trailing or after the `@`), blank glyph (U+2800, U+3164, U+FFA0), Default_Ignorable
+  and format code point is dropped wherever it is; each `xn--` label of at most 63 characters
+  is read punycode-decoded (`xn--example-j06c` is `exa` ZWJ `mple`); no final dot. A skeleton
+  equal to a local domain's (either form), or under one served with its subdomains, names
+  that local domain, and such an author can never be authenticated: `local_spoof` hits. A message with more than 64 distinct author domains is a
   `local_spoof` hit (`too-many-authors`). A usable set's local authors are found by their
   normalised names as before.
 - **Policy discovery:** the `_dmarc` TXT record of the author domain, else of its organisational
@@ -370,8 +385,13 @@ In-house, following RFC 7489:
   DNS fails; every review since R33 found another way for the proxy's own lateness to read
   as DNS trouble and so as a neutral `temperror` (the last: two name servers and a stall
   ending just after a query's lifetime, review R36 C1), and R37a closes that class by
-  outcome. Only a `temperror` because SPF or DKIM positively did not run (off, exempt, no
-  originating address) stays neutral: a retry could not change it. The cost is intended: a
+  outcome. Only a `temperror` because SPF or DKIM positively did not run (off or exempt for
+  the recipient) stays neutral: a retry could not change it. **Ruling R38b:** a relayed
+  message without an originating address is no such case (review R37 I1: the sender could
+  make the origin unreadable with a HELO holding ` by `): SPF is `none` there, no evidence,
+  so DMARC decides on DKIM alone and `local_spoof` reads a local envelope sender as forged
+  unless DKIM covers it. Its cost: legitimate mail through a relay whose `Received` field
+  cannot be read, and aligned only by SPF, fails DMARC. The cost is intended: a
   domain whose `_dmarc` DNS is broken (SERVFAIL, lame servers) gets 451 until it is fixed,
   and its mail bounces after the sender's queue lifetime.
 - `pct` below 100 and `t=y` (DMARCbis testing mode) lower the applied policy by one step
@@ -632,8 +652,9 @@ for) with less than one rule file's budget left. A regex file that reaches its o
 **The proxy's lateness at the end of DATA (rulings R35-R37).** When the engine ends its wait
 for a check (its budget; a stalled event loop) or the check pool is full, the check is not
 evaluated (with its maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result
-as not evaluated unless that check positively did not run (off, exempt, SPF without an
-originating address: the engine records them), never as neutral. A DMARC or `local_spoof`
+as not evaluated unless that check positively did not run (off or exempt: the engine records
+them; a relayed message without an originating address has SPF `none`, ruling R38b), never
+as neutral. A DMARC or `local_spoof`
 `temperror`, for any cause, DNS or lateness, is not evaluated either (ruling R37a, 4.6): the
 classification of a timeout as DNS trouble or lateness no longer decides a spoof. A
 process-wide monitor runs a heartbeat on the event loop every 50 ms and records each stall
@@ -674,7 +695,7 @@ signatures and 8 500-15 000 authors: ASCII under a signer with public suffixes b
 distinct labels, 40 one-character labels or CJK labels, under a local IDN with its
 subdomains; ASCII and UTF-8 mixed; 60 malformed 4 KiB domains of format and blank
 characters; one 218 KiB malformed domain) the reader, the skeleton pass, the ranking and
-the local-domain pass take 14-30 ms together (only the first 64 distinct authors are read).
+the local-domain pass take 15-36 ms together (R38) (only the first 64 distinct authors are read).
 
 A check is *affected* when its mode for the recipient is `block` or `score` and its own result,
 or an input it needs (DMARC: DKIM, SPF; `local_spoof`: SPF, DKIM; the content checks: the
@@ -712,8 +733,10 @@ provider's forwarding hosts. For a session from such a network:
   trusted chain (ruling R25), never by what a field's `by` part says, since the fields below
   the origin may be forged by the sender. Start at the topmost field, the one the relay added.
   Read the address of its `from` part by the layout the relay MTA writes (ruling R25c): the
-  word after `from` is the client's HELO and is skipped, the from part ends at the first `by`
-  outside every parenthesised comment, and the address is the last address literal (not one
+  word after `from` is the client's HELO and is skipped, the from part ends at the last `by`
+  outside every parenthesised comment (a HELO with blanks can hold a ` by ` and comments of
+  its own, always before the MTA's own comment: ruling R38b, review R37 I1), and the
+  address is the last address literal (not one
   that Exim writes right after `helo=` or `ident=`) or bare address filling a group
   (`(a.b.c.d)`, qmail's `(user@a.b.c.d)`) inside those comments; without one, a literal as
   the first word (Exim: `from [a.b.c.d] (helo=x)`). A loopback address (a content filter on
@@ -729,7 +752,9 @@ provider's forwarding hosts. For a session from such a network:
   itself, and greylisting is skipped (the originating address is not known at `RCPT`);
 - SPF is evaluated for the originating address.
 
-When no originating address can be read, the IP-based checks are skipped for that message. For
+When no originating address can be read, the IP-based checks are skipped for that message, and
+SPF is `none` (ruling R38b: no evidence, never "not run"), so DMARC and `local_spoof` rely on
+DKIM. For
 Spamhaus zones, PBL return codes (`127.0.0.10`, `127.0.0.11`) are ignored for originating
 addresses, as Spamhaus requires.
 
@@ -948,8 +973,13 @@ the check is neutral.
   without a domain, a domain that does not normalise to LDH labels, more than 10 distinct
   domains, also an encoded word that hides the `@` in values longer than 4 KiB) fails DMARC
   with `reject`: 550 under the policy action, the reject score under `score`. A legitimate
-  sender with such a `From:` (an underscore in its domain, a list of eleven companies) is
-  refused under the policy action. Any `local@domain` candidate counts as an author: also in
+  sender with such a `From:` (an underscore in its domain, a list of eleven companies, an
+  author without any address such as `From: root`, a subdomain longer than 246 characters)
+  is refused under the policy action. An unquoted comma in a display name (`From: Doe, John
+  <john@example.org>`, common in mail that scripts build) is read as the address alone
+  (R37 review N1). A local author in a malformed set is a `local_spoof` hit even when its
+  own DKIM signature passes: a local domain's legitimate mail with an eleven-domain `From:`
+  scores 45 under the default score action (dkim −5, dmarc 30, local_spoof 20). Any `local@domain` candidate counts as an author: also in
   a comment, a display name or an unparsable list, with blanks before the colon (`From :`),
   in raw UTF-8, and within 4 KiB in a decoded encoded word when nothing else names an author
   (4.6). An encoded word next to another author is not decoded for candidates (it would make
@@ -959,7 +989,15 @@ the check is neutral.
   `Resent-From:`) is no author field. Out of scope, like a display name that imitates a
   bank (N8): a homoglyph domain that IS valid IDNA (Cyrillic `а` for Latin `a`) is a
   different, registrable domain, evaluated as itself; showing it so that a reader notices
-  is the MUA's task.
+  is the MUA's task. So are visible confusables beyond the skeleton's eight dot look-alikes.
+- **(d) The transaction's check modes are the first accepted recipient's (spec 4.11).** If a
+  recipient's policy has SPF or DKIM off and DMARC on, a sender that lists that recipient
+  first gets the off check's neutral exit (DMARC and `local_spoof` neutral for missing
+  evidence) for every recipient of the transaction (R37 review N4).
+- **(e) `_dmarc` records are read more strictly than RFC 7489's ABNF.** `v = DMARC1` (blanks
+  around `=`) and `V=DMARC1` (the tag name in another case) are no record (`none`), and
+  DMARCbis `np=` is ignored; only the domain owner can publish such a record (R37 review
+  N5).
 - **Replayed genuine signatures and own valid signatures on a host short of CPU.** A signature
   whose `b=` verifies is the only one whose body is hashed. A sender that signs (or replays a
   genuine signature with `l=` over) an adversarial 50 MiB body makes the worker hash it, at
@@ -995,6 +1033,7 @@ the check is neutral.
 | `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |
 | DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22; the budget was 12000 in R33 and is 15000 since R34) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |
 | Load a sender can create never makes its own spoof "not evaluated": DKIM key lookups in the proxy, `b=` before the body hash, per-network admission to the DKIM workers and the check pool, one outstanding SPF job per session, self-inflicted delays counted as no evidence; `checks.dkim.timeout_ms` 12000 (ruling R33, user 2026-11-25; the self-inflicted rule is superseded by R34) | The R31 review showed four tiny messages with hanging key lookups, CPU contention, or one session's MAIL/RSET cycles letting a `p=reject` spoof through as `dmarc=temperror` |
+| Several authors: a failure with `reject` decides, another failure only when no `temperror` author has an unknown or stricter policy, else the `temperror` (the 451); an author whose `_dmarc` name cannot exist (over 253 characters) is malformed (R38a); every `xn--` label of an author must be a valid A-label, and the skeleton reads `xn--` labels decoded and keeps only letters, digits, marks, `-` and `.` (R38); without an originating address SPF is `none`, not "not run", so DMARC decides on DKIM alone, and the relay parser's from part ends at the last `by` (R38b) (ruling R38, user 2026-12-03) | The R37 review: a second author with `p=none` beat the bank's `temperror` (C1, 250 under policy, also without a stall); the R36 C2 shapes spelled as invalid A-labels were usable authors (C2); `HELO a by x` at a relay hid the origin and reached decision 1's neutral exit (I1); blank glyphs and trailing blanks escaped the skeleton (I2). Cost: legitimate relayed mail with an unreadable origin, aligned only by SPF, fails DMARC |
 | DMARC's `temperror`, for any cause, is the 451, and so is `local_spoof` with a local author, no pass and a `temperror` input (R37a); LATE stays a diagnostic (maillog `late`, `dns_late`), only an end-of-DATA check's wait for its job is not evaluated when LATE, a LATE DNS answer reads as `error`; the monitor counts a stall in progress; an author set that is not usable fails DMARC with `reject` (`malformed-author`, never `permerror`), and `local_spoof` reads malformed authors by skeleton, more than 64 a hit (R37b); `same_subject`'s store floor after the parse; maillog fields for `sender_domain`, `dnsbl`, `rwl`, `ptr` (ruling R37, user 2026-11-30: "rules for whole classes") | Every review since R33 found new routes in two classes: the proxy's lateness read as DNS trouble (the R36 review: two name servers and a stall just after a lifetime, routes A, B, C 250 again) and an author the reader cannot use (one invisible character in the bank's domain: `permerror`, 250 under policy). R37 closes both classes by outcome, so the classification no longer has to be perfect. Cost: a domain with broken `_dmarc` DNS gets 451 until fixed |
 | Timer-decided outcomes are lateness-aware: a loop-lag monitor (50 ms heartbeat, the last 256 stalls, `loop_stall` at 250 ms); LATE (fired 100 ms after its deadline, or 100 ms of stall in its window) is the resolver status `late` and not evaluated at the end of DATA for a DKIM key of rank 0/1, any `_dmarc` lookup and every end-of-DATA check's own wait; R35's `timeouts.dns` guard removed; the author reader deduplicates raw domains before IDNA (at most ten IDNA calls per message) and normalises with IDNA 2008 (`python3-idna`); the pooled parse reads obsolete field names; `same_subject`'s state calls are bounded and a slow store is neutral (ruling R36, user 2026-11-29) | The R35 review: a stall made the resolver's own lifetime timer turn delivered answers into DNS trouble (C1: three spoof routes delivered), the IDNA codec over raw UTF-8 authors was the stall (C1(a)), IDNA 2003 read `großbank` as `grossbank` (N2), `X-Foo : bar` hid the subject and the MIME body (I1), and a slow Redis answered every message 451 (N5) |
 | Engine lateness is not evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
