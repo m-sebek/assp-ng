@@ -10,6 +10,7 @@ import unicodedata
 from dataclasses import dataclass
 
 import idna
+import regex  # type: ignore[import-untyped]
 
 _BAD_DOMAIN_CHARS = frozenset(' \t\r\n\0<>@",:;()\\')
 _MAX_DOMAIN = 253
@@ -112,8 +113,15 @@ _DEFAULT_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x1
                       (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF),
                       (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3),
                       (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
-_DOT_FORMS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": ".", "\u2024": "."})
-_BLANKS_BEFORE_DOT = re.compile(r"(?<!\s)\s++\.")  # from a run's start only: linear
+# The dot look-alikes a skeleton reads as dots: the ideographic, fullwidth and halfwidth full
+# stops, the one-dot leader (R37b), the middle dot, the hyphenation point, the Syriac
+# supralinear and the stenographic full stop (ruling R38, review R37 N3).
+_DOT_FORMS = str.maketrans({cp: "." for cp in (0x3002, 0xFF0E, 0xFF61, 0x2024, 0x00B7, 0x2027,
+                                               0x0701, 0x2E3C)})
+# A skeleton keeps letters, decimal digits, combining marks, "-" and "." only.
+_NOT_KEPT = regex.compile(r"[^\p{L}\p{Nd}\p{M}.\-]+")
+# An xn-- label of at most 63 characters, between dots or the ends of the text.
+_A_LABEL = re.compile(r"(?<![^.])xn--[a-z0-9-]{1,59}(?![^.])")
 
 
 @functools.cache
@@ -128,15 +136,46 @@ def _invisible() -> dict[int, None]:
     return table
 
 
+def has_valid_a_labels(name: str) -> bool:
+    """Whether every ``xn--`` label of a normalised name is a valid A-label: it decodes under
+    IDNA 2008 with the CONTEXTJ and CONTEXTO rules and encodes back to itself (review R37
+    C2: ``xn--bank-676a`` is ``ba`` ZWJ ``nk``, which a webmail may show as ``bank``)."""
+    for label in name.split("."):
+        if label[:4] != "xn--":
+            continue
+        try:
+            if idna.alabel(idna.ulabel(label)).decode("ascii") != label:
+                return False
+        except UnicodeError:  # idna.IDNAError is one
+            return False
+    return True
+
+
+def _visible(text: str) -> str:
+    """NFKC, case folded, the dot look-alikes as dots, and only letters, decimal digits,
+    combining marks, ``-`` and ``.`` kept (Default_Ignorable and format code points, blanks,
+    blank glyphs such as U+2800 and every other symbol dropped)."""
+    text = unicodedata.normalize("NFKC", text.translate(_DOT_FORMS)).casefold()
+    kept: str = _NOT_KEPT.sub("", text.translate(_DOT_FORMS).translate(_invisible()))
+    return kept
+
+
+def _decoded_label(match: re.Match[str]) -> str:
+    """An ``xn--`` label read as its (permissive) punycode decoding, made visible."""
+    try:
+        return _visible(match.group()[4:].encode("ascii").decode("punycode"))
+    except UnicodeError:
+        return match.group()
+
+
 def domain_skeleton(name: str) -> str:
-    """What a domain name looks like (ruling R37b, for ``local_spoof``): Default_Ignorable
-    and format code points (joiners, direction marks) removed, NFKC (fullwidth and other
-    compatibility forms), case folded, the dot look-alikes (U+3002, U+FF0E, U+FF61, U+2024)
-    and blanks before a dot (NBSP) as a dot, no final dot. Linear (C code and one regex that
-    starts only at a run of blanks); never an A-label (``normalize_domain``)."""
-    text = name.translate(_invisible()).translate(_DOT_FORMS)
-    text = unicodedata.normalize("NFKC", text).casefold().translate(_DOT_FORMS)
-    text = _BLANKS_BEFORE_DOT.sub(".", text)
+    """What a domain name looks like (rulings R37b, R38, for ``local_spoof``): NFKC
+    (fullwidth and other compatibility forms), case folded, the dot look-alikes as dots,
+    only letters, decimal digits, combining marks, ``-`` and ``.`` kept (every blank,
+    Default_Ignorable, format or other code point dropped, wherever it is), each ``xn--``
+    label of at most 63 characters read decoded (an invalid A-label of a joiner form, review
+    R37 C2), no final dot. Linear (C code and regexes without backtracking)."""
+    text = _A_LABEL.sub(_decoded_label, _visible(name))
     return text[:-1] if text.endswith(".") else text
 
 

@@ -183,3 +183,45 @@ def test_ldh_domains() -> None:
     for bad in ("_dmarc.example.com", "-a.example", "a-.example", "a..b", "", "a b.example",
                 "[192.0.2.1]", "x" * 64 + ".example", ("a" * 60 + ".") * 5 + "example"):
         assert not is_ldh_domain(bad), bad
+
+
+@pytest.mark.parametrize("name,valid", [
+    ("xn--bank-676a.example.net", False),  # ba ZWJ nk: CONTEXTJ
+    ("xn--bank-176a.example.net", False),  # ba ZWNJ nk
+    ("mail.xn--example-j06c.com", False),  # exa ZWJ mple
+    ("xn--bnk-qla.example.net", True),
+    ("xn--grobank-2va.example", True),
+    ("bank.example.net", True),
+    ("xn--.example", False),
+])
+def test_a_labels_are_validated(name: str, valid: bool) -> None:
+    """Review R37 C2: an ``xn--`` label must be a valid A-label (IDNA 2008 with CONTEXTJ and
+    CONTEXTO, and the round trip to the same A-label)."""
+    from asspng.smtp.address import has_valid_a_labels
+    assert has_valid_a_labels(name) is valid
+
+
+@pytest.mark.parametrize("raw,skeleton", [
+    ("xn--example-j06c.com", "example.com"),  # the A-label of exa ZWJ mple
+    ("mail.XN--EXAMPLE-J06C.com", "mail.example.com"),
+    ("exa\u2800mple.com", "example.com"),  # braille blank
+    ("example.com\u2800", "example.com"),
+    ("example.com\u00a0", "example.com"),  # trailing NBSP
+    ("example.com\u3000", "example.com"),  # trailing ideographic space
+    ("\u00a0example.com", "example.com"),  # NBSP right after the "@"
+    ("example\u00b7com", "example.com"),  # middle dot
+    ("example\u2027com", "example.com"),  # hyphenation point
+    ("example\u0701com", "example.com"),  # Syriac supralinear full stop
+    ("example\u2e3ccom", "example.com"),  # stenographic full stop
+    ("example.com\ufe0f", "example.com"),  # a variation selector (a mark, but ignorable)
+    ("exa\u034fmple.com", "example.com"),  # combining grapheme joiner
+    ("ex-ample.com", "ex-ample.com"),
+    ("b\u00e4nk.example", "b\u00e4nk.example"),
+    ("ba\u0308nk.example", "b\u00e4nk.example"),  # NFKC composes the mark
+])
+def test_the_skeleton_keeps_only_letters_digits_marks_hyphens_and_dots(
+        raw: str, skeleton: str) -> None:
+    """Ruling R38 (review R37 I2, N3, C2): every blank, symbol, format or ignorable code point
+    is dropped, the eight dot look-alikes are dots, and ``xn--`` labels are read decoded."""
+    from asspng.smtp.address import domain_skeleton
+    assert domain_skeleton(raw) == skeleton

@@ -295,3 +295,11 @@ def test_an_author_whose_dmarc_name_cannot_exist_makes_the_set_malformed() -> No
     assert len(ok) == 246 and len(long) == 247
     assert read_author_domains([f"a@{ok}"]).malformed == ""
     assert read_author_domains([f"a@{long}"]).malformed == "a domain too long for DMARC"
+
+
+@pytest.mark.parametrize("domain", ["xn--bank-676a.example.net", "xn--bank-176a.example.net",
+                                    "xn--example-j06c.com"])
+def test_an_invalid_a_label_makes_the_set_malformed(domain: str) -> None:
+    """Review R37 C2: the R36 C2 shapes spelled as A-labels were usable authors."""
+    assert read_author_domains([f"a@{domain}"]).malformed == "a domain that does not normalise"
+    assert read_author_domains(["a@xn--bnk-qla.example.net"]).malformed == ""

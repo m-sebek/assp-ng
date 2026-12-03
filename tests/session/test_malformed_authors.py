@@ -153,3 +153,44 @@ async def test_legitimate_and_ordinary_authors_keep_their_verdict(
     reply, extra, _ = await deliver(start, etc_dir, fake_clock, value)
     assert extra["dmarc"] == dmarc and "dmarc_reason" not in extra, (reply, extra)
     assert reply.code == 250
+
+
+@pytest.mark.parametrize("action", ["policy", "score"])
+@pytest.mark.parametrize("domain", ["xn--bank-676a.example.net", "xn--bank-176a.example.net"])
+async def test_the_banks_invalid_a_label_fails_dmarc_with_reject(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        domain: str, action: str) -> None:
+    """Review R37 C2 (probe ``B-alabel``): ``ba`` ZWJ ``nk`` written as its A-label was a
+    usable author (``dmarc=none()``, 250 under policy); a webmail that decodes A-labels
+    without the CONTEXTJ rule shows the bank's name."""
+    if action == "policy":
+        layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
+    reply, extra, wire = await deliver(start, etc_dir, fake_clock, f" Bank <service@{domain}>")
+    assert extra["dmarc_reason"] == "malformed-author", (reply, extra)
+    if action == "policy":
+        assert reply == MALFORMED
+    else:
+        assert reply.code == 250 and b"dmarc=30" in wire
+
+
+PAD = "x" * 4200
+SKELETON_FORMS = {
+    "A-label of exa ZWJ mple": " Carol <carol@xn--example-j06c.com>",
+    "U+2800 inside": " <carol@exa\u2800mple.com>",
+    "trailing NBSP (scan, > 4 KiB)": f' "{PAD}" <carol@example.com\u00a0>',
+    "trailing U+3000 (scan, > 4 KiB)": f' "{PAD}" <carol@example.com\u3000>',
+    "NBSP after the @": " <carol@\u00a0example.com>",
+    "middle dot": " <carol@example\u00b7com>",
+}
+
+
+@pytest.mark.parametrize("form", list(SKELETON_FORMS))
+async def test_every_malformed_spelling_of_the_local_domain_is_a_forged_local_sender(
+        start: Start, etc_dir: Path, fake_clock: FakeClock, form: str) -> None:  # noqa: F811
+    """Review R37 C2, I2, N3 (probes ``B-alabel``, ``B-skeleton``): the local domain as an
+    invalid A-label was a usable, non-local author (250, no score); with a blank glyph, a
+    trailing blank on the > 4 KiB path, a blank after the ``@`` or a middle dot it was
+    malformed without a skeleton match (250, 30 points). The skeleton now reads them all as
+    the local domain: ``local_spoof`` hits, 554 under the default score action."""
+    reply, extra, _ = await deliver(start, etc_dir, fake_clock, SKELETON_FORMS[form], "Lunch")
+    assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, extra)

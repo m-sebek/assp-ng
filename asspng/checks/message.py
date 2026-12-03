@@ -22,7 +22,12 @@ from typing import TYPE_CHECKING, BinaryIO
 from asspng.checks.base import Unevaluated, wait_budget
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net
-from asspng.smtp.address import AddressError, is_ldh_domain, normalize_domain
+from asspng.smtp.address import (
+    AddressError,
+    has_valid_a_labels,
+    is_ldh_domain,
+    normalize_domain,
+)
 from asspng.smtp.headers import split_header
 
 if TYPE_CHECKING:
@@ -338,12 +343,13 @@ _DMARC_DOMAIN_MAX = 253 - len("_dmarc.")
 
 
 def _usable(name: str) -> str:
-    """``name`` normalised when it is a usable author domain (LDH labels), else ""."""
+    """``name`` normalised when it is a usable author domain (LDH labels, every ``xn--``
+    label a valid A-label: review R37 C2), else ""."""
     try:
         domain = normalize_domain(name)
     except AddressError:
         return ""
-    return domain if is_ldh_domain(domain) else ""
+    return domain if is_ldh_domain(domain) and has_valid_a_labels(domain) else ""
 
 
 def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
@@ -387,6 +393,9 @@ def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
         elif len(raw) > _DMARC_DOMAIN_MAX:
             raws[raw] = ""
             problem = problem or _TOO_LONG
+        elif "xn--" in raw:  # its A-labels are validated with the IDNA work (at most ten)
+            raws[raw] = None
+            non_ascii += 1
         else:
             raws[raw] = raw
     count = len(raws)
