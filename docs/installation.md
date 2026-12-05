@@ -368,8 +368,13 @@ direction characters or written as an invalid `xn--` label, a domain too long fo
 underscore in a domain, more than ten domains) fails DMARC with the reject policy
 (`dmarc_reason=malformed-author`); an unquoted comma in a display name (`Doe, John
 <john@example.org>`) is read as the address. Mail from a relay network (a backup MX, a
-forwarding host) whose `Received` field gives no usable originating address has no SPF
-evidence: it passes DMARC only with an aligned DKIM signature.
+forwarding host) has its originating address read from the relay's `Received` field only
+when that field has the exact shape Postfix, Sendmail, Exim, Microsoft or qmail writes, with
+plain names (letters, digits, `.`, `-`, `:`) for the client's HELO and reverse name; a field
+with blanks, parentheses or brackets in those names, or a second `by`, gives no originating
+address. Such mail has no SPF evidence: it passes DMARC only with an aligned DKIM signature.
+Under the default `dmarc.action = "score"` a `p=reject` failure adds DMARC's score and does
+not refuse the message by itself; set `dmarc.action = "policy"` to enforce `p=reject`.
 
 DKIM verifies up to `checks.dkim.max_signatures` signatures of a message within one budget,
 `checks.dkim.timeout_ms` (default 15 s, twice the slowest legitimate message measured on a CPU

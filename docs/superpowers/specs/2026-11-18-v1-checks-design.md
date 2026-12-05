@@ -732,17 +732,27 @@ provider's forwarding hosts. For a session from such a network:
 - the **originating address** is found by walking the `Received` fields top-down along the
   trusted chain (ruling R25), never by what a field's `by` part says, since the fields below
   the origin may be forged by the sender. Start at the topmost field, the one the relay added.
-  Read the address of its `from` part by the layout the relay MTA writes (ruling R25c): the
-  word after `from` is the client's HELO and is skipped, the from part ends at the first
-  `by` outside every parenthesised comment, and a second such `by` anywhere in the field
-  makes the address unreadable (ruling R38c): a HELO with blanks can hold a ` by ` (review
-  R37 I1), and after its own `by` the MTA writes the sender's addresses (Exim's
-  `envelope-from`, the `for` clause), where a quoted local part can hold one too (review
-  R38 F1); such a field gives no origin, which ruling R38b makes safe. The address is the
-  last address literal (not one
-  that Exim writes right after `helo=` or `ident=`) or bare address filling a group
-  (`(a.b.c.d)`, qmail's `(user@a.b.c.d)`) inside those comments; without one, a literal as
-  the first word (Exim: `from [a.b.c.d] (helo=x)`). A loopback address (a content filter on
+  Read the address of its `from` part only from a strictly shaped field (ruling R38d,
+  replacing R25c's and R38c's readings): from its start up to the MTA's own `by`, the field
+  must match one of the layouts the MTAs write. Postfix and Sendmail write
+  `from HELO (NAME [a.b.c.d])` (also `[a.b.c.d]:port`, Sendmail's `(may be forged)`, no
+  NAME, Postfix's TLS comments `(using TLSv1.3 with cipher …)` and `(No client certificate
+  requested)`); Exim `from NAME ([a.b.c.d]:port helo=HELO ident=USER)` and, without a
+  reverse name, `from [a.b.c.d] (port=N helo=HELO)`; Microsoft `from HELO (a.b.c.d)`; qmail
+  `from NAME (HELO HELO) (a.b.c.d)` or `(user@a.b.c.d)`; IPv6 as `[IPv6:…]` or bare. Every
+  name the client or DNS chose (the HELO, the reverse name, Exim's `helo=` and `ident=`
+  values) must be a plain token of letters, digits, `.`, `-` and `:` (a HELO may also be
+  a whole address literal), and the address sits exactly where the MTA writes it. Nothing
+  after the MTA's own `by` is read for the address (the MTA writes the sender's envelope
+  addresses there: Exim's `envelope-from`, the `for` clause), and a further word `by`
+  anywhere after it makes the field unreadable (a HELO can mimic a whole from part and its
+  `by`, a quoted local part can hold one). Any other field gives no address: every review
+  since R25 found another way for sender-controlled text (a HELO with blanks, `by`,
+  parentheses or an unbalanced `(`, Exim's `helo=x[a.b.c.d]`, the envelope addresses after
+  `by`; reviews R37 I1, R38 F1, R38c N1) to choose the origin, so only good shapes are
+  accepted. The cost: relayed mail whose HELO or reverse name is not a plain token (an
+  underscore, blanks), or an MTA layout not listed, gives no origin, so its SPF is no
+  evidence (ruling R38b) and it passes DMARC only with an aligned DKIM signature. A loopback address (a content filter on
   the relay) or an address in the relay networks is a hop of the relay, so the walk goes on
   to the next field; the first other address is the origin. There is none when a field has no
   readable address, when that address is private, link-local, reserved, unspecified,
@@ -1001,6 +1011,12 @@ the check is neutral.
   around `=`) and `V=DMARC1` (the tag name in another case) are no record (`none`), and
   DMARCbis `np=` is ignored; only the domain owner can publish such a record (R37 review
   N5).
+- **(f) The default `dmarc.action = score` does not reject on `p=reject` by itself** (R38c
+  review N2). A DMARC failure with `p=reject` adds DMARC's fail score (30); it refuses the
+  message only together with other scores, such as an SPF fail. Relayed mail with no origin has
+  no SPF evidence (ruling R38b), so no SPF fail score either: a bank spoof through a relay
+  whose `Received` field cannot be read is delivered with 30 points under the default
+  action. Deployments that want `p=reject` enforced set `dmarc.action = "policy"`.
 - **Replayed genuine signatures and own valid signatures on a host short of CPU.** A signature
   whose `b=` verifies is the only one whose body is hashed. A sender that signs (or replays a
   genuine signature with `l=` over) an adversarial 50 MiB body makes the worker hash it, at
@@ -1036,7 +1052,7 @@ the check is neutral.
 | `penalty_box.score_ttl` defaults to 3 h, v1's `BlackExpiration`; per-check IP scores unchanged (user, 2026-11-21) | With 24 h, IP scores at the v1 valence added up across days and boxed regular correspondents |
 | DKIM verification in worker processes; one body hash per variant, at most `checks.dkim.max_body_variants`; `checks.dkim.timeout_ms` 8000 (ruling R31, user 2026-11-22; the budget was 12000 in R33 and is 15000 since R34) | dkimpy holds the GIL while it works on a message: in a thread one large message froze every session, and forged signatures could cut the aligned evidence to `temperror` |
 | Load a sender can create never makes its own spoof "not evaluated": DKIM key lookups in the proxy, `b=` before the body hash, per-network admission to the DKIM workers and the check pool, one outstanding SPF job per session, self-inflicted delays counted as no evidence; `checks.dkim.timeout_ms` 12000 (ruling R33, user 2026-11-25; the self-inflicted rule is superseded by R34) | The R31 review showed four tiny messages with hanging key lookups, CPU contention, or one session's MAIL/RSET cycles letting a `p=reject` spoof through as `dmarc=temperror` |
-| Several authors: a failure with `reject` decides, another failure only when no `temperror` author has an unknown or stricter policy, else the `temperror` (the 451); an author whose `_dmarc` name cannot exist (over 253 characters) is malformed (R38a); every `xn--` label of an author must be a valid A-label, and the skeleton reads `xn--` labels decoded and keeps only letters, digits, marks, `-` and `.` (R38); without an originating address SPF is `none`, not "not run", so DMARC decides on DKIM alone (R38b); the relay parser reads up to the first `by` and a second `by` in the field makes the origin unreadable (R38c, after the R38 review's F1: R38's last `by` let a quoted local part after the MTA's `by` choose the origin) (ruling R38, user 2026-12-03) | The R37 review: a second author with `p=none` beat the bank's `temperror` (C1, 250 under policy, also without a stall); the R36 C2 shapes spelled as invalid A-labels were usable authors (C2); `HELO a by x` at a relay hid the origin and reached decision 1's neutral exit (I1); blank glyphs and trailing blanks escaped the skeleton (I2). Cost: legitimate relayed mail with an unreadable origin, aligned only by SPF, fails DMARC |
+| Several authors: a failure with `reject` decides, another failure only when no `temperror` author has an unknown or stricter policy, else the `temperror` (the 451); an author whose `_dmarc` name cannot exist (over 253 characters) is malformed (R38a); every `xn--` label of an author must be a valid A-label, and the skeleton reads `xn--` labels decoded and keeps only letters, digits, marks, `-` and `.` (R38); without an originating address SPF is `none`, not "not run", so DMARC decides on DKIM alone (R38b); the relay origin is read only from a strictly shaped `Received` field: each layout's grammar up to the MTA's own `by`, plain tokens for every name the client or DNS chose, the literal where the MTA writes it, no further `by` (R38d, replacing R38c's depth-0 `by` counting after the R38c review's N1: an unbalanced `(` in the HELO let the payload after the MTA's `by` choose the origin again) (ruling R38, user 2026-12-03) | The R37 review: a second author with `p=none` beat the bank's `temperror` (C1, 250 under policy, also without a stall); the R36 C2 shapes spelled as invalid A-labels were usable authors (C2); `HELO a by x` at a relay hid the origin and reached decision 1's neutral exit (I1); blank glyphs and trailing blanks escaped the skeleton (I2). Cost: legitimate relayed mail with an unreadable origin, aligned only by SPF, fails DMARC |
 | DMARC's `temperror`, for any cause, is the 451, and so is `local_spoof` with a local author, no pass and a `temperror` input (R37a); LATE stays a diagnostic (maillog `late`, `dns_late`), only an end-of-DATA check's wait for its job is not evaluated when LATE, a LATE DNS answer reads as `error`; the monitor counts a stall in progress; an author set that is not usable fails DMARC with `reject` (`malformed-author`, never `permerror`), and `local_spoof` reads malformed authors by skeleton, more than 64 a hit (R37b); `same_subject`'s store floor after the parse; maillog fields for `sender_domain`, `dnsbl`, `rwl`, `ptr` (ruling R37, user 2026-11-30: "rules for whole classes") | Every review since R33 found new routes in two classes: the proxy's lateness read as DNS trouble (the R36 review: two name servers and a stall just after a lifetime, routes A, B, C 250 again) and an author the reader cannot use (one invisible character in the bank's domain: `permerror`, 250 under policy). R37 closes both classes by outcome, so the classification no longer has to be perfect. Cost: a domain with broken `_dmarc` DNS gets 451 until fixed |
 | Timer-decided outcomes are lateness-aware: a loop-lag monitor (50 ms heartbeat, the last 256 stalls, `loop_stall` at 250 ms); LATE (fired 100 ms after its deadline, or 100 ms of stall in its window) is the resolver status `late` and not evaluated at the end of DATA for a DKIM key of rank 0/1, any `_dmarc` lookup and every end-of-DATA check's own wait; R35's `timeouts.dns` guard removed; the author reader deduplicates raw domains before IDNA (at most ten IDNA calls per message) and normalises with IDNA 2008 (`python3-idna`); the pooled parse reads obsolete field names; `same_subject`'s state calls are bounded and a slow store is neutral (ruling R36, user 2026-11-29) | The R35 review: a stall made the resolver's own lifetime timer turn delivered answers into DNS trouble (C1: three spoof routes delivered), the IDNA codec over raw UTF-8 authors was the stall (C1(a)), IDNA 2003 read `großbank` as `grossbank` (N2), `X-Foo : bar` hid the subject and the MIME body (I1), and a slow Redis answered every message 451 (N5) |
 | Engine lateness is not evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
