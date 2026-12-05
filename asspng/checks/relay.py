@@ -85,11 +85,13 @@ def received_values(header: bytes) -> list[str]:
 def _from_address(value: str) -> IPAddress | None:
     """The client address of a ``Received`` value, read by the relay MTA's layout (ruling
     R25c). The value starts with ``from``; the word after it (the client's HELO) is skipped
-    whole. The from part then ends at the last word ``by`` outside every comment (the
-    parenthesis depth never goes below 0): the MTA writes the client's HELO as it came, and
-    a HELO with blanks can hold a ``by`` and comments of its own (``HELO a by x``, review
-    R37 I1), always before the MTA's own comment and ``by``. The candidates are the address
-    literals inside
+    whole. The from part then ends at the first word ``by`` outside every comment (the
+    parenthesis depth never goes below 0). Ruling R38c: a second such ``by`` anywhere in the
+    value makes the address unreadable (None): a HELO with blanks (``HELO a by x``, review
+    R37 I1) or a quoted local part that the MTA writes after its own ``by`` (Exim's
+    envelope-from, the ``for`` clause; review R38 F1) can then neither hide the address nor
+    choose it, and without an origin SPF is no evidence (ruling R38b). The candidates are
+    the address literals inside
     comments, except those Exim writes right after ``helo=`` or ``ident=``, and bare addresses
     (``user@`` allowed) that fill a parenthesised group; the last one that parses wins.
     Postfix, Sendmail and Exim write the address last, Microsoft and qmail after the HELO.
@@ -99,7 +101,7 @@ def _from_address(value: str) -> IPAddress | None:
     if start is None:
         return None
     candidates: list[str] = []
-    before_by: int | None = None  # how many candidates precede the latest depth-0 "by"
+    seen_by = False  # the first depth-0 "by" ends the from part
     depth = 0
     group: list[str] | None = None  # the runs since the latest "(", None after a ")"
     for piece in _PIECE.finditer(value, start.end()):
@@ -117,7 +119,11 @@ def _from_address(value: str) -> IPAddress | None:
         elif depth == 0:
             if text.lower() == "by" and value[piece.start() - 1].isspace() and (
                     piece.end() == len(value) or value[piece.end()].isspace()):
-                before_by = len(candidates)
+                if seen_by:
+                    return None  # a second "by": the sender wrote one (ruling R38c)
+                seen_by = True
+        elif seen_by:
+            continue  # the by part's own comments are no client address
         else:
             if group is not None:
                 group.append(text)
@@ -127,8 +133,6 @@ def _from_address(value: str) -> IPAddress | None:
                 at = literal.start()
                 if not text[max(0, at - _CLIENT_TEXT_MAX):at].lower().endswith(_CLIENT_TEXT):
                     candidates.append(literal.group(1))
-    if before_by is not None:
-        del candidates[before_by:]  # the by part's own comments are no client address
     if not candidates:
         first = _FIRST_LITERAL.fullmatch(start.group(1))
         if first is not None:

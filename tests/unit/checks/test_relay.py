@@ -726,18 +726,43 @@ def test_a_relay_is_admitted_by_its_origin_grouped_the_same_way(
     assert admission_net(v4.ctx) == ORIGIN_NET
 
 
-@pytest.mark.parametrize("received,expected", [
-    # review R37 I1: the relay's MTA writes a HELO with blanks as it came; the from part
-    # ended at the HELO's own "by" and no address was read (no origin)
-    ("from a by x (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
-     ORIGIN),
-    ("from a by (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
-     ORIGIN),
-    # a HELO with a comment and an address of its own: the MTA's address is the last one
-    ("from x (y [10.1.2.3]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)",
-     ORIGIN),
-    ("from x (y [9.9.9.9]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)", ORIGIN),
+@pytest.mark.parametrize("received", [
+    # review R37 I1: a HELO with blanks, written by the relay's MTA as it came
+    "from a by x (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
+    "from a by (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
+    "from x (y [10.1.2.3]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)",
+    "from x (y [9.9.9.9]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)",
+    # review R38 F1: after its own "by" the MTA writes the sender's addresses: Exim's
+    # envelope-from (the MAIL FROM), Postfix's and Sendmail's "for" (one RCPT); R38's last
+    # "by" let a quoted local part choose the origin there
+    'from mx.a.example ([8.8.4.4] helo=mx.a.example) by relay.example.org with esmtp '
+    '(Exim 4.96) (envelope-from <"x) ([9.9.9.9]) by (y"@bank.example.net>) id 1abc for '
+    'bob@example.com; Thu, 19 Nov 2026',
+    'from mx.a.example ([8.8.4.4] helo=mx.a.example) by relay.example.org with esmtp '
+    '(Exim 4.96) (envelope-from <x) ([9.9.9.9]) by (y@bank.example.net>) id 1abc',
+    'from mail.a.example (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id '
+    '4AbC for <"x) ([9.9.9.9]) by (y"@example.com>; Thu, 19 Nov 2026 10:00:00 +0100',
+    'from mail.a.example (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id '
+    '4AbC for <"(z [9.9.9.9]) by y"@example.com>; Thu, 19 Nov 2026 10:00:00 +0100',
 ])
-def test_a_helo_with_blanks_cannot_hide_or_choose_the_origin(received: str,
-                                                             expected: str) -> None:
-    assert originating_ip([received], is_relay) == parse_ip(expected)
+def test_a_second_by_makes_the_origin_unreadable(received: str) -> None:
+    """Ruling R38c: the from part ends at the FIRST "by" outside every comment, and a second
+    such "by" anywhere in the field makes the origin unreadable (R38b makes that safe: no
+    SPF evidence, DMARC on DKIM alone): an injected "by", in the HELO or after the MTA's own
+    "by", can neither hide the origin nor choose it."""
+    assert originating_ip([received], is_relay) is None
+
+
+@pytest.mark.parametrize("received", [
+    "from mx.a.example (mx.a.example [8.8.4.4]) (using TLSv1.3 with cipher "
+    "TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange X25519 server-signature RSA-PSS "
+    "(2048 bits) server-digest SHA256) (No client certificate requested) by "
+    "relay.example.org (Postfix) with ESMTPS id 4AbC for <bob@example.com>; Thu, 19 Nov 2026",
+    "from mx.a.example ([8.8.4.4] helo=mx.a.example) by relay.example.org with esmtps "
+    "(TLS1.3) tls TLS_AES_256_GCM_SHA384 (Exim 4.96) (envelope-from <x@a.example>) id "
+    "1abc-0001 for bob@example.com; Thu, 19 Nov 2026 10:00:00 +0100",
+    "from [8.8.4.4] (helo=mx.a.example) by relay.example.org with esmtp (Exim 4.96) "
+    "(envelope-from <x@a.example>) id 1abc for bob@example.com; Thu, 19 Nov 2026",
+])
+def test_the_real_layouts_hold_one_by(received: str) -> None:
+    assert originating_ip([received], is_relay) == parse_ip(ORIGIN)

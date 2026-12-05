@@ -217,9 +217,9 @@ async def test_a_relayed_spoof_without_a_readable_origin_is_refused(
     """Review R37 I1 (probe ``B-relay``): through a relay, ``HELO a by x`` ended the parser's
     from part at the HELO's own "by", the origin was unknown, SPF was "positively not run",
     and DMARC and ``local_spoof`` were neutral: 250 for the bank spoof under policy and a
-    forged local sender under score. The parser now reads the origin (8.8.4.4); and with an
-    origin it cannot use (here a private address) ruling R38b reads SPF as no evidence:
-    DMARC decides on DKIM alone, ``local_spoof`` sees a forgery."""
+    forged local sender under score. Ruling R38b reads SPF without an origin as no
+    evidence: DMARC decides on DKIM alone, ``local_spoof`` sees a forgery; ruling R38c makes
+    the HELO's second "by" an unreadable origin, as a private one is."""
     (etc_dir / "relay-networks.txt").write_text("4.4.4.4/32\n", encoding="utf-8")
     if who == "bank":
         layer(etc_dir, "user.d", RCPT, 'dmarc.action = "policy"\n')
@@ -243,3 +243,86 @@ async def test_a_relayed_spoof_without_a_readable_origin_is_refused(
             (reply, record.extra)
     else:
         assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, record.extra)
+
+
+PAYLOAD = '"x) ([1.2.3.4]) by (y"'  # 1.2.3.4: the bank's and the local domain's SPF server
+
+
+def exim_received(envelope_from: str) -> bytes:
+    return (f"Received: from mx.attacker.example ([8.8.4.4] helo=mx.attacker.example)\r\n"
+            f"\tby backup.{LOCAL} with esmtp (Exim 4.96)\r\n"
+            f"\t(envelope-from <{envelope_from}>)\r\n"
+            f"\tid 1abcde-000123-AB\r\n"
+            f"\tfor {RCPT}; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+
+
+def postfix_received(rcpt: str) -> bytes:
+    return (f"Received: from mx.attacker.example (unknown [8.8.4.4])\r\n"
+            f"\tby backup.{LOCAL} (Postfix) with ESMTP id 4AbC\r\n"
+            f"\tfor <{rcpt}>; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+
+
+@pytest.mark.parametrize("layout", ["exim envelope-from", "postfix for"])
+@pytest.mark.parametrize("who", ["bank", "local"])
+async def test_an_address_after_the_relays_own_by_cannot_choose_the_origin(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        who: str, layout: str) -> None:
+    """Review R38 F1 (probes ``R-exim-envelope-from``, ``R-postfix-for``): R38's "last by"
+    read what the relay MTA writes after its own "by": a quoted local part in the MAIL FROM
+    (Exim's envelope-from) or in the one RCPT (Postfix's ``for``) carrying
+    ``) ([1.2.3.4]) by (`` chose 1.2.3.4, an SPF server of the spoofed domain: an aligned
+    SPF pass, 250 under policy. Ruling R38c: a second "by" makes the origin unreadable, so
+    SPF is no evidence (R38b): 550 for the bank spoof under policy, 554 for a forged local
+    sender under the default score action."""
+    (etc_dir / "relay-networks.txt").write_text("4.4.4.4/32\n", encoding="utf-8")
+    if who == "bank":  # for every recipient of the domain: the payload's one too
+        layer(etc_dir, "domain.d", LOCAL, 'dmarc.action = "policy"\n')
+    dns = FakeDns({**records(), (LOCAL, "TXT"): ["v=spf1 ip4:1.2.3.4 -all"],
+                   (f"_dmarc.{LOCAL}", "TXT"): ["v=DMARC1; p=reject"]})
+    proxy = await start(RELAY_PEER, dns=dns)
+    domain = BANK if who == "bank" else LOCAL
+    author = f"service@{BANK}" if who == "bank" else f"ceo@{LOCAL}"
+    if layout == "exim envelope-from":
+        sender, rcpt = f"{PAYLOAD}@{domain}", RCPT
+        received = exim_received(sender)
+    else:
+        sender, rcpt = f"x@{domain}", f"{PAYLOAD}@{LOCAL}"
+        received = postfix_received(rcpt)
+    body = plain(f"x@{OTHER}").replace(f"From: x@{OTHER}".encode(), f"From: {author}".encode())
+    message = received + body
+    async with proxy.dialog() as c:  # a relay session is not greylisted
+        assert (await envelope(c, f"backup.{LOCAL}", sender, rcpt)).code == 250
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(message + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = [r for r in proxy.maillog if r.txn is not None][-1]
+    if who == "bank":
+        assert reply == Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message"), \
+            (reply, record.extra)
+    else:
+        assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, record.extra)
+    assert record.extra["spf"] == "none"
+
+
+IDN_LOCAL = "b\u00e4nk.example"
+IDN_FORMS = {
+    "CGJ between a and its mark, ZWJ": "ba\u034f\u0308n\u200dk.example",
+    "ZWJ between a and its mark": "ba\u200d\u0308nk.example",
+    "LRM between a and its mark": "ba\u200e\u0308nk.example",
+}
+
+
+@pytest.mark.parametrize("form", list(IDN_FORMS))
+async def test_an_invisible_character_cannot_split_a_letter_from_its_mark(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        monkeypatch: pytest.MonkeyPatch, form: str) -> None:
+    """Review R38 F2 (probe ``IDN-skeleton``): the R38 skeleton removed invisible code points
+    after NFKC, so one between ``a`` and U+0308 blocked their composition: the skeleton
+    ``ba\u0308nk.example`` missed the local ``b\u00e4nk.example`` (250, 30 points)."""
+    import tests.session.test_v1_checks_e2e as e2e
+    index = DomainIndex([DomainEntry(LOCAL, False), DomainEntry(IDN_LOCAL, False)])
+    monkeypatch.setattr(e2e, "local", lambda: index)
+    reply, extra, _ = await deliver(start, etc_dir, fake_clock,
+                                    f" <ceo@{IDN_FORMS[form]}>", "Lunch")
+    assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, extra)

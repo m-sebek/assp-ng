@@ -154,10 +154,13 @@ def has_valid_a_labels(name: str) -> bool:
 def _visible(text: str) -> str:
     """NFKC, case folded, the dot look-alikes as dots, and only letters, decimal digits,
     combining marks, ``-`` and ``.`` kept (Default_Ignorable and format code points, blanks,
-    blank glyphs such as U+2800 and every other symbol dropped)."""
-    text = unicodedata.normalize("NFKC", text.translate(_DOT_FORMS)).casefold()
-    kept: str = _NOT_KEPT.sub("", text.translate(_DOT_FORMS).translate(_invisible()))
-    return kept
+    blank glyphs such as U+2800 and every other symbol dropped), in NFC. The invisible code
+    points go first, so that one between a letter and its combining mark cannot keep NFKC
+    from composing them (review R38 F2)."""
+    text = text.translate(_DOT_FORMS).translate(_invisible())
+    text = unicodedata.normalize("NFKC", text).casefold().translate(_DOT_FORMS)
+    kept: str = _NOT_KEPT.sub("", text.translate(_invisible()))
+    return unicodedata.normalize("NFC", kept)
 
 
 def _decoded_label(match: re.Match[str]) -> str:

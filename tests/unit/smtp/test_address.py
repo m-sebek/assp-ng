@@ -225,3 +225,12 @@ def test_the_skeleton_keeps_only_letters_digits_marks_hyphens_and_dots(
     is dropped, the eight dot look-alikes are dots, and ``xn--`` labels are read decoded."""
     from asspng.smtp.address import domain_skeleton
     assert domain_skeleton(raw) == skeleton
+
+
+@pytest.mark.parametrize("raw", ["ba\u034f\u0308nk.example", "ba\u200d\u0308nk.example",
+                                 "ba\u200e\u0308nk.example", "ba\u0308\u200dnk.example"])
+def test_an_invisible_character_does_not_split_a_letter_from_its_mark(raw: str) -> None:
+    """Review R38 F2: the invisible code points go before NFKC, so a letter and its
+    combining mark compose (and the kept text is NFC)."""
+    from asspng.smtp.address import domain_skeleton
+    assert domain_skeleton(raw) == "b\u00e4nk.example"
