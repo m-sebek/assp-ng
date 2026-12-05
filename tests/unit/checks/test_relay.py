@@ -94,8 +94,6 @@ def is_relay(address: IPAddress) -> bool:
     # a HELO marker counts only inside a comment, where Exim and qmail write it: an EHLO
     # name that spells one cannot hide the real address or bring its own forward
     ("from helo (8.8.4.4) by relay.example.org with Microsoft SMTP Server", ORIGIN),
-    ("from [9.9.9.9]helo= (8.8.4.4) by relay.example.org with Microsoft SMTP Server",
-     ORIGIN),
     # only Exim's helo= marks a HELO (ruling R25b): Sendmail's unverified rDNS name "helo"
     # in front of the real address does not hide it
     ("from [9.9.9.9] (helo [8.8.4.4] (may be forged)) by relay.example.org (8.17.1/8.17.1)",
@@ -132,6 +130,8 @@ def test_originating_ip_formats(received: str, expected: str) -> None:
     ["from h [8.8.4.4] by relay.example.org"],
     # Exim writes helo= right before the literal: with a space it is a candidate (private)
     ["from [8.8.4.4] (helo= [192.168.1.10]) by relay.example.org with esmtp"],
+    # ruling R38d: a HELO that is no plain token gives no origin
+    ["from [9.9.9.9]helo= (8.8.4.4) by relay.example.org with Microsoft SMTP Server"],
 ])
 def test_originating_ip_none(received: list[str]) -> None:
     assert originating_ip(received, is_relay) is None
@@ -145,46 +145,55 @@ FORGED = "from x (x [9.9.9.9]) by mail.attacker.example"
 REAL = "6.6.6.6"
 
 
-@pytest.mark.parametrize("received,expected", [
+@pytest.mark.parametrize("received", [
     # C2: a "by" inside the comment (a PTR name ending in .by) does not end the from part
-    (["from [9.9.9.9] (mail.by [6.6.6.6]) by backup.example.com (Postfix) with ESMTP id X; "
-      "Thu, 19 Nov 2026 10:00:00 +0100"], REAL),
-    (["from mail.by (mail.by [6.6.6.6]) by backup.example.com (Postfix) with ESMTP id X"], REAL),
-    (["from [9.9.9.9] (mail.by [6.6.6.6]:51234) by backup.example.com (Postfix)"], REAL),
-    (["from [9.9.9.9] (spam.by [6.6.6.6] (may be forged)) by relay.example.org "
-      "(8.17.1/8.17.1) with ESMTP id X"], REAL),
+    ["from [9.9.9.9] (mail.by [6.6.6.6]) by backup.example.com (Postfix) with ESMTP id X; "
+     "Thu, 19 Nov 2026 10:00:00 +0100"],
+    ["from mail.by (mail.by [6.6.6.6]) by backup.example.com (Postfix) with ESMTP id X"],
+    ["from [9.9.9.9] (mail.by [6.6.6.6]:51234) by backup.example.com (Postfix)"],
+    ["from [9.9.9.9] (spam.by [6.6.6.6] (may be forged)) by relay.example.org "
+     "(8.17.1/8.17.1) with ESMTP id X"],
     # ... so a loopback or relay-network HELO literal cannot send the walk into forged fields
-    (["from [127.0.0.1] (mail.by [6.6.6.6]) by backup.example.com (Postfix)", FORGED], REAL),
-    (["from [1.2.3.77] (mail.by [6.6.6.6]) by backup.example.com (Postfix)", FORGED], REAL),
+    ["from [127.0.0.1] (mail.by [6.6.6.6]) by backup.example.com (Postfix)", FORGED],
+    ["from [1.2.3.77] (mail.by [6.6.6.6]) by backup.example.com (Postfix)", FORGED],
     # ... nor a private one turn the field into no origin
-    (["from [10.0.0.1] (mail.by [6.6.6.6]) by backup.example.com (Postfix)"], REAL),
-    # the first token (the HELO) is skipped whole, whatever it holds (M-b)
-    (["from helo=[9.9.9.9] (unknown [6.6.6.6]) by backup.example.com (Postfix)"], REAL),
-    (["from [9.9.9.9](helo= (6.6.6.6) by relay.example.org with Microsoft SMTP Server"], REAL),
-    (["from [9.9.9.9]) (unknown [6.6.6.6]) by relay.example.org (Postfix)"], REAL),
-    # an unbalanced ")" never makes the depth negative (M-a)
-    (["from x ) (unknown [6.6.6.6]) by relay.example.org (Postfix)"], REAL),
-    (["from x ) (unknown [6.6.6.6] helo=[9.9.9.9]) by relay.example.org"], REAL),
-    # ident (M-c): Exim's ident=[x] is the client's text; qmail's TCPREMOTEINFO user@address
-    (["from [6.6.6.6] (port=1234 helo=x ident=[9.9.9.9]) by relay.example.org with esmtp"],
-     REAL),
-    (["from h ([6.6.6.6] helo=x ident=[9.9.9.9]) by relay.example.org with esmtp"], REAL),
-    (["from unknown (HELO x) (evil@6.6.6.6) by relay.example.org with SMTP"], REAL),
-    (["from unknown (HELO [9.9.9.9]) (evil@6.6.6.6) by relay.example.org with SMTP"], REAL),
+    ["from [10.0.0.1] (mail.by [6.6.6.6]) by backup.example.com (Postfix)"],
+    # ident: Exim's ident=user, qmail's TCPREMOTEINFO user@address
+    ["from [6.6.6.6] (port=1234 helo=x ident=y) by relay.example.org with esmtp"],
+    ["from h ([6.6.6.6] helo=x ident=y) by relay.example.org with esmtp"],
+    ["from unknown (HELO x) (evil@6.6.6.6) by relay.example.org with SMTP"],
+    ["from unknown (HELO [9.9.9.9]) (evil@6.6.6.6) by relay.example.org with SMTP"],
     # nothing after the relay's by counts (a for part, or a sender line folded into the field)
-    (["from h (unknown [6.6.6.6]) by r (Postfix) with ESMTP id X for <a@[9.9.9.9]>; date"],
-     REAL),
-    (["from x (unknown [6.6.6.6]) by backup.example.com (Postfix) with ESMTP id X; "
-      "Thu, 19 Nov 2026 10:00:00 +0100 (y [9.9.9.9])"], REAL),
-    (["from h (unknown [6.6.6.6]) with ESMTP for <a@[9.9.9.9]>"], REAL),
-    # the qmail HELO is inside a comment, but the real address always follows it
-    (["from unknown (HELO x by [9.9.9.9]) (6.6.6.6) by relay.example.org with SMTP"], REAL),
-    (["from unknown (HELO x)) ((9.9.9.9) (6.6.6.6) by relay.example.org with SMTP"], REAL),
+    ["from h (unknown [6.6.6.6]) by r (Postfix) with ESMTP id X for <a@[9.9.9.9]>; date"],
+    ["from x (unknown [6.6.6.6]) by backup.example.com (Postfix) with ESMTP id X; "
+     "Thu, 19 Nov 2026 10:00:00 +0100 (y [9.9.9.9])"],
     # IPv4-mapped loopback is a hop of the relay
-    (["from h (h [::ffff:127.0.0.1]) by r", "from y (y [6.6.6.6]) by z"], REAL),
+    ["from h (h [::ffff:127.0.0.1]) by r", "from y (y [6.6.6.6]) by z"],
 ])
-def test_the_layout_decides_not_the_senders_names(received: list[str], expected: str) -> None:
-    assert originating_ip(received, is_relay) == parse_ip(expected)
+def test_the_layout_decides_not_the_senders_names(received: list[str]) -> None:
+    assert originating_ip(received, is_relay) == parse_ip(REAL)
+
+
+@pytest.mark.parametrize("received", [
+    # R25c read past these HELOs ("skipped whole, whatever it holds"): ruling R38d reads
+    # only a strictly shaped from part, so a HELO that is no plain token or a whole address
+    # literal gives no origin (SPF is then no evidence, ruling R38b)
+    "from helo=[9.9.9.9] (unknown [6.6.6.6]) by backup.example.com (Postfix)",
+    "from [9.9.9.9](helo= (6.6.6.6) by relay.example.org with Microsoft SMTP Server",
+    "from [9.9.9.9]) (unknown [6.6.6.6]) by relay.example.org (Postfix)",
+    "from x ) (unknown [6.6.6.6]) by relay.example.org (Postfix)",
+    "from x ) (unknown [6.6.6.6] helo=[9.9.9.9]) by relay.example.org",
+    # an ident that is no plain token (M-c)
+    "from [6.6.6.6] (port=1234 helo=x ident=[9.9.9.9]) by relay.example.org with esmtp",
+    "from h ([6.6.6.6] helo=x ident=[9.9.9.9]) by relay.example.org with esmtp",
+    # the qmail HELO with blanks or parentheses
+    "from unknown (HELO x by [9.9.9.9]) (6.6.6.6) by relay.example.org with SMTP",
+    "from unknown (HELO x)) ((9.9.9.9) (6.6.6.6) by relay.example.org with SMTP",
+    # no "by": the match must end at the MTA's own "by"
+    "from h (unknown [6.6.6.6]) with ESMTP for <a@[9.9.9.9]>",
+])
+def test_a_from_part_the_layout_never_writes_gives_no_origin(received: str) -> None:
+    assert originating_ip([received], is_relay) is None
 
 
 def test_a_received_field_folded_with_a_sender_line_keeps_the_relays_address() -> None:
@@ -200,8 +209,10 @@ def test_the_parser_stays_linear() -> None:
     for value in ("from x " + "(helo=[1.1.1.1]) " * 20000 + "(6.6.6.6) by r",
                   "from x " + "(" * 120000 + "[6.6.6.6]" + ")" * 120000 + " by r",
                   "from x " + ") " * 100000 + "(y [6.6.6.6]) by r",
-                  "from x (" + "by " * 80000 + "[6.6.6.6]) by r"):
-        assert originating_ip([value], is_relay) == parse_ip(REAL)
+                  "from x (" + "by " * 80000 + "[6.6.6.6]) by r",
+                  "from " + "x" * 250000 + " (y [6.6.6.6]) by r",
+                  "from x (" + "y" * 250000 + " [6.6.6.6]) by r"):
+        assert originating_ip([value], is_relay) is None  # no strictly shaped from part
     assert time.perf_counter() - started < 2.0
 
 
@@ -676,8 +687,7 @@ def test_a_long_run_of_literals_parses_in_linear_time(run: str) -> None:
     started = time.perf_counter()
     found = originating_ip([value], is_relay)
     took = time.perf_counter() - started
-    expected = {"[8.8.4.4]": ORIGIN, "helo=[9.9.9.9]": ORIGIN, "x[1.1.1.1]": "1.1.1.1"}[run]
-    assert found is not None and str(found) == expected
+    assert found is None  # ruling R38d: no strictly shaped Exim comment
     assert took < 0.1
 
 
@@ -732,9 +742,27 @@ def test_a_relay_is_admitted_by_its_origin_grouped_the_same_way(
     "from a by (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id 4AbC",
     "from x (y [10.1.2.3]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)",
     "from x (y [9.9.9.9]) by z (unknown [8.8.4.4]) by relay.example.org (Postfix)",
-    # review R38 F1: after its own "by" the MTA writes the sender's addresses: Exim's
-    # envelope-from (the MAIL FROM), Postfix's and Sendmail's "for" (one RCPT); R38's last
-    # "by" let a quoted local part choose the origin there
+    # review R38c N1: an unbalanced "(" in the HELO put the MTA's own "by" at depth 1, and
+    # the for clause's payload chose the origin again
+    'from x (y [9.9.9.9] (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id '
+    '4A for <"x) ([9.9.9.9]) by (y"@example.com>; Thu, 19 Nov 2026',
+    'from mx.a.example ([8.8.4.4] helo=x() by relay.example.org with esmtp (Exim 4.96) '
+    '(envelope-from <"x) ([9.9.9.9]) by (y"@bank.example.net>) id 1abc',
+    # the Exim helo= route: text before a literal in the client's HELO
+    "from mx.a.example ([8.8.4.4] helo=x[9.9.9.9]) by relay.example.org with esmtp",
+    "from [8.8.4.4] (helo=x[9.9.9.9]) by relay.example.org with esmtp (Exim 4.96)",
+])
+def test_a_from_part_with_the_senders_own_syntax_gives_no_origin(received: str) -> None:
+    """Ruling R38d: the origin is read only from a from part that matches its layout's
+    strict grammar up to the MTA's own "by": plain tokens where the client or DNS wrote a
+    name, the address literal exactly where the MTA writes it. A HELO with blanks,
+    parentheses or brackets gives no origin (ruling R38b makes that safe)."""
+    assert originating_ip([received], is_relay) is None
+
+
+@pytest.mark.parametrize("received", [
+    # review R38 F1: a "by" the sender wrote after the MTA's own one (Exim's envelope-from,
+    # the "for" clause) gives no origin; nothing written there is read for the address
     'from mx.a.example ([8.8.4.4] helo=mx.a.example) by relay.example.org with esmtp '
     '(Exim 4.96) (envelope-from <"x) ([9.9.9.9]) by (y"@bank.example.net>) id 1abc for '
     'bob@example.com; Thu, 19 Nov 2026',
@@ -745,12 +773,55 @@ def test_a_relay_is_admitted_by_its_origin_grouped_the_same_way(
     'from mail.a.example (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP id '
     '4AbC for <"(z [9.9.9.9]) by y"@example.com>; Thu, 19 Nov 2026 10:00:00 +0100',
 ])
-def test_a_second_by_makes_the_origin_unreadable(received: str) -> None:
-    """Ruling R38c: the from part ends at the FIRST "by" outside every comment, and a second
-    such "by" anywhere in the field makes the origin unreadable (R38b makes that safe: no
-    SPF evidence, DMARC on DKIM alone): an injected "by", in the HELO or after the MTA's own
-    "by", can neither hide the origin nor choose it."""
+def test_a_by_after_the_mtas_own_gives_no_origin(received: str) -> None:
     assert originating_ip([received], is_relay) is None
+
+
+@pytest.mark.parametrize("received", [
+    "from mx.a.example ([8.8.4.4] helo=[1.2.3.4]) by relay.example.org with esmtp",
+    "from [8.8.4.4] (helo=[1.2.3.4]) by relay.example.org with esmtp (Exim 4.96)",
+    # a for clause without a "by" is not read: its literal neither hides nor chooses
+    "from h (unknown [8.8.4.4]) by r (Postfix) with ESMTP id X for <a@[9.9.9.9]>; date",
+])
+def test_a_whole_address_literal_as_exim_helo_stays_as_before(received: str) -> None:
+    assert originating_ip([received], is_relay) == parse_ip(ORIGIN)
+
+
+ORDINARY_LAYOUTS = {
+    "postfix": "from {helo} (mail.sender.example [8.8.4.4]) by relay.example.org (Postfix) "
+               "with ESMTP id 4AbC for <bob@example.com>; Thu, 19 Nov 2026",
+    "postfix unknown": "from {helo} (unknown [8.8.4.4]) by relay.example.org (Postfix)",
+    "postfix TLS": "from {helo} (mx.a.example [8.8.4.4]) (using TLSv1.3 with cipher "
+                   "TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange X25519 "
+                   "server-signature RSA-PSS (2048 bits) server-digest SHA256) (No client "
+                   "certificate requested) by relay.example.org (Postfix) with ESMTPS id 4AbC",
+    "exim": "from mx.a.example ([8.8.4.4] helo={helo}) by relay.example.org with esmtps "
+            "(TLS1.3) tls TLS_AES_256_GCM_SHA384 (Exim 4.96) (envelope-from <x@a.example>) "
+            "id 1abc-0001 for bob@example.com; Thu, 19 Nov 2026",
+    "exim without rdns": "from [8.8.4.4] (helo={helo}) by relay.example.org with esmtp "
+                         "(Exim 4.96) (envelope-from <x@a.example>) id 1abc",
+    "sendmail": "from {helo} (mx.a.example [8.8.4.4]) by relay.example.org "
+                "(8.15.2/8.15.2/Debian-22) with ESMTP id 4AJ for <bob@example.com>",
+    "sendmail forged": "from {helo} (mx.a.example [8.8.4.4] (may be forged)) by "
+                       "relay.example.org (8.17.1/8.17.1) with ESMTP id X",
+    "microsoft": "from {helo} (8.8.4.4) by EX2.example.com (10.0.0.2) with Microsoft SMTP "
+                 "Server (version=TLS1_2, cipher=TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) id "
+                 "15.20.1 via Frontend Transport; Thu, 19 Nov 2026",
+    "qmail": "from unknown (HELO {helo}) (8.8.4.4) by relay.example.org with SMTP; 19 Nov 2026",
+}
+
+
+@pytest.mark.parametrize("layout", list(ORDINARY_LAYOUTS))
+def test_every_ordinary_layout_reads_its_origin(layout: str) -> None:
+    assert originating_ip([ORDINARY_LAYOUTS[layout].format(helo="mx.a.example")],
+                          is_relay) == parse_ip(ORIGIN)
+
+
+@pytest.mark.parametrize("char", list("()[]\"<>;") + [" "])
+@pytest.mark.parametrize("layout", list(ORDINARY_LAYOUTS))
+def test_one_forbidden_character_in_the_helo_gives_no_origin(layout: str, char: str) -> None:
+    helo = f"mx{char}a.example"
+    assert originating_ip([ORDINARY_LAYOUTS[layout].format(helo=helo)], is_relay) is None
 
 
 @pytest.mark.parametrize("received", [

@@ -302,6 +302,7 @@ async def test_an_address_after_the_relays_own_by_cannot_choose_the_origin(
             (reply, record.extra)
     else:
         assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, record.extra)
+    # ruling R38d: the payload's "by" after the MTA's own one gives no origin
     assert record.extra["spf"] == "none"
 
 
@@ -326,3 +327,67 @@ async def test_an_invisible_character_cannot_split_a_letter_from_its_mark(
     reply, extra, _ = await deliver(start, etc_dir, fake_clock,
                                     f" <ceo@{IDN_FORMS[form]}>", "Lunch")
     assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, extra)
+
+
+UNBALANCED = {
+    # review R38c N1: an unbalanced "(" in the HELO put the MTA's own "by" at depth 1, and
+    # the payload after it chose 1.2.3.4 again: 250, spf=pass, dmarc=pass(reject)
+    "postfix, HELO 'x (y [9.9.9.9]', payload in the RCPT": (
+        "postfix", "x (y [9.9.9.9]", "x@{domain}", f"{PAYLOAD}@{LOCAL}"),
+    "exim, HELO 'x(', payload in the MAIL FROM": (
+        "exim", "x(", f"{PAYLOAD}@{{domain}}", RCPT),
+    # R38's case, pinned for the bank under both actions too (review R38c N3)
+    "postfix, HELO 'a by x'": ("postfix", "a by x", "x@{domain}", RCPT),
+}
+
+
+def received_with_helo(layout: str, helo: str, envelope_from: str, rcpt: str) -> bytes:
+    if layout == "exim":
+        return (f"Received: from mx.attacker.example ([8.8.4.4] helo={helo})\r\n"
+                f"\tby backup.{LOCAL} with esmtp (Exim 4.96)\r\n"
+                f"\t(envelope-from <{envelope_from}>)\r\n"
+                f"\tid 1abcde-000123-AB\r\n"
+                f"\tfor {rcpt}; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+    return (f"Received: from {helo} (unknown [8.8.4.4])\r\n"
+            f"\tby backup.{LOCAL} (Postfix) with ESMTP id 4AbC\r\n"
+            f"\tfor <{rcpt}>; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+
+
+@pytest.mark.parametrize("case", ["bank, policy", "bank, score", "local, score"])
+@pytest.mark.parametrize("shape", list(UNBALANCED))
+async def test_a_helo_the_layout_never_writes_gives_no_origin(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        shape: str, case: str) -> None:
+    """Ruling R38d (review R38c N1, N3): the origin is read only from a strictly shaped
+    from part. These HELOs give no origin, so SPF is no evidence (R38b): the bank spoof is
+    550 under policy and, under the default score action, 250 with DMARC's 30 points only
+    (no SPF fail score without an origin: spec 10); a forged local sender is 554."""
+    layout, helo, envelope_from, rcpt = UNBALANCED[shape]
+    who, action = case.split(", ")
+    (etc_dir / "relay-networks.txt").write_text("4.4.4.4/32\n", encoding="utf-8")
+    if action == "policy":  # for every recipient of the domain: the payload's one too
+        layer(etc_dir, "domain.d", LOCAL, 'dmarc.action = "policy"\n')
+    dns = FakeDns({**records(), (LOCAL, "TXT"): ["v=spf1 ip4:1.2.3.4 -all"],
+                   (f"_dmarc.{LOCAL}", "TXT"): ["v=DMARC1; p=reject"]})
+    proxy = await start(RELAY_PEER, dns=dns)
+    domain = BANK if who == "bank" else LOCAL
+    author = f"service@{BANK}" if who == "bank" else f"ceo@{LOCAL}"
+    sender = envelope_from.format(domain=domain)
+    received = received_with_helo(layout, helo, sender, rcpt)
+    body = plain(f"x@{OTHER}").replace(f"From: x@{OTHER}".encode(), f"From: {author}".encode())
+    async with proxy.dialog() as c:  # a relay session is not greylisted
+        assert (await envelope(c, f"backup.{LOCAL}", sender, rcpt)).code == 250
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(received + body + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = [r for r in proxy.maillog if r.txn is not None][-1]
+    assert record.extra["spf"] == "none", (reply, record.extra)
+    if case == "bank, policy":
+        assert reply == Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+    elif case == "bank, score":
+        assert reply.code == 250 and record.extra["dmarc"] == "fail(reject)"
+        [wire] = proxy.fake.messages  # type: ignore[attr-defined]
+        assert b"X-ASSP-NG-Score: 30 (dmarc=30)" in wire
+    else:
+        assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, record.extra)

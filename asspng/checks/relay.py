@@ -41,20 +41,47 @@ from asspng.net.ipnet import IPAddress, is_private, network_key, parse_ip
 
 MAX_HOPS = 20  # the walk reads at most this many Received fields
 _BY = re.compile(r"\bby\s+([^\s;()]+)", re.IGNORECASE)
-# ``from`` and the first word after it: the client's HELO (Postfix, Sendmail, Microsoft, qmail)
-# or, in Exim without a reverse name, the real ``[address]``.
-_FROM = re.compile(r"\s*from\s+(\S+)", re.IGNORECASE)
-# The pieces of the rest: a parenthesis, or a run of other non-blank characters.
-_PIECE = re.compile(r"[()]|[^\s()]+")
-# An address literal: ``[a.b.c.d]``, ``[IPv6:...]`` or ``[...v6...]``; a ``:port`` may follow.
-_LITERAL = re.compile(r"\[(?:ipv6:)?([0-9a-f:.]+)\]", re.IGNORECASE)
-_FIRST_LITERAL = re.compile(r"\[(?:ipv6:)?([0-9a-f:.]+)\](?::\d+)?", re.IGNORECASE)
-# A bare address that fills a parenthesised group (Microsoft, qmail), qmail with
-# TCPREMOTEINFO writing ``user@address``.
-_BARE = re.compile(r"(?:[^@]*@)?([0-9a-f:.]+)", re.IGNORECASE)
-# Exim writes the client's own text right before a literal: ``helo=[x]``, ``ident=[x]``.
-_CLIENT_TEXT = ("helo=", "ident=")
-_CLIENT_TEXT_MAX = max(map(len, _CLIENT_TEXT))
+# Ruling R38d: the origin is read only from a from part that matches one of the layouts the
+# relay MTAs write, strictly, from the field's start up to the MTA's own "by". A name the
+# client or DNS chose (HELO, reverse name, Exim's helo= and ident= values) must be a plain
+# token; the address literal must sit exactly where the MTA writes it.
+_TOKEN = r"[A-Za-z0-9._:-]{1,255}"
+_ADDRESS = r"(?:IPv6:)?[0-9A-Fa-f:.]{2,45}"
+_HELO = rf"(?:{_TOKEN}|\[{_ADDRESS}\])"  # a plain name or a whole address literal
+_GAP = r"[ \t]+"
+_PORT = r"(?::[0-9]{1,5})?"
+_END = rf"{_GAP}by(?:[ \t]|$)"  # the MTA's own "by"; nothing after it is read
+# Postfix's TLS comments (MTA text, never the client's: a client certificate's CN gives no
+# match, so no origin).
+_TLS = (rf"(?:{_GAP}\(using TLSv1(?:\.[0-3])? with cipher [A-Za-z0-9_-]{{1,64}} "
+        rf"\([0-9]{{1,4}}/[0-9]{{1,4}} bits\)"
+        rf"(?: key-exchange [A-Za-z0-9_-]{{1,32}})?"
+        rf"(?: server-signature [A-Za-z0-9_-]{{1,32}}(?: \([0-9]{{1,5}} bits\))?)?"
+        rf"(?: server-digest [A-Za-z0-9_-]{{1,32}})?"
+        rf"(?: client-signature [A-Za-z0-9_-]{{1,32}}(?: \([0-9]{{1,5}} bits\))?)?"
+        rf"(?: client-digest [A-Za-z0-9_-]{{1,32}})?\))?"
+        rf"(?:{_GAP}\((?:No client certificate requested|Client did not present a "
+        rf"certificate)\))?")
+_EXIM_FIELD = rf"(?:helo={_HELO}|ident={_TOKEN})"
+# A word "by" after the matched part: the HELO mimicked a whole from part and its "by"
+# (``HELO x (y [9.9.9.9]) by z``), or the sender wrote one after the MTA's own "by"
+_ANOTHER_BY = re.compile(r"(?<!\S)by(?!\S)", re.IGNORECASE)
+_LAYOUTS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
+    # Postfix and Sendmail: from HELO (NAME [address]) or (NAME [address]:port), Sendmail's
+    # "(may be forged)", or without a name ([address]); Postfix's TLS comments may follow
+    rf"[ \t]*from{_GAP}{_HELO}{_GAP}\((?:{_TOKEN}{_GAP})?\[(?P<address>{_ADDRESS})\]{_PORT}"
+    rf"(?:{_GAP}\(may be forged\))?\){_TLS}{_END}",
+    # Exim: from NAME ([address]:port helo=HELO ident=USER)
+    rf"[ \t]*from{_GAP}{_TOKEN}{_GAP}\(\[(?P<address>{_ADDRESS})\]{_PORT}"
+    rf"(?:{_GAP}{_EXIM_FIELD}){{0,2}}\){_END}",
+    # Exim without a reverse name: from [address]:port (port=N helo=HELO ident=USER)
+    rf"[ \t]*from{_GAP}\[(?P<address>{_ADDRESS})\]{_PORT}"
+    rf"(?:{_GAP}\((?:port=[0-9]{{1,5}}{_GAP})?{_EXIM_FIELD}(?:{_GAP}{_EXIM_FIELD})?\))?"
+    rf"{_END}",
+    # Microsoft: from HELO (address); qmail: from NAME (HELO HELO) (address) or (user@address)
+    rf"[ \t]*from{_GAP}{_HELO}(?:{_GAP}\(HELO{_GAP}{_HELO}\))?{_GAP}"
+    rf"\((?:{_TOKEN}@)?(?P<address>{_ADDRESS})\){_END}",
+))
 
 
 def received_by(value: str) -> str | None:
@@ -83,65 +110,33 @@ def received_values(header: bytes) -> list[str]:
 
 
 def _from_address(value: str) -> IPAddress | None:
-    """The client address of a ``Received`` value, read by the relay MTA's layout (ruling
-    R25c). The value starts with ``from``; the word after it (the client's HELO) is skipped
-    whole. The from part then ends at the first word ``by`` outside every comment (the
-    parenthesis depth never goes below 0). Ruling R38c: a second such ``by`` anywhere in the
-    value makes the address unreadable (None): a HELO with blanks (``HELO a by x``, review
-    R37 I1) or a quoted local part that the MTA writes after its own ``by`` (Exim's
-    envelope-from, the ``for`` clause; review R38 F1) can then neither hide the address nor
-    choose it, and without an origin SPF is no evidence (ruling R38b). The candidates are
-    the address literals inside
-    comments, except those Exim writes right after ``helo=`` or ``ident=``, and bare addresses
-    (``user@`` allowed) that fill a parenthesised group; the last one that parses wins.
-    Postfix, Sendmail and Exim write the address last, Microsoft and qmail after the HELO.
-    Without a candidate, an address literal as the first word is the address (Exim without a
-    reverse name: ``from [address] (helo=x)``)."""
-    start = _FROM.match(value)
-    if start is None:
-        return None
-    candidates: list[str] = []
-    seen_by = False  # the first depth-0 "by" ends the from part
-    depth = 0
-    group: list[str] | None = None  # the runs since the latest "(", None after a ")"
-    for piece in _PIECE.finditer(value, start.end()):
-        text = piece.group()
-        if text == "(":
-            depth += 1
-            group = []
-        elif text == ")":
-            if depth and group is not None and len(group) == 1:
-                bare = _BARE.fullmatch(group[0])
-                if bare is not None:
-                    candidates.append(bare.group(1))
-            depth = max(0, depth - 1)
-            group = None
-        elif depth == 0:
-            if text.lower() == "by" and value[piece.start() - 1].isspace() and (
-                    piece.end() == len(value) or value[piece.end()].isspace()):
-                if seen_by:
-                    return None  # a second "by": the sender wrote one (ruling R38c)
-                seen_by = True
-        elif seen_by:
-            continue  # the by part's own comments are no client address
-        else:
-            if group is not None:
-                group.append(text)
-            for literal in _LITERAL.finditer(text):
-                # only the few characters before the literal: slicing the whole prefix of a
-                # long run for every literal is quadratic (review I5, NB1)
-                at = literal.start()
-                if not text[max(0, at - _CLIENT_TEXT_MAX):at].lower().endswith(_CLIENT_TEXT):
-                    candidates.append(literal.group(1))
-    if not candidates:
-        first = _FIRST_LITERAL.fullmatch(start.group(1))
-        if first is not None:
-            candidates.append(first.group(1))
-    for text in reversed(candidates):
+    """The client address of a ``Received`` value (ruling R38d): read only when the value,
+    from its start up to the relay MTA's own ``by``, matches one of the layouts the MTAs
+    write, strictly (Postfix with its TLS comments, Sendmail, Exim with and without a
+    reverse name, Microsoft, qmail). Every name the client or DNS chose (the HELO, the
+    reverse name, Exim's ``helo=`` and ``ident=`` values) must be a plain token (letters,
+    digits and ``.``, ``-``, ``:``), a HELO may also be a whole address literal, and the
+    address must sit exactly where the MTA writes it. Nothing after the MTA's own ``by`` is
+    read for the address (the envelope addresses written there, Exim's envelope-from and
+    the ``for`` clause, are the sender's), but a further word ``by`` anywhere after it
+    gives no address: a HELO can mimic a whole from part and its ``by`` (``HELO x (y
+    [9.9.9.9]) by z``), and a quoted local part after the MTA's ``by`` can hold one. Any
+    other value gives no address too: a HELO with blanks, parentheses, brackets or quotes
+    (reviews R37 I1, R38 F1, R38c N1) can then neither hide the address nor choose it, and
+    without an origin SPF is no evidence (ruling R38b)."""
+    for layout in _LAYOUTS:
+        found = layout.match(value)
+        if found is None:
+            continue
+        if _ANOTHER_BY.search(value, found.end()):
+            return None
+        text = found.group("address")
+        if text[:5].lower() == "ipv6:":
+            text = text[5:]
         try:
             return parse_ip(text)
         except ValueError:
-            continue
+            return None
     return None
 
 
