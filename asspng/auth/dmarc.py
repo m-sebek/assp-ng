@@ -80,7 +80,8 @@ def _unprovable(psl: PublicSuffixList, record: DmarcRecord, from_domain: str,
                 spf: SpfResult | None, dkim: Sequence[DkimSignature] | None) -> str:
     """Why the evidence for a failure is temporary or missing, or "": an aligned signature
     or SPF for an aligned domain has a temporary error (``temporary``), or DKIM or SPF was
-    not evaluated (``missing``: off, exempt, pool busy, timeout, no originating address).
+    not evaluated (``missing``: off, exempt, pool busy, timeout; a relayed message without
+    an originating address has SPF ``none`` since ruling R38b).
     Our own trouble must never turn into a DMARC failure."""
     if dkim is not None and any(
             sig.result == "temperror" and _aligned(psl, record.adkim, from_domain, sig.domain)

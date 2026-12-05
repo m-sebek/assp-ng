@@ -415,10 +415,12 @@ class DmarcCheck:
     any cause (a ``_dmarc`` lookup of an author or its organisational domain that errors,
     times out or ended LATE; an aligned DKIM key or SPF ``temperror``; the check's own wait
     expiring; SPF or DKIM that the proxy could not evaluate, ruling R34) is not evaluated:
-    the 451 in block or score mode. A failure of any author domain decides first (the
-    strictest policy), then any temperror. Only a ``temperror`` because SPF or DKIM
-    positively did not run (off, exempt, no originating address) stays neutral: a retry
-    could not change it."""
+    the 451 in block or score mode. Several authors (ruling R38a): a failure with
+    ``reject`` decides; another failure decides only when no temperror author has an
+    unknown policy or one stricter than the strongest failure; else the temperror. Only a
+    ``temperror`` because SPF or DKIM positively did not run (off or exempt for the
+    recipient) stays neutral: a retry could not change it. A relayed message without an
+    originating address has SPF ``none``, no evidence (ruling R38b)."""
 
     name = "dmarc"
     phases = frozenset({Phase.HEADER})
@@ -481,9 +483,9 @@ class DmarcCheck:
     @staticmethod
     def _tempfail(txn: TransactionInfo, outcomes: Sequence[DmarcResult]) -> None:
         """Ruling R37a: a DMARC temperror is not evaluated (the 451), unless every author's
-        temperror is due only to SPF or DKIM that positively did not run (off, exempt, no
-        originating address: a retry would not change it; ruling R35, a missing result of
-        a check that ran is never neutral)."""
+        temperror is due only to SPF or DKIM that positively did not run (off or exempt: a
+        retry would not change it; ruling R35, a missing result of a check that ran is never
+        neutral; ruling R38b: no originating address is SPF ``none``, not "did not run")."""
         missing = [name for name in ("spf", "dkim")
                    if getattr(txn.auth, name) is None and name not in txn.skipped]
         for o in outcomes:

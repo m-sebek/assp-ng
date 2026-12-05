@@ -235,8 +235,9 @@ class LocalSpoofCheck:
         if any(sig.result == "temperror" for sig in covering) or (
                 own_spf and spf is not None and spf.result == "temperror"):
             return "unevaluated"
-        # a missing result is not evaluated unless its check positively did not run (off,
-        # exempt, no originating address: ruling R35, a missing result is never neutral)
+        # a missing result is not evaluated unless its check positively did not run (off or
+        # exempt: ruling R35, a missing result is never neutral; without an originating
+        # address SPF is "none", ruling R38b)
         if dkim is None:
             return "ok" if "dkim" in txn.skipped else "unevaluated"
         if not is_envelope:
