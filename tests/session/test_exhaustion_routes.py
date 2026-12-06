@@ -421,9 +421,11 @@ async def test_a_message_held_back_past_its_dkim_deadline_is_tempfailed(
             assert (await holder.reply(timeout=30.0)).code == 250
     await proxy.wait_sessions(timeout=30.0)
     [record] = [r for r in proxy.maillog if r.txn is not None and r.mail_from == author]
+    # CI run #34 once saw 554 for the control (score 25 and 250 everywhere else): the
+    # record's score and fields say which check added to it if it happens again
     if held:
-        assert reply == UNCHECKED, reply
+        assert reply == UNCHECKED, (reply, record.score, record.extra)
         assert record.extra["dkim"] == "unevaluated" and record.result == "tempfailed"
     else:
-        assert reply == QUEUED, reply
+        assert reply == QUEUED, (reply, record.score, record.extra)
         assert record.extra["dkim"] == f"pass({BANK})"

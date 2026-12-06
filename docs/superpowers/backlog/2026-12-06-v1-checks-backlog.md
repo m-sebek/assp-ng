@@ -239,6 +239,9 @@ nothing; no check of the maillog record for early bytes.
 one line; the generated `docs/configuration.md` table is wide by design).
 - Fix-wave concern 4: the engine's `CHK` line for a timeout still says `outcome=error`; only the
 log and the health counter distinguish a timeout.
+- `test_a_message_held_back_past_its_dkim_deadline_is_tempfailed[control]` got 554 once in CI
+run #34 instead of 250 (score 25 locally, also under contention). The cause is unknown; the test
+now reports the maillog record's score and fields when it fails.
 - On a heavily loaded host a cut regex search can return hundreds of milliseconds after its
 job's deadline, past the 50 ms `WAIT_MARGIN_S` before the wait for the job ends: the content check
 is then not evaluated (a 451) instead of returning the hits found so far. Measured with twice as
