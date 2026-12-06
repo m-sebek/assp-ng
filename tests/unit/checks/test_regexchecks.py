@@ -16,7 +16,7 @@ from asspng.checks.base import NEUTRAL, Mode, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
 from asspng.checks.regexchecks import RegexBlackCheck, RegexBombCheck, RegexHeaderCheck
 from asspng.checks.message import ParsedMessage
-from asspng.checks.regexfile import RegexFile, RegexLibrary
+from asspng.checks.regexfile import RegexFile, RegexLibrary, Rule
 from asspng.checks.registry import default_checks
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
@@ -349,12 +349,35 @@ async def test_a_check_without_rules_needs_no_parse(
         busy.close()
 
 
+class WallClockSlow:
+    """A rule that needs ``seconds`` for every search (by default its whole timeout) and
+    raises TimeoutError when its timeout is shorter, as a slow or catastrophic pattern does,
+    but on the wall clock. A real slow pattern under CPU load overran its timeout by 0.2-0.5 s
+    (python3-regex counts it so), which these budget tests are not about; time.sleep wakes
+    up on time on a loaded host too."""
+
+    def __init__(self, seconds: float | None = None) -> None:
+        self.seconds = seconds
+
+    def search(self, text: str, timeout: float, concurrent: bool = False) -> None:
+        needed = timeout if self.seconds is None else self.seconds
+        time.sleep(min(needed, timeout))
+        if needed >= timeout:
+            raise TimeoutError
+
+
+def with_slow_rule(name: str, first: str, slow: WallClockSlow) -> RegexLibrary:
+    """``name`` with the real rule ``first`` on line 1 and ``slow`` on line 2."""
+    [rule] = library(**{name: first + "\n"}).get(name).rules
+    return RegexLibrary({name: RegexFile(name, (rule, Rule(cast(Any, slow), rule.weight, 2)))})
+
+
 async def test_a_search_longer_than_the_check_returns_its_hits_in_time(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
         caplog: pytest.LogCaptureFixture) -> None:
     """Review I8: the job ends a margin before the check's budget with the hits found so far
     (they were all lost to the pool timeout before)."""
-    e = env(etc_dir, fake_clock, pool, library(black=f"aaaaab\n{SLOW}\n"),
+    e = env(etc_dir, fake_clock, pool, with_slow_rule("black", "aaaaab", WallClockSlow()),
             policy={"checks.regex_black.timeout_ms": 300}, **{"regex.search_timeout_ms": 1500})
     message(e, body=SLOW_BODY)
     started = time.monotonic()
@@ -370,19 +393,10 @@ async def test_one_budget_per_file_over_all_its_texts(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
         caplog: pytest.LogCaptureFixture) -> None:
     """Review I8 (spec 4.10, "250 ms per file and message"): the From: addresses share
-    sender.txt's one 250 ms budget. Each address here takes 0.1-0.2 s, under the budget of
-    one search, so with a budget per text the six took over 0.6 s."""
-    rules = library(sender=f"^bad@\n{SLOW}\n")
-    slow = rules.get("sender")
-    run = 20
-    while True:  # the shortest run of "a" whose search takes at least 0.1 s here
-        started = time.monotonic()
-        slow.search("a" * run + "b", timeout_s=5, max_hits=1)
-        if time.monotonic() - started >= 0.1:
-            break
-        run += 1
-    e = env(etc_dir, fake_clock, pool, rules)
-    addresses = ("bad@example.org", *(f"{'a' * run}{n}b@example.org" for n in range(5)))
+    sender.txt's one 250 ms budget. Each address here takes 0.15 s, under the budget of one
+    search, so with a budget per text the six would take 0.75 s."""
+    e = env(etc_dir, fake_clock, pool, with_slow_rule("sender", "^bad@", WallClockSlow(0.15)))
+    addresses = ("bad@example.org", *(f"a{n}b@example.org" for n in range(5)))
     message(e, from_addresses=addresses)
     started = time.monotonic()
     with caplog.at_level(logging.WARNING, logger="asspng.checks.regexchecks"):

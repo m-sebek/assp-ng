@@ -242,12 +242,14 @@ log and the health counter distinguish a timeout.
 - `test_a_message_held_back_past_its_dkim_deadline_is_tempfailed[control]` got 554 once in CI
 run #34 instead of 250 (score 25 locally, also under contention). The cause is unknown; the test
 now reports the maillog record's score and fields when it fails.
-- On a heavily loaded host a cut regex search can return hundreds of milliseconds after its
-job's deadline, past the 50 ms `WAIT_MARGIN_S` before the wait for the job ends: the content check
-is then not evaluated (a 451) instead of returning the hits found so far. Measured with twice as
-many CPU-bound processes as CPUs: `test_a_search_longer_than_the_check_returns_its_hits_in_time`
-failed 2 of 3 runs even with a 0.3 s margin; it passes on an idle host and with one busy loop per
-CPU. Fails closed; a wider margin in production would only shift the threshold.
+- python3-regex counts its search timeout so that it stretches under CPU load: with two
+CPU-bound processes per CPU a 0.2 s timeout returned 0.2-0.4 s late and a 0.4 s timeout 0.33-0.51 s
+late (`time.sleep` woke within 0.1 ms). A cut search then returns after the wait for its job, past
+the 50 ms `WAIT_MARGIN_S`, and the content check is not evaluated (a 451) instead of keeping the
+hits found so far. Fails closed; a wider margin would only shift the threshold. The budget tests
+(`test_a_search_longer_than_the_check_returns_its_hits_in_time`,
+`test_one_budget_per_file_over_all_its_texts`) now use a slow rule that keeps wall-clock time, so
+they test the budgets and not this property (fixed 2026-12-06).
 
 ### Lookup, pool and PSL
 
