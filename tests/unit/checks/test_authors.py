@@ -157,7 +157,9 @@ def test_the_reader_is_linear_on_the_event_loop(shape: str) -> None:
     and each domain is normalised once."""
     header = LOOP_SHAPES[shape][:LIMIT]
     best = min(_timed(header) for _ in range(3))
-    assert best < 0.1, (shape, best)  # also under the gate's coverage tracing
+    # Up to about 90 ms under the gate's coverage tracing on a developer machine and 117 ms on a
+    # CI runner; a quadratic scan needs seconds (7 s for 40 KiB), so 0.5 s still tells them apart.
+    assert best < 0.5, (shape, best)
 
 
 def test_the_fast_path_normalises_as_the_idna_codec() -> None:

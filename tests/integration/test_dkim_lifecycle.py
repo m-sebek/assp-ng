@@ -31,5 +31,6 @@ async def test_the_process_count_changes_only_on_restart(env: Env) -> None:
     assert app._runtime.services.dkim.pids() == pids
     assert app.config.get("checks.dkim.processes") == 1  # pinned until a restart
     key = "checks.dkim.processes"
-    assert (f"{key} changed in {env.etc / 'assp-ng.toml'} (system): restart required"
-            in env.log_text("assp-ng.log"))
+    line = f"{key} changed in {env.etc / 'assp-ng.toml'} (system): restart required"
+    # The log is written by a queued writer thread: wait for the line instead of reading once.
+    await wait_until(lambda: line in env.log_text("assp-ng.log"))
