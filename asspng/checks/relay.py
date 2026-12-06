@@ -66,14 +66,17 @@ _TLS = (rf"(?:{_GAP}\(using TLSv1(?:\.[0-3])? with cipher [A-Za-z0-9_-]{{1,64}} 
         rf"(?:{_GAP}\((?:No client certificate requested|Client did not present a "
         rf"certificate)\))?")
 _EXIM_FIELD = rf"(?:helo={_HELO}|ident={_TOKEN})"
+# A comment that starts with the word HELO or EHLO holds the client's HELO (CommuniGate Pro,
+# qmail), never Postfix's or Sendmail's reverse name (ruling R38f)
+_NOT_HELO = r"(?!(?:HELO|EHLO)[ \t])"
 # A word "by" after the matched part: the HELO mimicked a whole from part and its "by"
 # (``HELO x (y [9.9.9.9]) by z``), or the sender wrote one after the MTA's own "by"
 _ANOTHER_BY = re.compile(r"(?<!\S)by(?!\S)", re.IGNORECASE)
 _LAYOUTS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     # Postfix and Sendmail: from HELO (NAME [address]) or (NAME [address]:port), Sendmail's
     # "(may be forged)", or without a name ([address]); Postfix's TLS comments may follow
-    rf"[ \t]*from{_GAP}{_HELO}{_GAP}\((?:{_TOKEN}{_GAP})?\[(?P<address>{_ADDRESS})\]{_PORT}"
-    rf"(?:{_GAP}\(may be forged\))?\){_TLS}{_END}",
+    rf"[ \t]*from{_GAP}{_HELO}{_GAP}\((?:{_NOT_HELO}{_TOKEN}{_GAP})?"
+    rf"\[(?P<address>{_ADDRESS})\]{_PORT}(?:{_GAP}\(may be forged\))?\){_TLS}{_END}",
     # Exim: from NAME ([address]:port helo=HELO ident=USER)
     rf"[ \t]*from{_GAP}{_TOKEN}{_GAP}\(\[(?P<address>{_ADDRESS})\]{_PORT}"
     rf"(?:{_GAP}{_EXIM_FIELD}){{0,2}}\){_END}",
@@ -81,8 +84,13 @@ _LAYOUTS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
     rf"[ \t]*from{_GAP}\[(?P<address>{_ADDRESS})\]{_PORT}"
     rf"(?:{_GAP}\((?:port=[0-9]{{1,5}}{_GAP})?{_EXIM_FIELD}(?:{_GAP}{_EXIM_FIELD})?\))?"
     rf"{_END}",
-    # Microsoft: from HELO (address); qmail: from NAME (HELO HELO) (address) or (user@address)
-    rf"[ \t]*from{_GAP}{_HELO}(?:{_GAP}\(HELO{_GAP}{_HELO}\))?{_GAP}"
+    # CommuniGate Pro: from [address] (HELO HELO) (ruling R38f: the address it writes first)
+    rf"[ \t]*from{_GAP}\[(?P<address>{_ADDRESS})\]{_GAP}\((?:HELO|EHLO){_GAP}{_HELO}\)"
+    rf"{_END}",
+    # Microsoft: from HELO (address); qmail: from NAME (HELO HELO) (address) or (user@address),
+    # where NAME is a plain name (qmail writes the reverse name or "unknown", never a literal:
+    # a literal before a HELO comment is CommuniGate's address, ruling R38f)
+    rf"[ \t]*from{_GAP}(?:{_TOKEN}{_GAP}\(HELO{_GAP}{_HELO}\)|{_HELO}){_GAP}"
     rf"\((?:{_TOKEN}@)?(?P<address>{_ADDRESS})\){_END}",
 ))
 
@@ -116,17 +124,18 @@ def _from_address(value: str) -> IPAddress | None:
     """The client address of a ``Received`` value (ruling R38d): read only when the value,
     from its start up to the relay MTA's own ``by``, matches one of the layouts the MTAs
     write, strictly (Postfix with its TLS comments, Sendmail, Exim with and without a
-    reverse name, Microsoft, qmail). Every name the client or DNS chose (the HELO, the
-    reverse name, Exim's ``helo=`` and ``ident=`` values) must be a plain token (letters,
-    digits and ``.``, ``_``, ``:``, ``-``), a HELO may also be a whole address literal, and the
-    address must sit exactly where the MTA writes it. Nothing after the MTA's own ``by`` is
-    read for the address (the envelope addresses written there, Exim's envelope-from and
-    the ``for`` clause, are the sender's), but a further word ``by`` anywhere after it
-    gives no address: a HELO can mimic a whole from part and its ``by`` (``HELO x (y
-    [9.9.9.9]) by z``), and a quoted local part after the MTA's ``by`` can hold one. Any
-    other value gives no address too: a HELO with blanks, parentheses, brackets or quotes
-    (reviews R37 I1, R38 F1, R38c N1) can then neither hide the address nor choose it, and
-    without an origin SPF is no evidence (ruling R38b)."""
+    reverse name, CommuniGate Pro, Microsoft, qmail). A comment that starts with ``HELO`` or
+    ``EHLO`` holds the client's HELO, never the reverse name (ruling R38f). Every name the
+    client or DNS chose (the HELO, the reverse name, Exim's ``helo=`` and ``ident=`` values)
+    must be a plain token (letters, digits and ``.``, ``_``, ``:``, ``-``), a HELO may also
+    be a whole address literal, and the address must sit exactly where the MTA writes it.
+    Nothing after the MTA's own ``by`` is read for the address (the envelope addresses
+    written there, Exim's envelope-from and the ``for`` clause, are the sender's), but a
+    further word ``by`` anywhere after it gives no address: a HELO can mimic a whole from
+    part and its ``by`` (``HELO x (y [9.9.9.9]) by z``), and a quoted local part after the
+    MTA's ``by`` can hold one. Any other value gives no address too: a HELO with blanks,
+    parentheses, brackets or quotes (reviews R37 I1, R38 F1, R38c N1) can then neither hide
+    the address nor choose it, and without an origin SPF is no evidence (ruling R38b)."""
     for layout in _LAYOUTS:
         found = layout.match(value)
         if found is None:

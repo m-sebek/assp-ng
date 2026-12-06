@@ -94,10 +94,6 @@ def is_relay(address: IPAddress) -> bool:
     # a HELO marker counts only inside a comment, where Exim and qmail write it: an EHLO
     # name that spells one cannot hide the real address or bring its own forward
     ("from helo (8.8.4.4) by relay.example.org with Microsoft SMTP Server", ORIGIN),
-    # only Exim's helo= marks a HELO (ruling R25b): Sendmail's unverified rDNS name "helo"
-    # in front of the real address does not hide it
-    ("from [9.9.9.9] (helo [8.8.4.4] (may be forged)) by relay.example.org (8.17.1/8.17.1)",
-     ORIGIN),
     # IPv6 literals
     ("from h.example (h.example [IPv6:2a00:1450:4001:80b::200e]) by relay.example.org", V6),
     ("from h.example ([2a00:1450:4001:80b::200e]) by relay.example.org", V6),
@@ -827,6 +823,11 @@ ORDINARY_LAYOUTS = {
                  "Server (version=TLS1_2, cipher=TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) id "
                  "15.20.1 via Frontend Transport; Thu, 19 Nov 2026",
     "qmail": "from unknown (HELO {helo}) (8.8.4.4) by relay.example.org with SMTP; 19 Nov 2026",
+    # ruling R38f: CommuniGate Pro writes the client's address first, its HELO in a comment
+    "communigate": "from [8.8.4.4] (HELO {helo}) by relay.example.org (CommuniGate Pro SMTP "
+                   "6.3.12) with ESMTP id 12345 for bob@example.com; Thu, 19 Nov 2026",
+    "communigate ehlo": "from [8.8.4.4] (EHLO {helo}) by relay.example.org (CommuniGate Pro "
+                        "SMTP 6.3.12) with ESMTPS id 12345 for bob@example.com",
 }
 
 
@@ -885,6 +886,41 @@ def test_a_client_certificate_comment_gives_no_origin() -> None:
                 "RSA-PSS (2048 bits) server-digest SHA256 client-signature ECDSA (P-256) "
                 "client-digest SHA256) (Client CN \"mx.a.example\", Issuer \"R3\" (not "
                 "verified)) by relay.example.org (Postfix) with ESMTPS id 4AbC")
+    assert originating_ip([received], is_relay) is None
+
+
+@pytest.mark.parametrize("verb", ["HELO", "EHLO", "helo", "Ehlo"])
+@pytest.mark.parametrize("helo", ["[9.9.9.9]", "[1.2.3.4]", "[IPv6:2001:4860::1]",
+                                  "mx.a.example", "9.9.9.9"])
+def test_communigates_field_reads_the_address_it_writes_first(verb: str, helo: str) -> None:
+    """Ruling R38f: CommuniGate Pro writes ``from [ADDR] (HELO name) by``. The literal in
+    the HELO comment is the client's; the Postfix layout read it as the address (a comment
+    with a name before the literal) and the client chose the origin."""
+    received = (f"from [8.8.4.4] ({verb} {helo}) by relay.example.org (CommuniGate Pro SMTP "
+                "6.3.12) with ESMTP id 12345 for bob@example.com; Thu, 19 Nov 2026")
+    assert originating_ip([received], is_relay) == parse_ip(ORIGIN)
+
+
+@pytest.mark.parametrize("received", [
+    # a HELO comment never stands for Postfix's reverse name, whatever comes first
+    "from mx.a.example (HELO [9.9.9.9]) by relay.example.org (Postfix) with ESMTP id 4AbC",
+    "from [8.8.4.4] (ehlo [9.9.9.9]:25) by relay.example.org (CommuniGate Pro SMTP 6.3)",
+    # a CommuniGate HELO with the client's own syntax: the qmail layout read the address
+    # after it, so a qmail name is a plain name, never a literal
+    "from [8.8.4.4] (HELO x) (9.9.9.9) by relay.example.org (CommuniGate Pro SMTP 6.3)",
+    "from [8.8.4.4] (HELO x) (a@9.9.9.9) by relay.example.org (CommuniGate Pro SMTP 6.3)",
+    "from [8.8.4.4] (HELO x) (unknown [9.9.9.9]) by relay.example.org (CommuniGate Pro)",
+    # a CommuniGate HELO that mimics the MTA's "by": the further-"by" rule
+    "from [9.9.9.9] (HELO x) by y (unknown [8.8.4.4]) by relay.example.org (Postfix)",
+    # a reverse name "helo" (the sender's own PTR) now reads as a HELO comment: no origin
+    # (ruling R38f; ruling R25b read 8.8.4.4 here)
+    "from [9.9.9.9] (helo [8.8.4.4] (may be forged)) by relay.example.org (8.17.1/8.17.1)",
+    # CommuniGate's other forms read nothing, as before
+    "from [8.8.4.4] (account bob@example.com HELO [9.9.9.9]) by relay.example.org "
+    "(CommuniGate Pro SMTP 6.3) with ESMTPSA id 1",
+    "from mx.a.example ([8.8.4.4] verified) by relay.example.org (CommuniGate Pro SMTP 5.4)",
+])
+def test_a_helo_comment_never_chooses_the_origin(received: str) -> None:
     assert originating_ip([received], is_relay) is None
 
 

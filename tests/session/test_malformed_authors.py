@@ -306,6 +306,47 @@ async def test_an_address_after_the_relays_own_by_cannot_choose_the_origin(
     assert record.extra["spf"] == "none"
 
 
+def communigate_received(verb: str) -> bytes:
+    """CommuniGate Pro's layout: the client's address first, the HELO literal in a comment
+    (1.2.3.4: the bank's and the local domain's SPF server)."""
+    return (f"Received: from [8.8.4.4] ({verb} [1.2.3.4])\r\n"
+            f"\tby backup.{LOCAL} (CommuniGate Pro SMTP 6.3.12)\r\n"
+            f"\twith ESMTP id 12345 for {RCPT}; Thu, 19 Nov 2026 10:00:00 +0100\r\n").encode()
+
+
+@pytest.mark.parametrize("case", ["bank, policy", "bank, score", "local, score"])
+@pytest.mark.parametrize("verb", ["HELO", "EHLO", "helo"])
+async def test_a_helo_literal_in_communigates_comment_never_chooses_the_origin(
+        start: Start, etc_dir: Path, fake_clock: FakeClock,  # noqa: F811
+        verb: str, case: str) -> None:
+    """Ruling R38f: ``from [8.8.4.4] (HELO [1.2.3.4]) by …`` matched the Postfix layout with
+    ``HELO`` as the reverse name, so the client's HELO literal 1.2.3.4, an SPF server of the
+    spoofed domain, was the origin: an aligned SPF pass, 250 under policy. The origin is
+    the address CommuniGate writes first: SPF fails, 550 under policy, 554 under score."""
+    who, action = case.split(", ")
+    (etc_dir / "relay-networks.txt").write_text("4.4.4.4/32\n", encoding="utf-8")
+    if action == "policy":
+        layer(etc_dir, "domain.d", LOCAL, 'dmarc.action = "policy"\n')
+    dns = FakeDns({**records(), (LOCAL, "TXT"): ["v=spf1 ip4:1.2.3.4 -all"],
+                   (f"_dmarc.{LOCAL}", "TXT"): ["v=DMARC1; p=reject"]})
+    proxy = await start(RELAY_PEER, dns=dns)
+    sender = f"x@{BANK}" if who == "bank" else f"x@{LOCAL}"
+    author = f"service@{BANK}" if who == "bank" else f"ceo@{LOCAL}"
+    body = plain(f"x@{OTHER}").replace(f"From: x@{OTHER}".encode(), f"From: {author}".encode())
+    async with proxy.dialog() as c:  # a relay session is not greylisted
+        assert (await envelope(c, f"backup.{LOCAL}", sender)).code == 250
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(communigate_received(verb) + body + b".\r\n")
+        reply = await c.reply(timeout=30.0)
+    await proxy.wait_sessions(timeout=30.0)
+    record = [r for r in proxy.maillog if r.txn is not None][-1]
+    assert record.extra["spf"] == "fail", (reply, record.extra)
+    if case == "bank, policy":
+        assert reply == Reply.of(550, f"5.7.1 DMARC policy of {BANK} rejects this message")
+    else:
+        assert reply == Reply.of(554, "5.7.1 Message score too high"), (reply, record.extra)
+
+
 IDN_LOCAL = "b\u00e4nk.example"
 IDN_FORMS = {
     "CGJ between a and its mark, ZWJ": "ba\u034f\u0308n\u200dk.example",
