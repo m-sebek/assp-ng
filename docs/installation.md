@@ -246,12 +246,12 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
 
   **Which relays are supported.** The address is read only from a `Received` field in the
   exact shape that Postfix (also with its TLS comments), Sendmail, Exim, CommuniGate Pro,
-  Microsoft Exchange or qmail-smtpd writes with their default settings. The sender controls the HELO name, the
-  reverse DNS name and ident text there: each must be a plain name (letters, digits, `.`,
-  `_`, `:`, `-`; a HELO may also be a whole address literal), and the address is taken only
-  from the place where the MTA writes it. Any other field gives no origin: the message skips
-  the IP-based checks, its SPF is no evidence, and it passes DMARC only with an aligned DKIM
-  signature. These forms give no origin even from the listed MTAs:
+  Microsoft Exchange or qmail-smtpd writes with their default settings. The sender controls
+  the HELO name, the reverse DNS name and ident text there: each must be a plain name
+  (letters, digits, `.`, `_`, `:`, `-`; a HELO may also be a whole address literal), and the
+  address is taken only from the place where the MTA writes it. Any other field gives no
+  origin: the message skips the IP-based checks, its SPF is no evidence, and it passes DMARC
+  only with an aligned DKIM signature. These forms give no origin even from the listed MTAs:
   - a HELO or reverse name with any other character, such as a blank, `+`, `/` or `(`;
   - Sendmail's ident form `(user@host [address])` and its `(authenticated bits=0)` comment;
   - Postfix's client-certificate comment `(Client CN "…", Issuer "…")`, written with
@@ -265,7 +265,8 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
   never an address literal in the client's HELO name. Its other forms, such as `(account …
   HELO …)` for authenticated clients or `([address] verified)`, give no origin. Exim's ident
   lookups and `helo_accept_junk_hosts` and Sendmail's `AllowBogusHELO` let more sender text
-  into the field, which then gives no origin. Keep these settings off on the relays you list. A debug rule for the relay shows the address read from each message as a
+  into the field, which then gives no origin. Keep these settings off on the relays you list.
+  A debug rule for the relay shows the address read from each message as a
   `SES origin ip=<address>` line (`origin ip=-` when none was read; see
   [Start and verify](#7-start-and-verify)).
 
