@@ -52,14 +52,17 @@ _GAP = r"[ \t]+"
 _PORT = r"(?::[0-9]{1,5})?"
 _END = rf"{_GAP}by(?:[ \t]|$)"  # the MTA's own "by"; nothing after it is read
 # Postfix's TLS comments (MTA text, never the client's: a client certificate's CN gives no
-# match, so no origin).
+# match, so no origin). After the key exchange and each signature name Postfix writes the
+# curve, as in "(P-256)", or the size, as in "(2048 bits)" (ruling R38e).
+_TLS_NAME = r"[A-Za-z0-9_-]{1,32}"
+_TLS_SIZE = rf"(?: \((?:{_TLS_NAME}|[0-9]{{1,5}} bits)\))?"
 _TLS = (rf"(?:{_GAP}\(using TLSv1(?:\.[0-3])? with cipher [A-Za-z0-9_-]{{1,64}} "
         rf"\([0-9]{{1,4}}/[0-9]{{1,4}} bits\)"
-        rf"(?: key-exchange [A-Za-z0-9_-]{{1,32}})?"
-        rf"(?: server-signature [A-Za-z0-9_-]{{1,32}}(?: \([0-9]{{1,5}} bits\))?)?"
-        rf"(?: server-digest [A-Za-z0-9_-]{{1,32}})?"
-        rf"(?: client-signature [A-Za-z0-9_-]{{1,32}}(?: \([0-9]{{1,5}} bits\))?)?"
-        rf"(?: client-digest [A-Za-z0-9_-]{{1,32}})?\))?"
+        rf"(?: key-exchange {_TLS_NAME}{_TLS_SIZE})?"
+        rf"(?: server-signature {_TLS_NAME}{_TLS_SIZE})?"
+        rf"(?: server-digest {_TLS_NAME})?"
+        rf"(?: client-signature {_TLS_NAME}{_TLS_SIZE})?"
+        rf"(?: client-digest {_TLS_NAME})?\))?"
         rf"(?:{_GAP}\((?:No client certificate requested|Client did not present a "
         rf"certificate)\))?")
 _EXIM_FIELD = rf"(?:helo={_HELO}|ident={_TOKEN})"

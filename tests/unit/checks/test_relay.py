@@ -795,6 +795,20 @@ ORDINARY_LAYOUTS = {
                    "TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange X25519 "
                    "server-signature RSA-PSS (2048 bits) server-digest SHA256) (No client "
                    "certificate requested) by relay.example.org (Postfix) with ESMTPS id 4AbC",
+    # review R38d I1: Postfix writes the curve or the size after the key exchange and
+    # signature names
+    "postfix TLS ECDSA": "from {helo} (mx.a.example [8.8.4.4]) (using TLSv1.3 with cipher "
+                         "TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange X25519 "
+                         "server-signature ECDSA (P-256) server-digest SHA256) (No client "
+                         "certificate requested) by relay.example.org (Postfix) with ESMTPS",
+    "postfix TLS ECDHE": "from {helo} (mx.a.example [8.8.4.4]) (using TLSv1.2 with cipher "
+                         "ECDHE-RSA-AES256-GCM-SHA384 (256/256 bits) key-exchange ECDHE "
+                         "(P-256) server-signature RSA-PSS (2048 bits) server-digest SHA256) "
+                         "(No client certificate requested) by relay.example.org (Postfix)",
+    "postfix TLS DHE": "from {helo} (mx.a.example [8.8.4.4]) (using TLSv1.2 with cipher "
+                       "DHE-RSA-AES256-GCM-SHA384 (256/256 bits) key-exchange DHE (2048 "
+                       "bits) server-signature RSA-PSS (2048 bits) server-digest SHA256) "
+                       "(No client certificate requested) by relay.example.org (Postfix)",
     "exim": "from mx.a.example ([8.8.4.4] helo={helo}) by relay.example.org with esmtps "
             "(TLS1.3) tls TLS_AES_256_GCM_SHA384 (Exim 4.96) (envelope-from <x@a.example>) "
             "id 1abc-0001 for bob@example.com; Thu, 19 Nov 2026",
@@ -822,6 +836,51 @@ def test_every_ordinary_layout_reads_its_origin(layout: str) -> None:
 def test_one_forbidden_character_in_the_helo_gives_no_origin(layout: str, char: str) -> None:
     helo = f"mx{char}a.example"
     assert originating_ip([ORDINARY_LAYOUTS[layout].format(helo=helo)], is_relay) is None
+
+
+TLS_FIELD = ("from mx.a.example (mx.a.example [8.8.4.4]) (using TLSv1.3 with cipher "
+             "TLS_AES_256_GCM_SHA384 (256/256 bits) {parts}) (Client did not present a "
+             "certificate) by relay.example.org (Postfix) with ESMTPS id 4AbC")
+
+
+@pytest.mark.parametrize("parts", [
+    "key-exchange X25519 server-signature ECDSA (P-384) server-digest SHA384",
+    "key-exchange ECDHE (P-521) server-signature ECDSA (P-521) server-digest SHA512",
+    "key-exchange X448 server-signature ED25519",
+    "key-exchange X25519 server-signature RSA-PSS (4096 bits) server-digest SHA256 "
+    "client-signature ECDSA (P-256) client-digest SHA256",
+    "key-exchange X25519 client-signature RSA-PSS (2048 bits)",
+])
+def test_postfixs_tls_comment_forms_read_the_origin(parts: str) -> None:
+    """Ruling R38e: after the key exchange and each signature name Postfix may write the
+    curve or the size in parentheses; these are MTA text, read as such."""
+    assert originating_ip([TLS_FIELD.format(parts=parts)], is_relay) == parse_ip(ORIGIN)
+
+
+@pytest.mark.parametrize("parts", [
+    "key-exchange X25519 server-signature ECDSA (P-256;) server-digest SHA256",
+    "key-exchange ECDHE (P 256) server-signature RSA-PSS (2048 bits)",
+    "key-exchange ECDHE (P-256)) server-signature RSA-PSS (2048 bits)",
+    "key-exchange DHE (2048 bits\\) server-signature RSA-PSS (2048 bits)",
+    "key-exchange DHE (<2048> bits) server-signature RSA-PSS (2048 bits)",
+    "key-exchange X25519 server-signature ECDSA (P-256) (P-256) server-digest SHA256",
+    "key-exchange X25519 server-signature ECDSA [P-256] server-digest SHA256",
+    "key-exchange X25519 server-signature ECDSA (\"P-256\") server-digest SHA256",
+    # a field Postfix does not write after the names
+    "key-exchange X25519 server-signature ECDSA (P-256) server-curve P-256",
+])
+def test_a_tls_comment_postfix_never_writes_gives_no_origin(parts: str) -> None:
+    assert originating_ip([TLS_FIELD.format(parts=parts)], is_relay) is None
+
+
+def test_a_client_certificate_comment_gives_no_origin() -> None:
+    """The client chose the certificate's CN and issuer (spec 5.4)."""
+    received = ("from mx.a.example (mx.a.example [8.8.4.4]) (using TLSv1.3 with cipher "
+                "TLS_AES_256_GCM_SHA384 (256/256 bits) key-exchange X25519 server-signature "
+                "RSA-PSS (2048 bits) server-digest SHA256 client-signature ECDSA (P-256) "
+                "client-digest SHA256) (Client CN \"mx.a.example\", Issuer \"R3\" (not "
+                "verified)) by relay.example.org (Postfix) with ESMTPS id 4AbC")
+    assert originating_ip([received], is_relay) is None
 
 
 @pytest.mark.parametrize("received", [
