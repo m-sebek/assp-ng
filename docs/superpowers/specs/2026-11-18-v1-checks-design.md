@@ -656,10 +656,10 @@ which makes every enabled content check that needs it (the regex checks, `same_s
 evaluated; a regex job that could not start (a full pool, no thread in time), or whose
 deadline cut a rule file after it waited for its thread or started (behind the parse it waited
 for) with less than one rule file's budget left. A regex file that reaches its own deadline
-(`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent;
-so does a job whose function ran and whose cut search returned after the wait for it (a
-loaded host, 4.10): it counts what it found by the end of the wait, unless that wait or the
-job's window was LATE.
+(`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent,
+unless the job's window held a stall (LATE, below); so does a job whose function ran and
+whose cut search returned after the wait for it (a loaded host, 4.10): it counts what it
+found by the end of the wait, unless that wait or the job's window was LATE.
 **The proxy's lateness at the end of DATA (rulings R35-R37).** When the engine ends its wait
 for a check (its budget; a stalled event loop) or the check pool is full, the check is not
 evaluated (with its maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result
@@ -682,7 +682,9 @@ where dnspython's attempt timer ends the query in the same task step as the life
 `late` lists the checks that saw a LATE answer or wait and the health counter `dns_late`
 counts them. Only an end-of-DATA check's own wait for its job turns LATE into "not
 evaluated": SPF's wait for its pyspf job, `same_subject`'s state calls, and the regex job's
-wait (an overrun after a LATE wait, or a file cut in a job window that held a stall). A LATE DNS answer
+wait (an overrun after a LATE wait, or a file cut in a job window that held a stall; the
+heartbeat counts a single loop block of 50-100 ms, so `content=unevaluated` with
+`late=regex_*` can follow a short block). A LATE DNS answer
 of any other consumer (a DKIM key, `_dmarc`, the DNS lists, the sender domain, the
 originating PTR) is read like `error`, as before R36: so a list zone that has gone dark plus
 an unrelated stall no longer tempfails legitimate mail (review R36 I2), while DMARC's and

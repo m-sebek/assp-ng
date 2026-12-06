@@ -181,6 +181,16 @@ on a CPU-loaded host. Optional hardening for the overrun cost (spec 11): search 
 first (`charsets`, `suspicious`, then `bomb`), so that one slow `bomb.txt` rule cannot keep them
 unsearched.
 
+- ⚠ Each regex rule releases and re-takes the GIL (`concurrent=True`, `regexfile.py`), so while
+another thread of the process runs pure-Python work every rule waits for the switch interval:
+shipped `bomb.txt` (731 rules) over a 64 KiB body took 10 s with one Python-busy thread instead
+of 36 ms, and with the 250 ms budget only about the first 20 rules are searched. A body with a
+hit at `bomb.txt:402` was scored NEUTRAL with one busy thread (3/3, also before the overrun
+change); a sender with several sessions can create such load (back-to-back parses, pyspf).
+Ideas: one combined alternation per file (as v1's `bombRe`) with a second pass for the line
+numbers, `concurrent=False` with a short per-rule bound, or the searches in a worker process
+(overrun review, 2026-12-06).
+
 ### Message parsing
 
 - `open_reader` copies the whole in-memory message (it could slice to `raw_limit`); `header_text`
