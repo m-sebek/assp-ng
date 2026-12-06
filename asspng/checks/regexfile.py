@@ -7,7 +7,7 @@ One rule per line: ``regex`` or ``regex=>weight``. Matching uses python3-regex, 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import regex  # type: ignore[import-untyped]
@@ -36,6 +36,16 @@ class RegexHits:
     @property
     def weight(self) -> float:
         return sum(rule.weight for rule in self.rules)
+
+
+@dataclass
+class SearchProgress:
+    """Where a search in a pool thread is, for a caller that may stop waiting before it
+    returns: the rules hit so far and the line of the rule being searched. Only the search
+    writes it; appends and attribute writes are atomic under the GIL."""
+
+    rules: list[Rule] = field(default_factory=list)
+    line: int | None = None
 
 
 def _split_weight(line: str) -> tuple[str, float]:
@@ -84,11 +94,13 @@ class RegexFile:
         return cls.parse(name, text)
 
     def search(self, text: str, *, max_hits: int, timeout_s: float | None = None,
-               deadline: float | None = None) -> RegexHits:
+               deadline: float | None = None,
+               progress: SearchProgress | None = None) -> RegexHits:
         """Rules matching ``text`` (each at most once, up to ``max_hits``); one deadline
         covers the whole file and an expired one ends the search with ``timed_out``. The
         deadline is ``timeout_s`` from now, or the absolute ``deadline`` (``time.monotonic``)
-        that a caller shares between several texts."""
+        that a caller shares between several texts. ``progress``, when given, follows the
+        search as it goes."""
         if deadline is None:
             if timeout_s is None:
                 raise TypeError("search needs timeout_s or deadline")
@@ -100,11 +112,15 @@ class RegexFile:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return RegexHits(tuple(hits), True)
+            if progress is not None:
+                progress.line = rule.line
             try:
                 # concurrent=True lets the search release the GIL, so a slow pattern in a
                 # pool thread need not stall the event loop (the text is an immutable str)
                 if rule.pattern.search(text, timeout=remaining, concurrent=True):
                     hits.append(rule)
+                    if progress is not None:
+                        progress.rules.append(rule)
             except TimeoutError:
                 return RegexHits(tuple(hits), True, rule.line)
         return RegexHits(tuple(hits), False)

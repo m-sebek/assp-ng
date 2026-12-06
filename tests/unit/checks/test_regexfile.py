@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from asspng.checks.regexfile import REGEX_FILES, RegexFile, RegexLibrary, Rule
+from asspng.checks.regexfile import REGEX_FILES, RegexFile, RegexLibrary, Rule, SearchProgress
 
 
 def parse(text: str) -> RegexFile:
@@ -111,3 +111,14 @@ def test_search_with_an_absolute_deadline() -> None:
     assert expired.rules == () and expired.timed_out and expired.timeout_line is None
     with pytest.raises(TypeError):
         rf.search("one", max_hits=1)
+
+
+def test_search_reports_its_progress() -> None:
+    """A caller that stops waiting can read the rules hit so far and the rule being
+    searched (the regex job that overran its wait)."""
+    rf, errors = RegexFile.parse("black", "aaaaab\nzzz\nab\n")
+    assert not errors
+    progress = SearchProgress()
+    hits = rf.search("aaaaab", timeout_s=1, max_hits=5, progress=progress)
+    assert [rule.line for rule in progress.rules] == [rule.line for rule in hits.rules] == [1, 3]
+    assert progress.line == 3

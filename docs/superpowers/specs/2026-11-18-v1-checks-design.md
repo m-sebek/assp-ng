@@ -510,7 +510,10 @@ network lists, reloaded with the configuration):
   `regex.max_body_bytes` (64 KiB) in total.
 - **Matching uses `python3-regex` with a timeout** (`regex.search_timeout_ms`, 250 ms per
   file and message, run in the check thread pool). A timeout stops that file's search, is logged
-  with the file and line number, and counts the hits found so far.
+  with the file and line number, and counts the hits found so far. Under CPU load python3-regex
+  returns from a timeout late (0.2-0.5 s with two CPU-bound processes per CPU), after the check
+  stopped waiting for its job: a job that got its thread in time then counts as if it had
+  returned at its deadline, with the hits found so far (`regex_overrun` in health).
 - **Shipped content:** v1's default files, converted from Perl to Python regex syntax. A pattern
   that cannot be converted faithfully is dropped and listed in the conversion notes. The files
   are installed only if absent, so the admin's edits survive upgrades.
@@ -648,7 +651,9 @@ which makes every enabled content check that needs it (the regex checks, `same_s
 evaluated; a regex job that could not start (a full pool, no thread in time), or whose
 deadline cut a rule file after it waited for its thread or started (behind the parse it waited
 for) with less than one rule file's budget left. A regex file that reaches its own deadline
-(`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent.
+(`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent;
+so does a job that had its thread in time and whose cut search returned after the wait for it
+(a loaded host, 4.10): it counts what it found by its deadline.
 **The proxy's lateness at the end of DATA (rulings R35-R37).** When the engine ends its wait
 for a check (its budget; a stalled event loop) or the check pool is full, the check is not
 evaluated (with its maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result
@@ -1070,3 +1075,4 @@ the check is neutral.
 | Timer-decided outcomes are lateness-aware: a loop-lag monitor (50 ms heartbeat, the last 256 stalls, `loop_stall` at 250 ms); LATE (fired 100 ms after its deadline, or 100 ms of stall in its window) is the resolver status `late` and not evaluated at the end of DATA for a DKIM key of rank 0/1, any `_dmarc` lookup and every end-of-DATA check's own wait; R35's `timeouts.dns` guard removed; the author reader deduplicates raw domains before IDNA (at most ten IDNA calls per message) and normalises with IDNA 2008 (`python3-idna`); the pooled parse reads obsolete field names; `same_subject`'s state calls are bounded and a slow store is neutral (ruling R36, user 2026-11-29) | The R35 review: a stall made the resolver's own lifetime timer turn delivered answers into DNS trouble (C1: three spoof routes delivered), the IDNA codec over raw UTF-8 authors was the stall (C1(a)), IDNA 2003 read `großbank` as `grossbank` (N2), `X-Foo : bar` hid the subject and the MIME body (I1), and a slow Redis answered every message 451 (N5) |
 | Engine lateness is not evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
 | A message the proxy could not check because of its own resources gets `451 4.3.0 Message could not be checked now, try again later` when a check that needs the missing evidence is in block or score mode (as Postfix's `milter_default_action = tempfail`); R33's self-inflicted outcomes are removed; SPF gets its own thread pool and a session's next transaction waits for its previous SPF job; one author reader on the event loop and DMARC for every author domain (strictest policy); a network's smallest DKIM message first; `checks.dkim.timeout_ms` 15000 (ruling R34, user 2026-11-27: tempfail what cannot be checked in time) | The R33 review: R33's SPF `none` scored better than the evaluation it replaced (B1), four networks still switched DMARC off through the shared pool (B2), the per-session rule and the self-inflicted DKIM rule rejected legitimate mail (B3, B4), a held-back parse scored as clean (B5), and a second author made a spoof's DMARC `permerror` |
+| A regex job that got its thread in time and overran the wait for it counts the hits found by its deadline, as a job that returned then (`regex_overrun` in health) | python3-regex returns from a timeout 0.2-0.5 s late under CPU load; that was a 451 for content the job had in time to search (2026-12-06, user: no 451 for an overloaded regex search) |

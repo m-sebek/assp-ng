@@ -13,10 +13,17 @@ budget left (review N1), is not evaluated (maillog ``content=unevaluated``). A r
 that reaches its own deadline (``regex.search_timeout_ms``), or the job's deadline in a job
 that started at once with that time left, depends on the content: its matches so far count,
 as before.
+
+python3-regex measures its timeout so that on a CPU-loaded host a cut search returns late
+(0.2-0.5 s with two CPU-bound processes per CPU), after the wait for the job has ended. A job
+that got its thread in time and overran that wait is read as if it had returned at its
+deadline: the hits found so far count and the rest of the plan is cut, under the same rules
+(``regex_overrun`` in health). Only a job that never got a thread is "no thread in time".
 """
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from typing import cast
 
@@ -32,7 +39,7 @@ from asspng.checks.base import (
 )
 from asspng.checks.message import ParsedMessage, parsed
 from asspng.checks.pool import PoolBusy, Ticket
-from asspng.checks.regexfile import RegexFile, RegexHits, Rule
+from asspng.checks.regexfile import RegexFile, RegexHits, Rule, SearchProgress
 from asspng.checks.relay import admission_net
 
 _log = logging.getLogger(__name__)
@@ -41,13 +48,58 @@ Job = tuple[RegexFile, tuple[str, ...]]  # a rule file and the texts it is searc
 Plan = list[tuple[str, tuple[str, ...]]]  # a rule file name and the texts it is searched in
 
 
+class _JobProgress:
+    """What a regex job has found so far, for a caller whose wait ended first: the files it
+    finished, and the file it is in with that file's own deadline. The job moves from one
+    file to the next under the lock, so a snapshot never counts a file twice or misses one."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._files: list[RegexHits] = []
+        self._current = SearchProgress()
+        self._own: float | None = None
+
+    def begin(self, own: float) -> SearchProgress:
+        with self._lock:
+            self._current, self._own = SearchProgress(), own
+            return self._current
+
+    def finish(self, hits: RegexHits) -> None:
+        with self._lock:
+            self._files.append(hits)
+            self._own = None
+
+    def as_cut(self, files: int, job_deadline: float, max_hits: int
+               ) -> tuple[list[RegexHits], bool]:
+        """The job as if it had returned at ``job_deadline``: the finished files, the file it
+        is in with its hits so far and timed out, every later file timed out without hits;
+        and whether the job's deadline cut a file before that file's own deadline (always,
+        for a file the job never reached)."""
+        with self._lock:
+            found = list(self._files)
+            own, current = self._own, self._current
+            rules: dict[int, Rule] = {}
+            for rule in tuple(current.rules):
+                rules.setdefault(rule.line, rule)
+        cut = False
+        if own is not None and len(found) < files:
+            found.append(RegexHits(tuple(rules.values())[:max_hits], True, current.line))
+            cut = job_deadline < own
+        if len(found) < files:
+            cut = True
+            found.extend(RegexHits((), True) for _ in range(files - len(found)))
+        return found, cut
+
+
 def _search_files(jobs: tuple[Job, ...], timeout_s: float, max_hits: int,
-                  job_deadline: float) -> tuple[list[RegexHits], bool]:
+                  job_deadline: float, progress: _JobProgress | None = None
+                  ) -> tuple[list[RegexHits], bool]:
     """Pool job: per file, the distinct rules hit in any of its texts (at most ``max_hits``),
     and whether ``job_deadline`` cut a file before its own deadline. Each file has one
     deadline for all its texts (spec 4.10: ``timeout_s`` per file and message), and none
     goes past ``job_deadline`` (``time.monotonic``), so the job returns before its caller
-    stops waiting. A timeout ends that file's search; its hits so far count."""
+    stops waiting. A timeout ends that file's search; its hits so far count. ``progress``
+    follows the job for a caller whose wait may end first."""
     found: list[RegexHits] = []
     cut = False
     for rule_file, texts in jobs:
@@ -56,15 +108,20 @@ def _search_files(jobs: tuple[Job, ...], timeout_s: float, max_hits: int,
         timeout_line: int | None = None
         own = time.monotonic() + timeout_s
         deadline = min(own, job_deadline)
+        current = progress.begin(own) if progress is not None else None
         for text in texts:
-            hits = rule_file.search(text, deadline=deadline, max_hits=max_hits)
+            hits = rule_file.search(text, deadline=deadline, max_hits=max_hits,
+                                    progress=current)
             for rule in hits.rules:
                 rules.setdefault(rule.line, rule)
             if hits.timed_out:
                 timed_out, timeout_line = True, hits.timeout_line
                 cut = cut or job_deadline < own
                 break
-        found.append(RegexHits(tuple(rules.values())[:max_hits], timed_out, timeout_line))
+        done = RegexHits(tuple(rules.values())[:max_hits], timed_out, timeout_line)
+        if progress is not None:
+            progress.finish(done)
+        found.append(done)
     return found, cut
 
 
@@ -98,17 +155,25 @@ class _RegexCheck:
         # end the check, and the wait for it ends one margin before; only a job that never
         # got a thread still times out.
         engine_end = started + check_s
+        job_deadline = engine_end - 2 * WAIT_MARGIN_S
         ticket = Ticket()
+        progress = _JobProgress()
         try:
             results, cut = await services.pool.run(
-                _search_files, jobs, timeout_s, max_hits, engine_end - 2 * WAIT_MARGIN_S,
+                _search_files, jobs, timeout_s, max_hits, job_deadline, progress,
                 timeout_s=max(0.0, engine_end - WAIT_MARGIN_S - time.monotonic()),
                 net=admission_net(ctx), ticket=ticket)
         except PoolBusy:
             raise Unevaluated("the check pool is full", "content") from None
         except TimeoutError:
-            raise Unevaluated("the regex job got no thread in time", "content") from None
-        job_deadline = engine_end - 2 * WAIT_MARGIN_S
+            if ticket.started is None:
+                raise Unevaluated("the regex job got no thread in time", "content") from None
+            # it had its thread and overran the wait (a cut search returned late): what it
+            # found by its deadline counts, under the rules below
+            results, cut = progress.as_cut(len(jobs), job_deadline, max_hits)
+            _log.info("s=%s %s: the regex job overran the wait for it; the hits found by "
+                      "its deadline count", ctx.session.session_id, self.name)
+            services.health("regex_overrun")
         job_started = ticket.started if ticket.started is not None else job_deadline
         waited = job_started - ticket.submitted
         # the time it waited for a thread was missing, or it started (after the parse it

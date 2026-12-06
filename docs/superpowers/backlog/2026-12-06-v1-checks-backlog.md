@@ -242,14 +242,6 @@ log and the health counter distinguish a timeout.
 - `test_a_message_held_back_past_its_dkim_deadline_is_tempfailed[control]` got 554 once in CI
 run #34 instead of 250 (score 25 locally, also under contention). The cause is unknown; the test
 now reports the maillog record's score and fields when it fails.
-- python3-regex counts its search timeout so that it stretches under CPU load: with two
-CPU-bound processes per CPU a 0.2 s timeout returned 0.2-0.4 s late and a 0.4 s timeout 0.33-0.51 s
-late (`time.sleep` woke within 0.1 ms). A cut search then returns after the wait for its job, past
-the 50 ms `WAIT_MARGIN_S`, and the content check is not evaluated (a 451) instead of keeping the
-hits found so far. Fails closed; a wider margin would only shift the threshold. The budget tests
-(`test_a_search_longer_than_the_check_returns_its_hits_in_time`,
-`test_one_budget_per_file_over_all_its_texts`) now use a slow rule that keeps wall-clock time, so
-they test the budgets and not this property (fixed 2026-12-06).
 
 ### Lookup, pool and PSL
 
@@ -305,6 +297,11 @@ the fix rounds of the rulings file.
   speed and by coverage tracing), wall-clock tests got wider separation, the log test waits for
   its line, and the lateness tests accept the 451 a busy host can give. Checked by full gates with
   one and with two CPU-bound processes per CPU.
+- A regex job that overran the wait for it on a CPU-loaded host was not evaluated (a 451):
+  python3-regex returns from a timeout 0.2-0.5 s late with two CPU-bound processes per CPU —
+  fixed 2026-12-06: a job that got its thread in time counts the hits found by its deadline
+  (`regex_overrun` in health; spec 4.10). The regex budget tests use a slow rule that keeps
+  wall-clock time.
 - Postfix restriction names compared case-sensitively (T27, final review M2) — fixed by Fix-wave
   item 13.
 - `_verify_reader` returned "no signatures" on a read error (T18, final review M3) — fixed by

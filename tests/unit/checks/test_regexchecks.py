@@ -366,7 +366,7 @@ class WallClockSlow:
             raise TimeoutError
 
 
-def with_slow_rule(name: str, first: str, slow: WallClockSlow) -> RegexLibrary:
+def with_slow_rule(name: str, first: str, slow: object) -> RegexLibrary:
     """``name`` with the real rule ``first`` on line 1 and ``slow`` on line 2."""
     [rule] = library(**{name: first + "\n"}).get(name).rules
     return RegexLibrary({name: RegexFile(name, (rule, Rule(cast(Any, slow), rule.weight, 2)))})
@@ -387,6 +387,75 @@ async def test_a_search_longer_than_the_check_returns_its_hits_in_time(
     assert res.hit and res.reason == "black.txt:1" and res.msg_score == 40
     assert e.health == ["regex_timeout"]
     assert any("regex timeout in black.txt line 2" in m for m in caplog.messages)
+
+
+class Overrunning:
+    """A rule that returns ``late`` seconds after its timeout and then raises TimeoutError,
+    as python3-regex did on a host with two CPU-bound processes per CPU (0.2-0.5 s late)."""
+
+    def __init__(self, late: float) -> None:
+        self.late = late
+
+    def search(self, text: str, timeout: float, concurrent: bool = False) -> None:
+        time.sleep(timeout + self.late)
+        raise TimeoutError
+
+
+async def test_a_job_that_overruns_its_wait_keeps_the_hits_found_so_far(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool,
+        caplog: pytest.LogCaptureFixture) -> None:
+    """A rule file cut by its deadline returned after the wait for its job had ended (a
+    loaded host): that was a 451. A job that got its thread in time now keeps the hits found
+    so far, as if it had returned at its deadline; the overrun is counted."""
+    e = env(etc_dir, fake_clock, pool, with_slow_rule("black", "aaaaab", Overrunning(0.4)),
+            policy={"checks.regex_black.timeout_ms": 300}, **{"regex.search_timeout_ms": 1500})
+    message(e, body=SLOW_BODY)
+    started = time.monotonic()
+    with caplog.at_level(logging.INFO, logger="asspng.checks.regexchecks"):
+        res = await RegexBlackCheck().run(e.ctx, Phase.BODY)
+    assert time.monotonic() - started < 0.3
+    assert res.hit and res.reason == "black.txt:1" and res.msg_score == 40
+    assert sorted(e.health) == ["regex_overrun", "regex_timeout"]
+    assert any("regex timeout in black.txt line 2" in m for m in caplog.messages)
+    assert any("regex job overran" in m for m in caplog.messages)
+
+
+async def test_the_files_after_an_overrun_count_as_cut(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool) -> None:
+    """The overrun file keeps its hits; the files the job never reached have none, as when a
+    job returns at its deadline."""
+    [hit] = library(bomb="aaaaab\n").get("bomb").rules
+    bomb = RegexFile("bomb", (hit, Rule(cast(Any, Overrunning(0.4)), hit.weight, 2)))
+    regex = RegexLibrary({"bomb": bomb, "suspicious": library(suspicious="b\n").get("suspicious")})
+    e = env(etc_dir, fake_clock, pool, regex, policy={"checks.regex_bomb.timeout_ms": 300},
+            **{"regex.search_timeout_ms": 1500})
+    message(e, body=SLOW_BODY)
+    res = await RegexBombCheck().run(e.ctx, Phase.BODY)
+    assert res.hit and res.reason == "bomb.txt:1"  # suspicious.txt's "b" was never searched
+    assert e.health.count("regex_timeout") == 2
+
+
+async def test_a_late_job_that_overruns_its_wait_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """A job that waited for its thread and then overran keeps the rule of review N1: the
+    time it waited was missing, so it is not evaluated, overrun or not."""
+    busy = CheckPool(1, 2)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    e = env(etc_dir, fake_clock, busy, with_slow_rule("black", "aaaaab", Overrunning(0.4)),
+            policy={"checks.regex_black.timeout_ms": 400}, **{"regex.search_timeout_ms": 1500})
+    message(e, body=SLOW_BODY)
+    try:
+        check = asyncio.ensure_future(RegexBlackCheck().run(e.ctx, Phase.BODY))
+        await asyncio.sleep(0.15)
+        release.set()
+        with pytest.raises(Unevaluated, match="started too late"):
+            await check
+    finally:
+        release.set()
+        await blocker
+        busy.close()
 
 
 async def test_one_budget_per_file_over_all_its_texts(
