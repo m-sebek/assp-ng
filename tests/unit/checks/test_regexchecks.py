@@ -285,7 +285,9 @@ async def test_a_job_that_waited_and_was_cut_is_not_evaluated(
         check = asyncio.ensure_future(RegexBlackCheck().run(e.ctx, Phase.BODY))
         await asyncio.sleep(0.15)
         release.set()  # the job starts 0.15 s late and its deadline cuts black.txt
-        with pytest.raises(Unevaluated, match="started too late"):
+        # On a busy host the late job may also overrun the wait for it ("no thread in
+        # time"): not evaluated as well, never NEUTRAL.
+        with pytest.raises(Unevaluated, match="started too late|no thread in time"):
             await check
     finally:
         release.set()

@@ -37,6 +37,7 @@ from tests.unit.auth.test_dkim_variants import (
     table,
     unmodified_dkimpy,
 )
+from tests.support.timing import scaled
 
 
 @pytest.fixture
@@ -287,7 +288,7 @@ def test_a_key_too_large_to_verify_cheaply_is_permerror(modulus_bits: int,
     started = time.monotonic()
     found = verify_dkim(message, max_signatures=1, timeout_s=60.0,
                         dnsfunc=lambda name, timeout=5: txt)
-    assert time.monotonic() - started < 0.1
+    assert time.monotonic() - started < scaled(0.1)
     assert [s.result for s in found] == ["permerror"]
 
 
@@ -337,7 +338,7 @@ def test_the_cpu_route_costs_no_body_hash(body_hashes: list[tuple[object, ...]])
     took = time.monotonic() - started
     assert [s.result for s in found] == ["fail"] * 5
     assert body_hashes == []
-    assert took < 1.5, took
+    assert took < scaled(1.5), took
 
 
 def test_the_unmodified_dkimpy_helpers_are_kept() -> None:

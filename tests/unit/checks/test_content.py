@@ -146,7 +146,9 @@ async def test_skip_file_is_searched_twice_whatever_the_field_count(
     names = tuple(f"{SLOW_TEXT}{n}" for n in range(count))
     started = time.perf_counter()
     assert not (await run_ss(e, SLOW_TEXT, ("Subject", *names))).hit
-    assert time.perf_counter() - started < 0.2  # about 2 x 50 ms
+    # About 2 x 50 ms here (0.3 s on a fully loaded host); a deadline per field name would
+    # take 40 x 50 ms = 2 s at the smaller count and over 20 minutes at the larger one.
+    assert time.perf_counter() - started < 1.0
 
 
 async def test_skip_rule_matches_one_field_name_among_many(

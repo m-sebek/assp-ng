@@ -14,7 +14,6 @@ any IDNA work, more than ten distinct ones normalise no non-ASCII one, and a loc
 domain is found by its U-label form: the UTF-8 and mixed shapes stay under 50 ms too."""
 from __future__ import annotations
 
-import sys
 import time
 from types import SimpleNamespace
 from typing import Any, cast
@@ -27,6 +26,7 @@ from asspng.checks.authchecks import _signature_priority
 from asspng.checks.message import author_addresses, read_author_domains
 from asspng.checks.sender import local_domains_of, malformed_local_author, signer_covers
 from asspng.domains.index import DomainEntry, DomainIndex
+from tests.support.timing import scaled
 
 LIMIT = 255 * 1024
 PSL = PublicSuffixList.load()
@@ -74,13 +74,6 @@ CASES = {
 }
 
 
-def tracing() -> bool:
-    """Coverage (the gate) slows Python code down several times."""
-    monitoring = getattr(sys, "monitoring", None)
-    return sys.gettrace() is not None or (
-        monitoring is not None and monitoring.get_tool(monitoring.COVERAGE_ID) is not None)
-
-
 def on_the_loop(header: bytes, index: DomainIndex) -> list[int]:
     """What the HEADER prefetch and local_spoof do with the authors on the event loop."""
     services = cast(Any, SimpleNamespace(psl=PSL, domains=lambda: index))
@@ -106,7 +99,7 @@ def test_all_on_loop_author_work_stays_under_50_ms(case: str) -> None:
         started = time.perf_counter()
         on_the_loop(header, index)
         best = min(best, time.perf_counter() - started)
-    bound = 0.15 if tracing() else 0.05
+    bound = scaled(0.05)
     assert best < bound, (case, best)
 
 
@@ -144,4 +137,4 @@ def test_one_huge_malformed_domain_stays_under_50_ms() -> None:
         started = time.perf_counter()
         on_the_loop(header, index)
         best = min(best, time.perf_counter() - started)
-    assert best < (0.15 if tracing() else 0.05), best
+    assert best < scaled(0.05), best

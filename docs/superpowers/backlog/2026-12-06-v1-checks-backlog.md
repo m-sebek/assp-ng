@@ -75,9 +75,6 @@ open.
 among the no-origin forms (R38e/f review M2). R38f made a Postfix-shape comment that starts with
 HELO or EHLO, and Sendmail's `(helo [address])`, give no origin; the docs list the other forms but
 not this one. Checked 2026-12-06: still missing from `docs/installation.md`.
-- The flaky test `test_the_process_count_changes_only_on_restart` (R33 review concern 7, then
-every gate; failed about 1 run in 25). It reads the log line before the writer has flushed it. Wait
-for the line instead of reading once.
 - Later DKIM and SPF hardening that the reviewers named (R34 review, concerns 2 and 4; R35 review,
 concern 2):
   - a short-lived crash fingerprint (size plus signatures) that turns the retry's DKIM into
@@ -169,9 +166,7 @@ dialogue (T26). No test for a closing escaped-quote authserv-id (T26; behaviour 
 when parsing. Checked 2026-12-06: still open. (The DNSBL weights already use `math.isfinite`.)
 - Warnings repeat on every load; a useless last loader assertion; no compile-time limit; the
 truthiness of `RegexLibrary.get` (T9).
-- Timing bounds: `elapsed < 0.13 s` in `test_regexfile` may flake on a loaded CI, and the fake
-`monotonic` patch is process-global (StopIteration risk) (T9). The test
-`test_skip_file_is_searched_twice_whatever_the_field_count[26000]` flaked once (R37 gate).
+- The fake `monotonic` patch in `test_regexfile` is process-global (StopIteration risk) (T9).
 - `docs/v1-regex-conversion.md` needs a note that `^` anchors only match at the header start in the
 combined text (T24); the union order prints "sender.txt:5,2" (sort by line); "line ?" shows when the
 deadline expires between rules; soften the GIL wording in `regexfile.py` to "may" (T24).
@@ -244,11 +239,12 @@ nothing; no check of the maillog record for early bytes.
 one line; the generated `docs/configuration.md` table is wide by design).
 - Fix-wave concern 4: the engine's `CHK` line for a timeout still says `outcome=error`; only the
 log and the health counter distinguish a timeout.
-- Test timing margins (fix wave concern 7, R34 to R37 concerns): thresholds of 0.1 to 0.45 s, a
-1 s margin in the B2/B4 session tests, and loop-cost tests with thin margins (the malformed shapes
-take 31 to 43 ms of a 50 ms bound; the `glued` shape 89 of 100 ms). They could flake on a slow CI
-runner. The N1 end-to-end test (a 32 MiB body in 1.5 s) failed 2 of 2 with a competing CPU process
-(R31 review M3; the later rounds changed that test, look first).
+- On a heavily loaded host a cut regex search can return hundreds of milliseconds after its
+job's deadline, past the 50 ms `WAIT_MARGIN_S` before the wait for the job ends: the content check
+is then not evaluated (a 451) instead of returning the hits found so far. Measured with twice as
+many CPU-bound processes as CPUs: `test_a_search_longer_than_the_check_returns_its_hits_in_time`
+failed 2 of 3 runs even with a 0.3 s margin; it passes on an idle host and with one busy loop per
+CPU. Fails closed; a wider margin in production would only shift the threshold.
 
 ### Lookup, pool and PSL
 
@@ -297,6 +293,13 @@ relayed message with an unreadable origin, aligned only by SPF, fails DMARC (R38
 "Fix-wave item N" is the numbered fix list of the final review (14 items); "R34" and the like are
 the fix rounds of the rulings file.
 
+- Test timing margins (fix wave concern 7, R34 to R37 concerns, the flaky
+  `test_the_process_count_changes_only_on_restart`, the `test_regexfile` and skip-file bounds) —
+  fixed 2026-12-06 after CI runs #31 and #32: speed bounds go through `tests/support/timing.py`
+  (`scaled`: the bound measured on the development machine, stretched by the host's current
+  speed and by coverage tracing), wall-clock tests got wider separation, the log test waits for
+  its line, and the lateness tests accept the 451 a busy host can give. Checked by full gates with
+  one and with two CPU-bound processes per CPU.
 - Postfix restriction names compared case-sensitively (T27, final review M2) — fixed by Fix-wave
   item 13.
 - `_verify_reader` returned "no signatures" on a read error (T18, final review M3) — fixed by

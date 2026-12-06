@@ -26,7 +26,9 @@ async def test_a_stall_is_recorded_with_its_interval() -> None:
         after = time.monotonic()
         await asyncio.sleep(0.12)
         stalled = lag.stalled_between(before - 0.1, after + 0.1)
-        assert 0.3 <= stalled <= 0.45, stalled
+        blocked = after - before  # time.sleep may overshoot on a busy host
+        # the stall is recorded from the previous beat (50 ms) to the beat after it
+        assert blocked - 0.1 <= stalled <= blocked + 0.1, (blocked, stalled)
         assert lag.stalled_between(after + 1, after + 2) == 0.0
         assert lag.stalled_between(before, before + 0.1) <= 0.1 + 1e-9
     finally:

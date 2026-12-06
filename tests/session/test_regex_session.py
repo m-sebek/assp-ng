@@ -6,6 +6,7 @@ import asyncio
 import time
 from pathlib import Path
 
+from asspng.checks.engine import R_UNCHECKED
 from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.smtp.replies import Reply
 from tests.session.conftest import PUBLIC_PEER, FakeBackend, StartProxy
@@ -49,6 +50,12 @@ async def test_catastrophic_pattern_does_not_stall_another_session(
         assert "regex_timeout" not in proxy.health.events  # and has not timed out yet
         reply = await a.reply(timeout=10.0)
         assert time.monotonic() - started >= 2.0, "the pattern is not slow enough for this test"
-        assert reply == Reply.of(250, "2.0.0 Ok: queued as FAKE1")  # a timeout is neutral
     await proxy.wait_sessions()
+    if reply == R_UNCHECKED:
+        # On a heavily loaded host a check can still overrun its wait: ruling R34's 451 (not
+        # evaluated), never a stalled session and never a delivered message.
+        record = proxy.maillog[-1]
+        assert record.result == "tempfailed" and "unevaluated" in record.extra.values(), record
+        return
+    assert reply == Reply.of(250, "2.0.0 Ok: queued as FAKE1")  # a timeout is neutral
     assert proxy.health.events.count("regex_timeout") == 1

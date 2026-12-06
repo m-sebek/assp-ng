@@ -16,6 +16,7 @@ from asspng.auth.dkim import MAX_SIGNATURE_BYTES, MAX_SIGNED_NAMES, MAX_WHITESPA
 from asspng.auth.dkim import verify_dkim
 from asspng.auth.results import DkimSignature
 from tests.support.dkim_keys import rsa_key, sign
+from tests.support.timing import scaled
 
 MSG = (b"From: security@bank.example\r\nTo: victim@ours.example\r\nSubject: verify\r\n"
        b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nClick here\r\n")
@@ -77,7 +78,7 @@ def test_an_over_bound_signature_is_permerror_without_dkimpy(
     message = sign(MSG, "bank.example", "good", priv)  # a sound signature, index 1 below
     started = time.monotonic()
     found = run(field(OVER[shape]) + message)
-    assert time.monotonic() - started < 0.2
+    assert time.monotonic() - started < scaled(0.2)
     assert found[0] == DkimSignature("bank.example", "sel", "permerror")
     assert found[1].domain == "bank.example" and found[1].selector == "good"
     assert verified == [1]  # dkimpy never parsed the over-bound signature
@@ -127,7 +128,7 @@ def test_a_bound_sized_worst_case_signature_is_cheap(shape: str) -> None:
     assert len(value) <= MAX_SIGNATURE_BYTES
     started = time.perf_counter()
     found = run(field(value) + MSG)
-    assert time.perf_counter() - started < 0.05
+    assert time.perf_counter() - started < scaled(0.05)
     assert found[0].result == "permerror"
 
 
@@ -147,5 +148,5 @@ def test_a_full_header_of_forged_signatures_stays_well_under_the_deadline() -> N
     assert 250 * 1024 < len(message) < 256 * 1024
     started = time.perf_counter()
     found = run(message)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < scaled(1.0)
     assert [s.result for s in found] == ["permerror"] * 5

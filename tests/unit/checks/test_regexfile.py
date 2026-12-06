@@ -68,22 +68,24 @@ def test_library_loads_known_files_only(tmp_path: Path) -> None:
 
 
 class SlowPattern:
-    """A pattern needing 0.08 s per search that raises TimeoutError past its timeout."""
+    """A pattern needing 0.32 s per search that raises TimeoutError past its timeout."""
 
     def search(self, text: str, timeout: float, concurrent: bool = False) -> None:
-        time.sleep(min(0.08, timeout))
-        if timeout < 0.08:
+        time.sleep(min(0.32, timeout))
+        if timeout < 0.32:
             raise TimeoutError
 
 
 def test_deadline_is_shared_by_the_whole_file() -> None:
-    # each rule alone fits into 0.1 s; only a shared deadline cuts the second one short
+    # each rule alone fits into 0.4 s; only a shared deadline cuts the second one short
     rf = RegexFile("black", tuple(Rule(SlowPattern(), 1.0, n) for n in (1, 2, 3)))
     start = time.monotonic()
-    hits = rf.search("x", timeout_s=0.1, max_hits=5)
+    hits = rf.search("x", timeout_s=0.4, max_hits=5)
     elapsed = time.monotonic() - start
     assert hits.timed_out
-    assert elapsed < 0.13  # a full budget per rule would end the second at about 0.16 s
+    # the shared deadline ends at 0.4 s; a full budget per rule would end the second rule
+    # at about 0.64 s (sleeps, so a busy host only adds its wake-up delay)
+    assert elapsed < 0.52
 
 
 def test_expired_deadline_skips_the_remaining_rules(monkeypatch: pytest.MonkeyPatch) -> None:

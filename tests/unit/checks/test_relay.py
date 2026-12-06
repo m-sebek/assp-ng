@@ -43,6 +43,7 @@ from tests.conftest import FakeClock
 from tests.support.fake_dns import FakePtrResolver
 from tests.unit.checks.test_content import SHIPPED, message
 from tests.unit.checks.test_dnsbl import REV, DnsblEnv, Records, make
+from tests.support.timing import scaled
 
 RELAY = "relay.example.org"
 RELAY_IP = "1.2.3.4"
@@ -209,7 +210,7 @@ def test_the_parser_stays_linear() -> None:
                   "from " + "x" * 250000 + " (y [6.6.6.6]) by r",
                   "from x (" + "y" * 250000 + " [6.6.6.6]) by r"):
         assert originating_ip([value], is_relay) is None  # no strictly shaped from part
-    assert time.perf_counter() - started < 2.0
+    assert time.perf_counter() - started < scaled(2.0)
 
 
 # --- originating_ip: the walk down the trusted chain (ruling R25) ------------------------
@@ -684,7 +685,7 @@ def test_a_long_run_of_literals_parses_in_linear_time(run: str) -> None:
     found = originating_ip([value], is_relay)
     took = time.perf_counter() - started
     assert found is None  # ruling R38d: no strictly shaped Exim comment
-    assert took < 0.1
+    assert took < scaled(0.1)
 
 
 async def _no_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:

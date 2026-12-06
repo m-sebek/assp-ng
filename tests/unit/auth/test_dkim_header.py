@@ -19,6 +19,7 @@ from asspng.auth.dkim import (
     split_message,
     table_lookup,
 )
+from tests.support.timing import scaled
 
 FIELD = (b"DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=Example.COM; s=Sel;\r\n"
          b"\th=from:to; bh=AAAA; b=AAAA\r\n")
@@ -153,7 +154,7 @@ def test_the_split_is_cheap_on_the_event_loop() -> None:
     header split took about 39 ms here; the signature fields take a few."""
     header = b"a:\r\n" * (256 * 1024 // 4 - 40) + FIELD
     best = min(_timed(header) for _ in range(5))
-    assert best < 0.015, best
+    assert best < scaled(0.015), best
 
 
 def _timed(header: bytes) -> float:

@@ -20,6 +20,7 @@ from asspng.checks.lookups import Lookups
 from asspng.checks.message import ParsedMessage, normalize_subject, parse_message, parsed
 from asspng.checks.pool import CheckPool
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
+from tests.support.timing import scaled
 
 
 def parse(raw: bytes, max_body: int = 10_000, raw_limit: int = 1 << 20) -> ParsedMessage:
@@ -125,7 +126,7 @@ def test_normalize_subject_is_fast_on_long_subjects(subject: str) -> None:
     The prefixes are stripped over the whole subject (review N2), still in linear time."""
     started = time.perf_counter()
     normalize_subject(subject)
-    assert time.perf_counter() - started < 0.05
+    assert time.perf_counter() - started < scaled(0.05)
 
 
 @pytest.mark.parametrize("subject", [
@@ -338,4 +339,4 @@ def test_the_field_name_rewrite_is_linear() -> None:
     for head in (b"x" * (255 * 1024), (b"a" * 60 + b" " * 60 + b"\r\n") * 2100):
         started = time.perf_counter()
         assert parser_copy(head) == head
-        assert time.perf_counter() - started < 0.05
+        assert time.perf_counter() - started < scaled(0.05)

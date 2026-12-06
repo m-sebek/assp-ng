@@ -11,6 +11,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import asspng.auth.dkim as ours
+from tests.support.timing import scaled
 
 # Bytes over a small alphabet with long runs: whole runs of one byte joined together.
 PIECES = [b" ", b"\t", b"\r", b"\n", b"a", b"\r\n"]
@@ -46,7 +47,7 @@ def test_a_long_blank_run_is_canonicalised_in_linear_time() -> None:
     body = b"x" + b" " * (1024 * 1024) + b"y\r\n"
     started = time.perf_counter()
     canonical = dkim.canonicalization.Relaxed.canonicalize_body(body)
-    assert time.perf_counter() - started < 0.05
+    assert time.perf_counter() - started < scaled(0.05)
     assert canonical == b"x y\r\n"
 
 
@@ -77,5 +78,5 @@ def test_rfc822_parse_is_linear_in_continuation_lines() -> None:
     message = b"X: a\r\n" + b" \r\n" * lines + b"\r\nbody"
     started = time.perf_counter()
     headers, body = dkim.rfc822_parse(message)  # what dkim.DKIM(message) calls
-    assert time.perf_counter() - started < 0.1
+    assert time.perf_counter() - started < scaled(0.1)
     assert len(headers) == 1 and len(headers[0][1]) == 4 + 3 * lines and body == b"body"
