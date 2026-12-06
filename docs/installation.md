@@ -245,8 +245,8 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
   `assp-ng config init` creates this file with comments only.
 
   **Which relays are supported.** The address is read only from a `Received` field in the
-  exact shape that Postfix (also with its TLS comments), Sendmail, Exim, Microsoft Exchange or
-  qmail-smtpd writes with their default settings. The sender controls the HELO name, the
+  exact shape that Postfix (also with its TLS comments), Sendmail, Exim, CommuniGate Pro,
+  Microsoft Exchange or qmail-smtpd writes with their default settings. The sender controls the HELO name, the
   reverse DNS name and ident text there: each must be a plain name (letters, digits, `.`,
   `_`, `:`, `-`; a HELO may also be a whole address literal), and the address is taken only
   from the place where the MTA writes it. Any other field gives no origin: the message skips
@@ -261,10 +261,11 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
     by uid U)`; qmail-queue also puts its own `(qmail N invoked from network)` field on top,
     so a qmail relay normally yields no origin.
 
-  On a CommuniGate relay an address literal in the client's HELO name can decide the origin.
-  Exim's ident lookups and `helo_accept_junk_hosts` and Sendmail's `AllowBogusHELO` let more
-  sender text into the field, which then gives no origin. Keep these settings off on the
-  relays you list. A debug rule for the relay shows the address read from each message as a
+  CommuniGate Pro writes `from [address] (HELO name)`: the origin is that first address,
+  never an address literal in the client's HELO name. Its other forms, such as `(account …
+  HELO …)` for authenticated clients or `([address] verified)`, give no origin. Exim's ident
+  lookups and `helo_accept_junk_hosts` and Sendmail's `AllowBogusHELO` let more sender text
+  into the field, which then gives no origin. Keep these settings off on the relays you list. A debug rule for the relay shows the address read from each message as a
   `SES origin ip=<address>` line (`origin ip=-` when none was read; see
   [Start and verify](#7-start-and-verify)).
 
