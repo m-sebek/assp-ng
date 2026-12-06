@@ -174,6 +174,13 @@ deadline expires between rules; soften the GIL wording in `regexfile.py` to "may
 and does not wrap the `OSError` in `CliError`; the `install.sh` copy loop and `_require_dir` are
 untested; the conversion table's count row for `invalid-ptr` is confusing (T10).
 
+- Regex timeouts count process CPU time (2026-12-06 review): with N pool threads in slow
+searches each file's 250 ms becomes about 250/N ms of wall time, and the searches on the event
+loop bounded by `LOOP_SEARCH_S` (HELO, PTR, `same-subject-skip`) can stall it longer than 50 ms
+on a CPU-loaded host. Optional hardening for the overrun cost (spec 11): search the small files
+first (`charsets`, `suspicious`, then `bomb`), so that one slow `bomb.txt` rule cannot keep them
+unsearched.
+
 ### Message parsing
 
 - `open_reader` copies the whole in-memory message (it could slice to `raw_limit`); `header_text`
@@ -298,10 +305,13 @@ the fix rounds of the rulings file.
   its line, and the lateness tests accept the 451 a busy host can give. Checked by full gates with
   one and with two CPU-bound processes per CPU.
 - A regex job that overran the wait for it on a CPU-loaded host was not evaluated (a 451):
-  python3-regex returns from a timeout 0.2-0.5 s late with two CPU-bound processes per CPU —
-  fixed 2026-12-06: a job that got its thread in time counts the hits found by its deadline
-  (`regex_overrun` in health; spec 4.10). The regex budget tests use a slow rule that keeps
-  wall-clock time.
+  python3-regex counts its timeout in process CPU time and returned 0.2-0.5 s late with two
+  CPU-bound processes per CPU — fixed 2026-12-06: a job whose function ran counts the hits
+  found by the end of the wait, judged by review N1 from when it began, unless the wait or the
+  job's window was LATE (`regex_overrun` in health; spec 4.10). Its review found and the same
+  change fixed: the snapshot lost the cut of a finished file (N1 bypassed in a race), the
+  overrun path was not lateness-aware, a dispatched job that never ran was judged as started.
+  The regex budget tests use a slow rule that keeps wall-clock time.
 - Postfix restriction names compared case-sensitively (T27, final review M2) — fixed by Fix-wave
   item 13.
 - `_verify_reader` returned "no signatures" on a read error (T18, final review M3) — fixed by

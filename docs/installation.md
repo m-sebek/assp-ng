@@ -363,9 +363,13 @@ networks and authenticated users never get it, and a tempfailed message adds no 
 score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=unevaluated`, the
 log has one INFO line per check with the client network and the reason, and the health
 endpoint counts `unevaluated_<check>`. Seeing these regularly means the server is short of
-threads, workers or CPU for its load. A DMARC temporary error is answered 451 too, whatever
-its cause (`dmarc=temperror(...)` in the maillog): a sender domain whose `_dmarc` or DKIM key
-DNS is broken (SERVFAIL, name servers that do not answer) gets 451 until it is fixed, and its
+threads, workers or CPU for its load. The regex checks count `regex_timeout` (a rule file
+reached its deadline; its hits so far count) and `regex_overrun` (a cut search returned after
+the check stopped waiting, which happens on a CPU-short host: the hits found by then count);
+many of either also mean the server is short of CPU. A DMARC temporary error is answered
+451 too, whatever its cause (`dmarc=temperror(...)` in the maillog): a sender domain
+whose `_dmarc` or DKIM key DNS is broken (SERVFAIL, name servers that do not answer) gets 451
+until it is fixed, and its
 mail bounces after the sender's queue lifetime. This is intended: the proxy cannot tell its
 own lateness from the sender's DNS trouble reliably enough to let a possible spoof through.
 The same holds for a message from a local domain that no signature or SPF authenticates and

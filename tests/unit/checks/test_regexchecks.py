@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import logging
 import threading
 import time
@@ -14,7 +15,13 @@ import pytest
 
 from asspng.checks.base import NEUTRAL, Mode, Phase, Unevaluated
 from asspng.checks.pool import CheckPool
-from asspng.checks.regexchecks import RegexBlackCheck, RegexBombCheck, RegexHeaderCheck
+from asspng.checks.regexchecks import (
+    RegexBlackCheck,
+    RegexBombCheck,
+    RegexHeaderCheck,
+    _JobProgress,
+    _search_files,
+)
 from asspng.checks.message import ParsedMessage
 from asspng.checks.regexfile import RegexFile, RegexLibrary, Rule
 from asspng.checks.registry import default_checks
@@ -285,8 +292,8 @@ async def test_a_job_that_waited_and_was_cut_is_not_evaluated(
         check = asyncio.ensure_future(RegexBlackCheck().run(e.ctx, Phase.BODY))
         await asyncio.sleep(0.15)
         release.set()  # the job starts 0.15 s late and its deadline cuts black.txt
-        # On a busy host the late job may also overrun the wait for it ("no thread in
-        # time"): not evaluated as well, never NEUTRAL.
+        # On a busy host the late job may also have got its thread only after the wait
+        # ended ("no thread in time"): not evaluated as well, never NEUTRAL.
         with pytest.raises(Unevaluated, match="started too late|no thread in time"):
             await check
     finally:
@@ -456,6 +463,130 @@ async def test_a_late_job_that_overruns_its_wait_is_not_evaluated(
         release.set()
         await blocker
         busy.close()
+
+
+class EndsAt:
+    """A rule whose search ends with TimeoutError at the ``time.monotonic`` time ``at``, as a
+    cut python3-regex search that returns late on a loaded host."""
+
+    def __init__(self) -> None:
+        self.at = 0.0
+
+    def search(self, text: str, timeout: float, concurrent: bool = False) -> None:
+        time.sleep(max(0.0, self.at - time.monotonic()))
+        raise TimeoutError
+
+
+def test_a_snapshot_keeps_the_cut_of_a_finished_file() -> None:
+    """Review I1: a job that finished its files before its result reached the check was read
+    as not cut, so review N1 did not fire for a job that had waited for its thread."""
+    rule = EndsAt()
+    rule_file = RegexFile("black", (Rule(cast(Any, rule), 1.0, 1),))
+    progress = _JobProgress()
+    job_deadline = time.monotonic() + 0.05
+    rule.at = job_deadline + 0.02
+    results, cut = _search_files(((rule_file, ("x",)),), 1.5, 3, job_deadline, progress)
+    snapshot, snapshot_cut, began = progress.as_cut(1, job_deadline, 3)
+    assert cut and snapshot_cut and snapshot == results and began is not None
+
+
+@pytest.mark.parametrize("loop_busy_s", [0.0, 0.03])
+async def test_a_late_job_whose_result_comes_after_the_wait_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, loop_busy_s: float) -> None:
+    """Review I1 (probe P2): the job waited 0.15 s for its thread, its deadline cut
+    black.txt, and the cut search returned 10 ms after the wait ended while the event loop
+    was 30 ms busy, so the job had finished when the check read it: still review N1."""
+    busy = CheckPool(1, 2)
+    release = threading.Event()
+    blocker = asyncio.ensure_future(busy.run(lambda: release.wait(5), timeout_s=10))
+    await asyncio.sleep(0.05)
+    rule = EndsAt()
+    [hit] = library(black="aaaaab\n").get("black").rules
+    regex = RegexLibrary({"black": RegexFile("black", (
+        Rule(cast(Any, rule), 1.0, 1), Rule(hit.pattern, hit.weight, 2)))})
+    e = env(etc_dir, fake_clock, busy, regex,
+            policy={"checks.regex_black.timeout_ms": 400}, **{"regex.search_timeout_ms": 1500})
+    message(e, body=SLOW_BODY)
+    loop = asyncio.get_running_loop()
+    wait_end = time.monotonic() + 0.4 - 0.05
+    rule.at = wait_end + (0.01 if loop_busy_s else 0.3)
+    try:
+        check = asyncio.ensure_future(RegexBlackCheck().run(e.ctx, Phase.BODY))
+        loop.call_later(0.15, release.set)  # the job waits 0.15 s for its thread
+        if loop_busy_s:
+            loop.call_at(wait_end - 0.005, time.sleep, loop_busy_s)
+        with pytest.raises(Unevaluated, match="started too late"):
+            await check
+    finally:
+        release.set()
+        await blocker
+        busy.close()
+
+
+class Sleeps:
+    """A rule that takes ``seconds`` without the GIL and matches nothing."""
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+
+    def search(self, text: str, timeout: float, concurrent: bool = False) -> None:
+        time.sleep(self.seconds)
+
+
+_hold_gil = ctypes.PyDLL(None).usleep  # a call through PyDLL keeps the GIL: a loop stall
+
+
+@pytest.mark.parametrize("stall_us", [0, 320_000, 360_000],
+                         ids=["no-stall", "ends-before-the-wait", "ends-after-the-wait"])
+async def test_a_stall_in_the_jobs_window_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock, stall_us: int) -> None:
+    """Review I2 (probe P3): a GIL-holding event-loop stall from 10 ms on held the job back
+    until its deadline cut suspicious.txt, whose rule would hit. Ending before the wait for
+    the job ended it was NEUTRAL (older than the overrun path), ending after it NEUTRAL by
+    the overrun path. Both are our lateness (ruling R36): not evaluated."""
+    from asspng.net.looplag import LOOP_LAG
+    pool = CheckPool(2, 4)
+    LOOP_LAG.start()
+    [hit] = library(suspicious="b\n").get("suspicious").rules
+    regex = RegexLibrary({"bomb": RegexFile("bomb", (Rule(cast(Any, Sleeps(0.05)), 1.0, 1),)),
+                          "suspicious": RegexFile("suspicious", (hit,))})
+    e = env(etc_dir, fake_clock, pool, regex, policy={"checks.regex_bomb.timeout_ms": 400})
+    message(e, body=SLOW_BODY)
+    loop = asyncio.get_running_loop()
+    try:
+        await asyncio.sleep(0.12)  # the heartbeat runs
+        check = asyncio.ensure_future(RegexBombCheck().run(e.ctx, Phase.BODY))
+        if stall_us:
+            loop.call_later(0.01, _hold_gil, stall_us)
+        if not stall_us:
+            res = await check
+            assert res.hit and res.msg_score == 20
+        else:
+            with pytest.raises(Unevaluated, match="late|stalled"):
+                await check
+            assert e.txn.log.get("late") == "regex_bomb"
+    finally:
+        await LOOP_LAG.stop()
+        pool.close()
+
+
+async def test_a_dispatched_job_that_never_ran_got_no_thread(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Review M1: a job handed to a thread whose function had not begun when the wait ended
+    found nothing; it is "no thread in time", not a job with every file cut."""
+
+    class NeverRuns:
+        async def run(self, fn: object, *args: object, timeout_s: float, net: str,
+                      ticket: Any) -> object:
+            ticket.submitted = ticket.started = time.monotonic()
+            await asyncio.sleep(timeout_s)
+            raise TimeoutError
+
+    e = env(etc_dir, fake_clock, cast(Any, NeverRuns()), library(black="x\n"),
+            policy={"checks.regex_black.timeout_ms": 200})
+    message(e, body="x")
+    with pytest.raises(Unevaluated, match="no thread in time"):
+        await RegexBlackCheck().run(e.ctx, Phase.BODY)
 
 
 async def test_one_budget_per_file_over_all_its_texts(
