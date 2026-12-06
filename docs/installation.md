@@ -237,26 +237,36 @@ Three optional files in `/etc/assp-ng` are security policy, so only root may cha
   ends the search without an origin. The DNS blocklist and allowlist, Spamhaus DROP, PTR, SPF
   and same-subject checks evaluate the origin (Spamhaus PBL answers are ignored for it), and
   its network collects the IP score. When no originating address can be read, these checks
-  skip the message, and so does `local_spoof` for the envelope domain. The relay itself never
-  collects IP score, is never refused by the penalty box and skips the per-network connection
-  limits; greylisting, the early-talker and HELO checks do not apply to it. This does **not**
-  allow relaying. A network listed in `trusted-networks.txt` as well is trusted.
+  add no score and SPF counts as `none`, no evidence: DMARC then decides on DKIM alone, and
+  `local_spoof` still sees a forged local sender. The relay itself never collects IP score,
+  is never refused by the penalty box and skips the per-network connection limits;
+  greylisting, the early-talker and HELO checks do not apply to it. This does **not** allow
+  relaying. A network listed in `trusted-networks.txt` as well is trusted.
   `assp-ng config init` creates this file with comments only.
 
-  **Which relays are supported.** The address is read by the layout of the `Received` fields
-  that Postfix, Sendmail, Exim and Microsoft Exchange write with their default settings. There
-  the sender controls only its HELO name, its reverse DNS name and ident text, and ASSP-NG
-  does not take the address from them, except that a bare `[address]` in place of the name is
-  used when no other address was written (as Exim does for a client without a reverse name).
-  A qmail relay yields no origin, so its messages skip the IP-based checks. On a CommuniGate
-  relay an address literal in the client's HELO name can decide the origin. Some relay
-  settings write more sender-controlled text after the real address, which can then be taken
-  instead: in Postfix `smtpd_tls_received_header = yes` together with
-  `smtpd_tls_ask_ccert = yes` (the client certificate's name) and
-  `smtpd_sasl_authenticated_header = yes`, in Exim ident lookups and `helo_accept_junk_hosts`,
-  in Sendmail the `AllowBogusHELO` option. Keep these off on the relays you list. A debug rule
-  for the relay shows the address read from each message as a `SES origin ip=<address>` line
-  (`origin ip=-` when none was read; see [Start and verify](#7-start-and-verify)).
+  **Which relays are supported.** The address is read only from a `Received` field in the
+  exact shape that Postfix (also with its TLS comments), Sendmail, Exim, Microsoft Exchange or
+  qmail-smtpd writes with their default settings. The sender controls the HELO name, the
+  reverse DNS name and ident text there: each must be a plain name (letters, digits, `.`,
+  `_`, `:`, `-`; a HELO may also be a whole address literal), and the address is taken only
+  from the place where the MTA writes it. Any other field gives no origin: the message skips
+  the IP-based checks, its SPF is no evidence, and it passes DMARC only with an aligned DKIM
+  signature. These forms give no origin even from the listed MTAs:
+  - a HELO or reverse name with any other character, such as a blank, `+`, `/` or `(`;
+  - Sendmail's ident form `(user@host [address])` and its `(authenticated bits=0)` comment;
+  - Postfix's client-certificate comment `(Client CN "…", Issuer "…")`, written with
+    `smtpd_tls_ask_ccert = yes` (the client chose those names), and `(Authenticated sender:
+    …)`, written with `smtpd_sasl_authenticated_header = yes`;
+  - a field with a further word `by` after the MTA's own, such as qmail's `(qmail N invoked
+    by uid U)`; qmail-queue also puts its own `(qmail N invoked from network)` field on top,
+    so a qmail relay normally yields no origin.
+
+  On a CommuniGate relay an address literal in the client's HELO name can decide the origin.
+  Exim's ident lookups and `helo_accept_junk_hosts` and Sendmail's `AllowBogusHELO` let more
+  sender text into the field, which then gives no origin. Keep these settings off on the
+  relays you list. A debug rule for the relay shows the address read from each message as a
+  `SES origin ip=<address>` line (`origin ip=-` when none was read; see
+  [Start and verify](#7-start-and-verify)).
 
 All three hold one network per line in CIDR notation, IPv4 or IPv6, for example `192.0.2.0/24`
 or `2001:db8:1::/48`. A bare address is a single host. Host bits must be zero (`192.0.2.0/24`,

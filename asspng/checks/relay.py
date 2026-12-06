@@ -16,15 +16,15 @@ sender, so a field is never chosen by what its ``by`` part says. The walk stops 
 origin at a field without a readable address, at a private (or otherwise non-public) address
 outside the relay networks, after 20 fields, or when the fields run out.
 
-Within a field the address is read by the layout the relay MTA writes (ruling R25c), since the
-sender controls the HELO name, its PTR name and ident text, not the layout: the first word
-after ``from`` is the HELO (skipped), the address sits in the comments in parentheses that
-follow, and the from part ends at a ``by`` outside every comment.
+Within a field the address is read only when the field, from its start up to the relay MTA's
+own ``by``, strictly matches a layout the MTAs write (ruling R38d, see ``_from_address``),
+since the sender controls the HELO name, its PTR name and ident text, not the layout.
 
 The IP-based checks (``dnsbl``, ``rwl``, ``droplist``, ``ptr``, ``same_subject``) and SPF then
 evaluate that address through ``ip_for``, and every IP score of the message goes to its network
-(``net_for``). When no originating address can be read they skip the message (neutral), and no
-IP score is added at all: the relay's own network never collects any.
+(``net_for``). When no originating address can be read the IP-based checks skip the message
+(neutral), SPF is ``none`` (no evidence, ruling R38b), and no IP score is added at all: the
+relay's own network never collects any.
 
 Addresses read here come from message content: they are never logged, except in the debug tap
 next to the client address it already shows.
