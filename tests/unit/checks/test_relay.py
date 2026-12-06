@@ -751,6 +751,11 @@ def test_a_relay_is_admitted_by_its_origin_grouped_the_same_way(
     # the Exim helo= route: text before a literal in the client's HELO
     "from mx.a.example ([8.8.4.4] helo=x[9.9.9.9]) by relay.example.org with esmtp",
     "from [8.8.4.4] (helo=x[9.9.9.9]) by relay.example.org with esmtp (Exim 4.96)",
+    # review R38d M2: an address-literal HELO followed by the client's own "by" and a
+    # mimicked from part; the layout without a reverse name matches up to that "by" (its
+    # comment is optional), so only the MTA's own "by" after it refuses the field
+    "from [9.9.9.9] by junk (unknown [8.8.4.4]) by relay.example.org (Postfix) with ESMTP "
+    "id 4AbC for <bob@example.com>; Thu, 19 Nov 2026",
 ])
 def test_a_from_part_with_the_senders_own_syntax_gives_no_origin(received: str) -> None:
     """Ruling R38d: the origin is read only from a from part that matches its layout's

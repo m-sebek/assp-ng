@@ -338,12 +338,20 @@ UNBALANCED = {
         "exim", "x(", f"{PAYLOAD}@{{domain}}", RCPT),
     # R38's case, pinned for the bank under both actions too (review R38c N3)
     "postfix, HELO 'a by x'": ("postfix", "a by x", "x@{domain}", RCPT),
+    # review R38d M2: an address-literal HELO, the client's own "by" and a mimicked from
+    # part: the layout without a reverse name read 1.2.3.4 up to that "by"
+    "postfix, HELO '[1.2.3.4] by junk'": ("postfix", "[1.2.3.4] by junk", "x@{domain}", RCPT),
+    # review R38c: text before a literal in Exim's helo= (the R38c parser read 1.2.3.4)
+    "exim, helo=x[1.2.3.4]": ("exim", "x[1.2.3.4]", "x@{domain}", RCPT),
+    "exim without rDNS, helo=x[1.2.3.4]": ("exim no rdns", "x[1.2.3.4]", "x@{domain}", RCPT),
 }
 
 
 def received_with_helo(layout: str, helo: str, envelope_from: str, rcpt: str) -> bytes:
-    if layout == "exim":
-        return (f"Received: from mx.attacker.example ([8.8.4.4] helo={helo})\r\n"
+    if layout.startswith("exim"):
+        client = ("[8.8.4.4] (" if layout == "exim no rdns"
+                  else "mx.attacker.example ([8.8.4.4] ")
+        return (f"Received: from {client}helo={helo})\r\n"
                 f"\tby backup.{LOCAL} with esmtp (Exim 4.96)\r\n"
                 f"\t(envelope-from <{envelope_from}>)\r\n"
                 f"\tid 1abcde-000123-AB\r\n"
