@@ -115,7 +115,7 @@ def _from_address(value: str) -> IPAddress | None:
     write, strictly (Postfix with its TLS comments, Sendmail, Exim with and without a
     reverse name, Microsoft, qmail). Every name the client or DNS chose (the HELO, the
     reverse name, Exim's ``helo=`` and ``ident=`` values) must be a plain token (letters,
-    digits and ``.``, ``-``, ``:``), a HELO may also be a whole address literal, and the
+    digits and ``.``, ``_``, ``:``, ``-``), a HELO may also be a whole address literal, and the
     address must sit exactly where the MTA writes it. Nothing after the MTA's own ``by`` is
     read for the address (the envelope addresses written there, Exim's envelope-from and
     the ``for`` clause, are the sender's), but a further word ``by`` anywhere after it

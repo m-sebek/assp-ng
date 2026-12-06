@@ -741,7 +741,7 @@ provider's forwarding hosts. For a session from such a network:
   reverse name, `from [a.b.c.d] (port=N helo=HELO)`; Microsoft `from HELO (a.b.c.d)`; qmail
   `from NAME (HELO HELO) (a.b.c.d)` or `(user@a.b.c.d)`; IPv6 as `[IPv6:…]` or bare. Every
   name the client or DNS chose (the HELO, the reverse name, Exim's `helo=` and `ident=`
-  values) must be a plain token of letters, digits, `.`, `-` and `:` (a HELO may also be
+  values) must be a plain token of letters, digits, `.`, `_`, `:` and `-` (a HELO may also be
   a whole address literal), and the address sits exactly where the MTA writes it. Nothing
   after the MTA's own `by` is read for the address (the MTA writes the sender's envelope
   addresses there: Exim's `envelope-from`, the `for` clause), and a further word `by`
@@ -750,8 +750,8 @@ provider's forwarding hosts. For a session from such a network:
   since R25 found another way for sender-controlled text (a HELO with blanks, `by`,
   parentheses or an unbalanced `(`, Exim's `helo=x[a.b.c.d]`, the envelope addresses after
   `by`; reviews R37 I1, R38 F1, R38c N1) to choose the origin, so only good shapes are
-  accepted. The cost: relayed mail whose HELO or reverse name is not a plain token (an
-  underscore, blanks), or an MTA layout not listed, gives no origin, so its SPF is no
+  accepted. The cost: relayed mail whose HELO or reverse name is not a plain token (blanks,
+  parentheses, other punctuation), or an MTA layout not listed, gives no origin, so its SPF is no
   evidence (ruling R38b) and it passes DMARC only with an aligned DKIM signature. A loopback address (a content filter on
   the relay) or an address in the relay networks is a hop of the relay, so the walk goes on
   to the next field; the first other address is the origin. There is none when a field has no

@@ -370,7 +370,7 @@ underscore in a domain, more than ten domains) fails DMARC with the reject polic
 <john@example.org>`) is read as the address. Mail from a relay network (a backup MX, a
 forwarding host) has its originating address read from the relay's `Received` field only
 when that field has the exact shape Postfix, Sendmail, Exim, Microsoft or qmail writes, with
-plain names (letters, digits, `.`, `-`, `:`) for the client's HELO and reverse name; a field
+plain names (letters, digits, `.`, `_`, `:`, `-`) for the client's HELO and reverse name; a field
 with blanks, parentheses or brackets in those names, or a second `by`, gives no originating
 address. Such mail has no SPF evidence: it passes DMARC only with an aligned DKIM signature.
 Under the default `dmarc.action = "score"` a `p=reject` failure adds DMARC's score and does
