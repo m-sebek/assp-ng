@@ -160,11 +160,13 @@ def test_the_skeleton_is_linear() -> None:
     import time
 
     from asspng.smtp.address import domain_skeleton
+    # About 5-50 ms each on a developer machine; a quadratic skeleton needs minutes at this size.
+    # The bound leaves room for a slow, shared CI runner (52 ms there broke a 50 ms bound).
     for raw in ("\u00a0" * 250_000 + "x", "\u200d" * 250_000, " " * 250_000 + ".",
                 "a\u00a0" * 120_000):
         started = time.perf_counter()
         domain_skeleton(raw)
-        assert time.perf_counter() - started < 0.05
+        assert time.perf_counter() - started < 0.5
 
 
 @pytest.mark.parametrize("name", ["bank\u00a0.example.net", "bank\u2024example.net",
