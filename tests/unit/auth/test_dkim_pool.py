@@ -23,6 +23,7 @@ import dkim.canonicalization  # type: ignore[import-untyped]
 import pytest
 
 import asspng.auth.dkim
+import asspng.auth.dkim_pool
 from asspng.auth.dkim import verify_dkim
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.results import DkimSignature
@@ -316,6 +317,63 @@ async def test_a_worker_that_fails_leaves_its_job_not_evaluated(
     finally:
         release.set()
         pool.close()
+
+
+class LateKillTimer:
+    """A kill timer whose thread had passed its ``finished`` check when the driver cancelled
+    it: its kill lands ``delay`` seconds after ``cancel()`` (review M3 of R39)."""
+
+    delay = 0.05
+
+    def __init__(self, interval: float, function: Callable[[], None]) -> None:
+        self.function = function
+        self.daemon = True
+        self.ident: int | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.ident = 1
+
+    def cancel(self) -> None:
+        def late() -> None:
+            time.sleep(self.delay)
+            self.function()
+        self._thread = threading.Thread(target=late, daemon=True)
+        self._thread.start()
+
+    def join(self, timeout: float | None = None) -> None:
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+
+async def test_a_kill_that_lands_late_never_reaches_the_next_job(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review M3 of R39: a kill timer that fired just as its job ended killed the worker
+    after the slot had gone to the next job, which then failed (not evaluated). The driver
+    waits for the timer's thread before it gives the slot back."""
+    slow_verification(monkeypatch, 0.3, b"s=slow;")
+    monkeypatch.setattr(asspng.auth.dkim_pool.threading, "Timer", LateKillTimer)
+    pool = thread_pool(1, 2)
+    try:
+        assert await verify(pool, signed_by("fast")) == [
+            DkimSignature("example.com", "fast", "pass")]
+        assert await verify(pool, signed_by("slow")) == [
+            DkimSignature("example.com", "slow", "pass")]
+    finally:
+        pool.close()
+
+
+class UnstartableTimer(threading.Timer):
+    def start(self) -> None:
+        raise RuntimeError("can't start new thread")
+
+
+async def test_a_kill_timer_that_cannot_start_leaves_the_job_not_evaluated(
+        monkeypatch: pytest.MonkeyPatch, threads: DkimPool) -> None:
+    """Review M4 of R39: the timer started outside the job's ``try``, so a thread that could
+    not start escaped as an exception; it is a failed job (not evaluated)."""
+    monkeypatch.setattr(asspng.auth.dkim_pool.threading, "Timer", UnstartableTimer)
+    assert await verify(threads, signed_by("a")) is None
 
 
 # --- real worker processes ---------------------------------------------------------------

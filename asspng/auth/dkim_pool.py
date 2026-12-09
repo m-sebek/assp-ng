@@ -111,8 +111,8 @@ def _run(pool: DkimPool, slot: Slot, reader: BinaryIO, signatures: JobSignatures
         worker.kill()
     timer = threading.Timer(max(0.0, end + KILL_GRACE_S - time.monotonic()), kill)
     timer.daemon = True
-    timer.start()
     try:
+        timer.start()  # a thread that cannot start fails the job (R39 review M4)
         conn = worker.conn
         conn.send(("job", size, max_body_variants, float(timeout_s), float(end),
                    [index for index, _, _ in signatures], dict(keys)))
@@ -138,7 +138,13 @@ def _run(pool: DkimPool, slot: Slot, reader: BinaryIO, signatures: JobSignatures
                          type(exc).__name__)
         return None
     finally:
+        # R39 review M3: a kill that fired as the job ended lands before the slot goes to
+        # the next job, and the killed worker is replaced, not handed on
         timer.cancel()
+        if timer.ident is not None:
+            timer.join()
+        if killed.is_set() and slot.worker is worker:
+            slot.discard(worker)
 
 
 class DkimPool(WorkerPool):
