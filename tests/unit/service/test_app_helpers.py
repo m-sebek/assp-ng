@@ -23,6 +23,7 @@ from asspng.auth.psl import PublicSuffixList
 from asspng.checks.base import CheckContext, Phase, SessionInfo
 from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.services import CheckServices
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ConfigSnapshot
@@ -312,7 +313,8 @@ def test_restart_keys_are_system_settings() -> None:
     assert all(REGISTRY.get(key).level is Level.SYSTEM for key in RESTART_KEYS)
     # ruling R33: the pools' admission is built at start, with the pools
     assert {"checks.dkim.per_network", "checks.pool.per_network", "checks.spf.threads",
-            "checks.spf.queue", "checks.spf.per_network"} <= RESTART_KEYS
+            "checks.spf.queue", "checks.spf.per_network", "checks.regex.processes",
+            "checks.regex.per_network"} <= RESTART_KEYS
 
 
 def test_pin_restart_keys_keeps_the_running_values(etc_dir: Path) -> None:
@@ -374,7 +376,7 @@ def check_services(config: ConfigSnapshot, pool: CheckPool,
                    ptr: FakePtrResolver | None = None,
                    spf_pool: CheckPool | None = None) -> CheckServices:
     return build_services(config, dns=FakeDns(), pool=pool, spf_pool=spf_pool or pool,
-                          dkim=cast(DkimPool, None),
+                          dkim=cast(DkimPool, None), regex_pool=cast(RegexPool, None),
                           psl=PublicSuffixList.parse("com\n"),
                           domains=lambda: DomainIndex([]), alert=lambda event, message: None,
                           health=lambda event: None,

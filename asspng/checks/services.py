@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """What the checks share across sessions, built for each configuration (reload).
 
-The DNS resolver, the check thread pool, the SPF thread pool and the DKIM worker pool live as
-long as the application; the rest follows the configuration. Sessions get the services through
-``SessionDeps`` and the checks through ``CheckContext.services``.
+The DNS resolver, the check thread pool, the SPF thread pool, the DKIM worker pool and the
+regex worker pool live as long as the application; the rest follows the configuration.
+Sessions get the services through ``SessionDeps`` and the checks through
+``CheckContext.services``.
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ from asspng.auth.psl import PublicSuffixList
 from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.regexfile import RegexLibrary
 from asspng.config.model import ListenerConfig
 from asspng.domains.index import DomainIndex
@@ -25,10 +27,11 @@ from asspng.net.lookup import Dns
 
 @dataclass
 class CheckServices:
-    """``pool`` runs the blocking check work in threads (the message parse, the regex
-    searches), ``spf_pool`` evaluates SPF in threads of its own (ruling R34: pyspf waits for
-    DNS in its thread, so it never takes the others'), ``dkim`` verifies DKIM in worker
-    processes (ruling R31). ``domains()`` is the current local domain index, ``hostname``
+    """``pool`` runs the blocking check work in threads (the message parse), ``spf_pool``
+    evaluates SPF in threads of its own (ruling R34: pyspf waits for DNS in its thread, so it
+    never takes the others'), ``dkim`` verifies DKIM in worker processes (ruling R31) and
+    ``regex_pool`` searches the content checks' regex files in worker processes (ruling R39).
+    ``domains()`` is the current local domain index, ``hostname``
     the proxy's own name,
     ``listener_addresses`` the specific addresses its listeners are bound to, ``alert(event,
     message)`` sends an alert and ``health(event)`` counts a health event; ``regex`` is the
@@ -42,6 +45,7 @@ class CheckServices:
     pool: CheckPool
     spf_pool: CheckPool
     dkim: DkimPool
+    regex_pool: RegexPool
     psl: PublicSuffixList
     domains: Callable[[], DomainIndex]
     hostname: str

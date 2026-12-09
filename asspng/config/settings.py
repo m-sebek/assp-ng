@@ -339,24 +339,43 @@ _add("regex.search_timeout_ms", "int", 250,
      "Milliseconds the searches of one rule file may take per message, over all the texts "
      "it is searched in; then that file's search is abandoned and its matches so far count.",
      S, minimum=1)
+# Ruling R39: the regex searches run in worker processes. In the proxy's threads each rule
+# re-took the GIL after its search and waited for the switch interval while another thread
+# ran Python code: the shipped bomb.txt over 64 KiB took 14.6 s instead of 35 ms.
+_add("checks.regex.processes", "int", min(4, os.cpu_count() or 1),
+     "Number of worker processes that search the regular-expression rule files of the "
+     "content checks (regex_black, regex_bomb, regex_header), outside the proxy process (in "
+     "its threads the proxy's other work slowed every rule down); each holds the compiled "
+     "rule files and the texts of one message. Read at start: a change needs a restart.",
+     S, minimum=1, default_text="min(4, CPU count)")
+_add("checks.regex.per_network", "int", 1,
+     "Number of regular-expression jobs one client network (by network.ipv4_prefix and "
+     "network.ipv6_prefix; for relayed mail the originating network) may have in the regex "
+     "worker processes at a time. Its further jobs wait behind its own, after other "
+     "networks' jobs. A job that cannot start or finish in time, whoever's jobs held it "
+     "back, is not evaluated, and the message is answered 451 (try again later) when the "
+     "regex check is in block or score mode. Read at start: a change needs a restart.",
+     S, minimum=1)
 
 # --- worker pool ------------------------------------------------------------------
 _add("pool.threads", "int", 8,
-     "Number of worker threads that run blocking checks such as SPF evaluation and the "
-     "regular-expression searches.",
+     "Number of worker threads that run the message parse; SPF evaluation has threads of its "
+     "own (checks.spf.threads) and the regular-expression searches run in worker processes "
+     "(checks.regex.processes).",
      S, minimum=1)
 _add("checks.pool.per_network", "int", 0,
      "Number of running jobs one client network (by network.ipv4_prefix and "
      "network.ipv6_prefix; for relayed mail the originating network) may have in the check "
-     "thread pool (the message parse, regular-expression searches); 0 means a quarter "
-     "of pool.threads, at least 1. Its further jobs wait behind its own, after other "
+     "thread pool (the message parse); 0 means a quarter of pool.threads, at least 1. Its "
+     "further jobs wait behind its own, after other "
      "networks' jobs. A job that cannot run or finish in time, whoever's jobs held it back, "
      "is not evaluated, and the message is answered 451 (try again later) when a check "
      "that needs it is in block or score mode. Read at start: a change needs a restart.",
      S, minimum=0)
 _add("pool.queue", "int", 64,
-     "Number of jobs that may wait for a worker thread, and as many DKIM jobs for a DKIM "
-     "worker process; further jobs are skipped. 0 allows no waiting jobs.", S, minimum=0)
+     "Number of jobs that may wait for a worker thread, as many DKIM jobs for a DKIM "
+     "worker process and as many regular-expression jobs for a regex worker process; "
+     "further jobs are skipped. 0 allows no waiting jobs.", S, minimum=0)
 # Ruling R34: SPF has a lane of its own. pyspf blocks a thread for each DNS query it waits for
 # (up to the SPF budget when a sender's name servers do not answer), so it never shares the
 # threads the message parse and the regular-expression searches need (review B2).
@@ -374,7 +393,7 @@ _add("checks.spf.queue", "int", 256,
 _add("checks.admission.ipv6_prefix", "int", 48,
      "IPv6 prefix length that groups client addresses (for relayed mail the originating "
      "address) into one network for the fair sharing of the SPF threads, the check thread "
-     "pool and the DKIM worker processes: a whole /48 gets one share. A provider whose "
+     "pool and the DKIM and regex worker processes: a whole /48 gets one share. A provider whose "
      "outgoing servers share one /48 therefore shares one share; raise the value (at most "
      "64) to give its /56s or /64s a share each. IPv4 addresses keep network.ipv4_prefix.",
      S, minimum=32, maximum=64)

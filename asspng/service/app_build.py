@@ -22,6 +22,7 @@ from asspng.checks.droplist import DropList
 from asspng.checks.engine import CheckEngine
 from asspng.checks.penalty_box import PenaltyBox
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.registry import default_checks
 from asspng.checks.services import CheckServices, listener_addresses
 from asspng.config.errors import ConfigError
@@ -86,7 +87,7 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
 
 
 def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
-                   spf_pool: CheckPool, dkim: DkimPool,
+                   spf_pool: CheckPool, dkim: DkimPool, regex_pool: RegexPool,
                    psl: PublicSuffixList, domains: Callable[[], DomainIndex],
                    alert: Callable[[str, str], None],
                    health: Callable[[str], None],
@@ -94,9 +95,10 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                    ptr: PtrResolver,
                    droplist: DropList | None = None) -> CheckServices:
     """The check services of ``config`` around the application's DNS resolver, check pool,
-    SPF pool, DKIM worker pool, public suffix list and PTR resolver (they live as long as the
-    application)."""
-    return CheckServices(dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim, psl=psl,
+    SPF pool, DKIM and regex worker pools, public suffix list and PTR resolver (they live as
+    long as the application)."""
+    return CheckServices(dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim,
+                         regex_pool=regex_pool, psl=psl,
                          domains=domains,
                          hostname=config_text(config, "hostname"),
                          listener_addresses=listener_addresses(config.listeners),

@@ -259,6 +259,8 @@ PINNED: list[tuple[str, object, Level]] = [
     ("checks.spf.queue", 256, S),
     ("checks.spf.per_network", 4, S),
     ("checks.admission.ipv6_prefix", 48, S),  # ruling R35
+    ("checks.regex.processes", min(4, os.cpu_count() or 1), S),  # ruling R39
+    ("checks.regex.per_network", 1, S),
 ]
 
 
@@ -281,16 +283,20 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
                                                                    "search"]),
     ("checks.spf.score_error", ["permerror"], ["temperror"]),
     ("checks.spf.ip_score_error", ["permerror"], ["temperror"]),
-    ("pool.threads", ["SPF"], ["DKIM"]),
+    ("pool.threads", ["SPF", "checks.regex.processes"], ["DKIM"]),
     ("checks.dkim.processes", ["worker processes", "restart"], []),
     ("checks.dkim.per_network", ["client network", "451", "restart"],
      ["permanent error"]),  # ruling R34: no self-inflicted outcome
     ("checks.pool.per_network", ["client network", "pool.threads", "451", "restart"],
-     ["none", "without evidence", "SPF"]),  # SPF has its own lane (ruling R34)
+     ["none", "without evidence", "SPF", "regular-expression"]),  # SPF has its own lane (R34),
+    # the regex searches worker processes (R39)
     ("checks.spf.threads", ["SPF", "never", "restart"], []),
     ("checks.spf.queue", ["SPF", "restart"], []),
     ("checks.spf.per_network", ["client network", "SPF", "restart"], []),
-    ("checks.admission.ipv6_prefix", ["IPv6", "SPF", "DKIM", "one share"], []),
+    ("checks.admission.ipv6_prefix", ["IPv6", "SPF", "DKIM", "regex", "one share"], []),
+    ("checks.regex.processes", ["worker processes", "regular-expression", "restart"], []),
+    ("checks.regex.per_network", ["client network", "451", "restart"], []),
+    ("pool.queue", ["DKIM", "regex worker process"], []),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

@@ -27,6 +27,7 @@ from asspng.checks.engine import CheckEngine
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.penalty_box import PenaltyBox
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.registry import default_checks
 from asspng.net import looplag
 from asspng.checks.services import CheckServices, listener_addresses
@@ -50,6 +51,7 @@ from asspng.state.memory_store import MemoryStore
 from asspng.tls.store import CertificateStore
 from tests.support.certs import make_cert
 from tests.support.dkim_workers import thread_pool
+from tests.support.regex_workers import thread_pool as regex_thread_pool
 from tests.support.fake_dns import FakeDns
 from tests.support.smtp_client import SmtpDialog, client_tls_context, smtp_dialog
 
@@ -288,7 +290,9 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     Without ``services`` the checks get ``dns`` (default: a ``FakeDns`` without records, so
     every name is NXDOMAIN), which also answers pyspf and the DKIM key lookups, a check pool
     of ``pool.threads`` and ``pool.queue``, the SPF lane at its ``checks.spf.*`` sizes,
-    ``dkim`` or a DKIM pool of two thread workers, the system's public suffix list, the
+    ``dkim`` or a DKIM pool of two thread workers, a regex pool of two thread workers
+    (``tests.support.regex_workers``) that compiled the regex files at its start, as the
+    service's workers do, the system's public suffix list, the
     ``domains`` and the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health
     events to ``Proxy.health``. A fresh loop-lag monitor runs on the test's loop, as the
     service's does (ruling R36).
@@ -301,6 +305,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     logs: list[DebugLog] = []
     pools: list[CheckPool] = []
     dkim_pools: list[DkimPool] = []
+    regex_pools: list[RegexPool] = []
 
     async def start(
         fake_backend: Backend,
@@ -362,8 +367,14 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
                 per_network=cast(int, snap.system["checks.dkim.per_network"]),
                 on_overflow=lambda: health.record("dkim_pool_overflow"))
             dkim_pools.append(dkim)
+            regex_pool = regex_thread_pool(
+                2, cast(int, snap.system["pool.queue"]), library=snap.regex,
+                per_network=cast(int, snap.system["checks.regex.per_network"]),
+                on_overflow=lambda: health.record("regex_pool_overflow"))
+            regex_pools.append(regex_pool)
             services = CheckServices(
-                dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim, psl=public_suffixes(),
+                dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim, regex_pool=regex_pool,
+                psl=public_suffixes(),
                 domains=domains,
                 hostname=str(snap.system["hostname"]),
                 listener_addresses=listener_addresses(snap.listeners),
@@ -453,6 +464,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
             pool.close()
         for dkim_pool in dkim_pools:
             dkim_pool.close()
+        for regex_pool in regex_pools:
+            regex_pool.close()
         await lag.stop()
 
 

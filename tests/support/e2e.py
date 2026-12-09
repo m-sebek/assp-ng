@@ -191,6 +191,7 @@ async def env(tmp_path: Path, redis_server: RedisServer, db_template: Path
         "timeouts.ptr": 1,
         "timeouts.shutdown": 1,
         "checks.dkim.processes": 1,
+        "checks.regex.processes": 1,
     }
     listener: dict[str, object] = {
         "name": "inbound", "kind": "smtp", "port": 0, "ipv4": True, "ipv6": False,

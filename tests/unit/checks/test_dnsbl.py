@@ -29,6 +29,7 @@ from asspng.checks.dnsbl import (
 from asspng.checks.droplist import DropList
 from asspng.checks.lookups import Lookups
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.regexfile import RegexLibrary
 from asspng.checks.services import CheckServices
 from asspng.domains.index import DomainIndex
@@ -65,7 +66,7 @@ class DnsblEnv(Env):
         self.ctx.lookups = Lookups()
         self.ctx.services = CheckServices(
             dns=dns, pool=cast(CheckPool, None), spf_pool=cast(CheckPool, None),
-            dkim=cast(DkimPool, None),
+            dkim=cast(DkimPool, None), regex_pool=cast(RegexPool, None),
             psl=None,  # type: ignore[arg-type]
             domains=lambda: DomainIndex([]), hostname="mx.proxy.test",
             listener_addresses=frozenset(), alert=lambda e, m: self.alerts.append((e, m)),

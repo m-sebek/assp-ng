@@ -31,6 +31,7 @@ from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList, StaleWatch, droplist_path
 from asspng.checks.limits import AuthLimitsCheck
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.services import CheckServices
 from asspng.config.errors import ConfigError
 from asspng.config.loader import load_config
@@ -106,7 +107,7 @@ class Application:
 
     ``backend_factory``, ``resolver`` and ``dns`` replace the SMTP backend, the PTR resolver and
     the checks' DNS resolver (tests: no test may query real DNS; the DKIM key lookups use it
-    too, the DKIM worker processes do no DNS).
+    too, the DKIM and regex worker processes do no DNS).
     ``clock`` returns wall-clock seconds.
     """
 
@@ -126,6 +127,7 @@ class Application:
     _pool: CheckPool
     _spf_pool: CheckPool
     _dkim: DkimPool
+    _regex: RegexPool
     _psl: PublicSuffixList
     _droplist: DropList
     _droplist_stale: StaleWatch
@@ -347,8 +349,9 @@ class Application:
 
     def _build_check_support(self, config: ConfigSnapshot) -> None:
         """What every configuration's check services share: the DNS resolver of the checks,
-        the check thread pool, the SPF thread pool and the DKIM worker processes (closed on
-        shutdown) and the public suffix list."""
+        the check thread pool, the SPF thread pool, the DKIM worker processes and the regex
+        worker processes (closed on shutdown; the regex workers compile the configuration's
+        rule files at once) and the public suffix list."""
         self._dns = self._dns_override or AsyncDns(config_seconds(config, "timeouts.dns"))
         health = self._health
         self._pool = CheckPool(config_int(config, "pool.threads"),
@@ -368,6 +371,12 @@ class Application:
                               on_overflow=lambda: health.record("dkim_pool_overflow"))
         self._stack.callback(self._dkim.close)
         self._dkim.start()
+        self._regex = RegexPool(config_int(config, "checks.regex.processes"),
+                                config_int(config, "pool.queue"),
+                                per_network=config_int(config, "checks.regex.per_network"),
+                                on_overflow=lambda: health.record("regex_pool_overflow"))
+        self._stack.callback(self._regex.close)
+        self._regex.start(config.regex)
         self._psl = PublicSuffixList.load()
         self._droplist = _load_droplist(droplist_path(config))
         self._droplist_stale = StaleWatch(self._alerts.send, self._clock)
@@ -377,7 +386,7 @@ class Application:
         """The check services of ``config`` (built for each runtime)."""
         return build_services(config, dns=self._dns, pool=self._pool,
                               spf_pool=self._spf_pool, dkim=self._dkim,
-                              psl=self._psl,
+                              regex_pool=self._regex, psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
                               health=self._health.record, droplist=self._droplist,
                               dnsbl_alerts=self._dnsbl_alerts, ptr=self._resolver)

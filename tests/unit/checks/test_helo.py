@@ -13,6 +13,7 @@ from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.droplist import DropList
 from asspng.checks.helo import HeloForgedCheck, HeloFormatCheck
 from asspng.checks.pool import CheckPool
+from asspng.checks.regex_pool import RegexPool
 from asspng.checks.regexfile import RegexFile, RegexLibrary
 from asspng.checks.services import CheckServices
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -30,7 +31,7 @@ def make_helo_env(etc_dir: Path, clock: FakeClock, helo: str | None) -> Env:
     index = DomainIndex([DomainEntry("example.com", True), DomainEntry("other.test", False)])
     env.ctx.services = CheckServices(
         dns=FakeDns(), pool=cast(CheckPool, None), spf_pool=cast(CheckPool, None),
-        dkim=cast(DkimPool, None),
+        dkim=cast(DkimPool, None), regex_pool=cast(RegexPool, None),
         psl=cast(PublicSuffixList, None),
         domains=lambda: index, hostname="mx.proxy.test",
         listener_addresses=frozenset({parse_ip("198.51.100.5")}),
