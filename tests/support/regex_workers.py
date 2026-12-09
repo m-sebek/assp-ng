@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import multiprocessing
 import os
+import pickle
 import socket
 import threading
 import time
@@ -84,12 +85,17 @@ class ThreadWorker:
         self._killed = False
         self._stopping = threading.Lock()
         self._stopped = False
-        real_send = self.conn.send
+        real_send, real_send_bytes = self.conn.send, self.conn.send_bytes
 
         def send(message: Any) -> None:
             self.sent.append(str(message[0]))
             real_send(message)
+
+        def send_bytes(data: Any, offset: int = 0, size: int | None = None) -> None:
+            self.sent.append(str(pickle.loads(bytes(data))[0]))  # a pickled message
+            real_send_bytes(data, offset, size)
         self.conn.send = send  # type: ignore[method-assign]
+        self.conn.send_bytes = send_bytes  # type: ignore[method-assign]
         self._thread = threading.Thread(target=self._run, name="regex-test-worker",
                                         daemon=True)
         self._thread.start()

@@ -7,12 +7,14 @@ waits to re-take the GIL (in a thread of the proxy each of 731 rules did, for se
 The pool sends pickled messages:
 
 - ``("load", version, sources)``: the rule sources of a ``RegexLibrary`` (``sources()``),
-  sent only when the worker does not hold that version; the worker compiles them
-  (``RegexLibrary.from_sources``) and keeps the last ``CACHED_VERSIONS`` versions.
+  sent only when the worker does not hold that version, with a job or alone (at the start,
+  after a reload); the worker compiles them (``RegexLibrary.from_sources``), keeps the last
+  ``CACHED_VERSIONS`` versions and answers ``L <version>``.
 - ``("job", version, plan, timeout_s, max_hits, deadline)``: search each ``(file name,
   texts)`` of ``plan`` in order, each file with one deadline of ``timeout_s`` from its start
   over all its texts, and none past ``deadline`` (a ``time.monotonic`` value of the proxy;
-  the clock is system-wide).
+  the clock is system-wide). A job whose deadline has passed when the worker gets to it (it
+  was compiling) is skipped: ``K``, and the worker is ready for the next one.
 - ``("stop",)``, or the pipe's end, ends the worker.
 
 The worker reports each step at once as an ASCII line written straight to the pipe, so what
@@ -24,7 +26,7 @@ driver thread reads all pending lines in one read:
 - ``H <index> <line>`` a rule hit in that file, the first time in any of its texts;
 - ``F <index> <timed out 0|1> <timeout line or 0> <cut 0|1>`` the file ended (cut: the job's
   deadline ended it before its own deadline);
-- ``D`` the job is done.
+- ``D`` the job is done; ``K`` the job was skipped, its deadline had passed.
 
 Before each rule the worker writes the rule's line number into ``line``, memory it shares
 with the pool, so the pool can tell which rule a worker killed in a search was on.
@@ -136,10 +138,14 @@ def serve(conn: Connection, line: SharedLine | None = None, *, concurrent: bool 
                 cache.move_to_end(str(version))
                 while len(cache) > CACHED_VERSIONS:
                     cache.popitem(last=False)
+                emit(f"L {version}")
             elif message[0] == "job":
                 _, version, plan, timeout_s, max_hits, deadline = message
                 library = cache[str(version)]  # the pool sends what the worker lacks
                 cache.move_to_end(str(version))
+                if time.monotonic() >= float(deadline):
+                    emit("K")  # it waited for a compile: "no worker in time"
+                    continue
                 run_job(library, plan, float(timeout_s), int(max_hits), float(deadline),
                         emit, shared, concurrent)
             else:

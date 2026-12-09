@@ -16,10 +16,13 @@ time left, depends on the content: its matches so far count.
 
 The job's deadline is hard: a worker still searching then (python3-regex counts its timeout
 in CPU time, so a worker starved of CPU overruns) is killed, and the job is what the worker
-reported by then, cut at the deadline. When the wait for the job ends first (the proxy's own
-driver thread was late), the job is read as it was reported by then, the same way. The wait
-is lateness-aware (ruling R36): a job read after a LATE wait, or a file cut while the job's
-window held an event-loop stall, is not evaluated.
+reported by then, cut at the deadline. When the wait for the job ends first, the job is read
+the same way if its driver thread had read the worker's reports to their end (it was
+replacing a killed worker), and is not evaluated if not (review M2: the proxy's own driver
+was late). A worker that is still compiling the rules is not killed for a job's deadline
+(ruling R39b): the job is "no worker in time". The wait is lateness-aware (ruling R36): a job
+read after a LATE wait, or a file cut while the job's window held an event-loop stall, is not
+evaluated.
 """
 from __future__ import annotations
 
@@ -93,6 +96,9 @@ class _RegexCheck:
         if job.began is None:
             raise Unevaluated("the regex job got no worker in time", "content")
         if job.waited_out:
+            if not job.complete:  # review M2: our driver thread had not read the reports
+                note_late(ctx.txn, services, self.name)
+                raise Unevaluated("the regex job's reports were read late", "content")
             if late(ticket.submitted, wait_end):  # ruling R36: our lateness, not the content
                 note_late(ctx.txn, services, self.name)
                 raise Unevaluated("the wait for the regex job ended late", "content")

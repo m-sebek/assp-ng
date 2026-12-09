@@ -248,6 +248,12 @@ class Application:
                 self._reload_failed([f"unexpected {type(exc).__name__}"])
                 return False
             self._runtime = runtime
+            # ruling R39b: the regex workers compile changed rule files now, not at a job
+            try:
+                await asyncio.to_thread(self._regex.prime, new.regex)
+            except Exception as exc:  # the jobs load them then
+                _log.warning("the regex workers did not get the new rules: %s",
+                             type(exc).__name__)
         for change, note in config_changes(old, loaded):
             if note:
                 _log.warning("%s: %s", change, note)

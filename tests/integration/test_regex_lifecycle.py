@@ -58,4 +58,7 @@ async def test_a_reload_gives_the_workers_the_new_rules(env: Env) -> None:
     (env.etc / "regex" / "black.txt").write_text("# edited\ncasino\nviagra=>2\n",
                                                  encoding="utf-8")
     assert await app.reload() is True
+    # ruling R39b: the idle workers got the new rules at the reload, before any job
+    pool, version = app._runtime.services.regex_pool, app._runtime.services.regex.version
+    assert all(version in held.versions for held in pool._held.values())
     assert await lines("cheap viagra at the casino") == [[2, 3]]

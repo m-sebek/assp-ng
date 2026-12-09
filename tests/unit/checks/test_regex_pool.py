@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import gc
+import logging
 import os
 import re
 import signal
@@ -329,6 +330,175 @@ async def test_a_networks_next_job_waits_behind_its_own_not_others() -> None:
         await first
     finally:
         release.set()
+        pool.close()
+
+
+# --- fix round 1 (r39-review.md): compiles, completeness, the driver's own failures -----
+
+
+def slow_compiling(compile_s: float) -> RegexLibrary:
+    """A library whose compile in a thread worker takes ``compile_s``; its rule on line 1
+    hits "x" (as a real rule would once compiled)."""
+    [rule] = library(black="x\n").get("black").rules
+    return RegexLibrary({"black": RegexFile("black", (
+        rule, fake_rule(CompilesSlowly(compile_s), 2)))})
+
+
+async def test_a_compile_longer_than_the_jobs_window_does_not_lock_the_slot() -> None:
+    """Review I1 (probe ``livelock.py``): a library whose compile took longer than a job's
+    window was never compiled under load: each job's deadline killed the compiling worker,
+    its successor compiled again and the next job killed it too, so every regex job was "no
+    worker in time" (451) as long as jobs came. A compiling worker is never killed for a
+    job's deadline (ruling R39b): once its compile is done, jobs begin again."""
+    lib = slow_compiling(1.2)
+    pool = thread_pool(1, 8, library=lib)
+    try:
+        first = worker_of(pool)
+        began = never = failed = 0
+        started = time.monotonic()
+
+        async def client() -> None:
+            nonlocal began, never, failed
+            while time.monotonic() - started < 3.0:
+                job = await search(pool, lib, [("black", ("x",))], budget_s=1.0)
+                if job.failure:
+                    failed += 1
+                elif job.began is None:
+                    never += 1
+                else:
+                    began += 1
+        await asyncio.gather(client(), client())
+        assert failed == 0 and never >= 1 and began >= 2, (began, never, failed)
+        assert worker_of(pool) is first  # compiled once, never killed
+    finally:
+        pool.close()
+
+
+async def test_a_job_whose_deadline_passed_while_its_worker_compiled_never_began() -> None:
+    """The job is "no worker in time"; the worker skips it once compiled, survives, and the
+    next job finds it ready."""
+    lib = slow_compiling(0.6)
+    pool = thread_pool(1, 2)
+    try:
+        first = worker_of(pool)
+        job = await search(pool, lib, [("black", ("x",))], budget_s=0.4)
+        assert job.began is None and job.failure is None
+        started = time.monotonic()
+        job = await search(pool, lib, [("black", ("x",))], budget_s=2.0)
+        assert lines(job) == [[1]] and job.began is not None
+        assert time.monotonic() - started < 0.5  # it waited for the compile only
+        assert worker_of(pool) is first and first.sent == ["load", "job", "job"]
+    finally:
+        pool.close()
+
+
+async def test_a_worker_that_never_finishes_its_compile_is_replaced(
+        caplog: pytest.LogCaptureFixture) -> None:
+    """A compile past the pool's compile bound (10 s; 0.5 s here) cannot hold a slot for
+    ever: the worker is replaced and the failure logged."""
+    lib = slow_compiling(3.0)
+    pool = RegexPool(1, 2, worker=ThreadWorker, compile_limit_s=0.5)
+    pool.start()
+    try:
+        first = worker_of(pool)
+        with caplog.at_level(logging.WARNING, logger="asspng.checks"):
+            job = await search(pool, lib, [("black", ("x",))], budget_s=0.3)
+            assert job.began is None
+            await wait_until(lambda: worker_of(pool) is not first, 3.0)
+        assert any("did not compile the rules within 0.5 s" in m for m in caplog.messages)
+    finally:
+        pool.close()
+
+
+async def test_a_reload_gives_idle_workers_the_new_rules_at_once() -> None:
+    """Ruling R39b: at a reload with changed rules every idle worker gets the new version
+    at once (a load without a job), a busy one right after its job, so the first job after
+    a reload does not pay the compile."""
+    release = threading.Event()
+    old, new = library(black="foo\n"), library(black="bar\n")
+    pool = thread_pool(2, 4, library=old)
+    try:
+        busy_job = asyncio.ensure_future(search(pool, RegexLibrary({"black": RegexFile(
+            "black", (fake_rule(Blocks(release), 1),))}), [("black", ("x",))], budget_s=5.0))
+        await asyncio.sleep(0.1)
+        idle, busy = sorted((worker_of(pool, n) for n in (0, 1)), key=lambda w: len(w.sent))
+        assert (idle.sent, busy.sent) == (["load"], ["load", "load", "job"])
+        await asyncio.to_thread(pool.prime, new)
+        assert idle.sent == ["load", "load"]  # at once
+        assert busy.sent == ["load", "load", "job"]  # its slot is busy
+        release.set()
+        await busy_job
+        assert busy.sent == ["load", "load", "job", "load"]  # right after its job
+        for _ in range(2):
+            assert lines(await search(pool, new, [("black", ("bar",))])) == [[1]]
+        assert idle.sent[2:] + busy.sent[4:] == ["job", "job"]  # no load: both hold it
+    finally:
+        release.set()
+        pool.close()
+
+
+async def test_a_job_read_before_its_reports_ended_is_not_complete(threads: RegexPool) -> None:
+    """Review M2: the driver marks the report stream complete when it has read all of it;
+    a job read when the wait ended first, with reports still unread, is not complete."""
+    release = threading.Event()
+    lib = RegexLibrary({"black": RegexFile("black", (
+        *library(black="x\n").get("black").rules, fake_rule(Blocks(release), 2)))})
+    try:
+        job = await threads.search(lib, [("black", ("x",))], timeout_s=5.0, max_hits=3,
+                                   deadline=time.monotonic() + 2.0, wait_s=0.3)
+        assert job.waited_out and not job.complete
+    finally:
+        release.set()
+    done = await search(threads, library(black="x\n"), [("black", ("x",))])
+    assert done.complete and not done.waited_out
+
+
+async def test_an_unexpected_error_in_the_driver_fails_the_job(
+        threads: RegexPool, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review M4: an exception in the driver (a thread that cannot start, a bug) fails the
+    job (not evaluated); it never escapes to the check, whose engine reads an exception as
+    "no hit"."""
+    import asspng.checks.regex_pool as regex_pool
+
+    def broken(self: object, line: object) -> None:
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(regex_pool._Progress, "watch", broken)
+    job = await search(threads, library(black="x\n"), [("black", ("x",))])
+    assert job.failure is not None and job.began is None
+
+
+async def test_a_closed_pipe_is_never_read_through_a_reused_descriptor() -> None:
+    """Review M5: the driver read a raw descriptor taken once; when ``close()`` closed the
+    pipe under it and the descriptor number was reused, the driver read another file's data
+    (here a forged end of the job). It reads through the Connection now: a closed pipe fails
+    the job."""
+    import socket
+    first, second = threading.Event(), threading.Event()
+    lib = RegexLibrary({
+        "black": RegexFile("black", (fake_rule(Blocks(first), 1),)),
+        "bomb": RegexFile("bomb", (fake_rule(Blocks(second), 1),))})
+    pool = thread_pool(1, 2)
+    foreign = socket.socketpair()
+    fd = -1
+    try:
+        worker = worker_of(pool)
+        job = asyncio.ensure_future(search(pool, lib, [("black", ("x",)), ("bomb", ("x",))],
+                                           budget_s=3.0))
+        await asyncio.sleep(0.2)  # the driver waits for file 0's end
+        fd = worker.conn.fileno()
+        worker.conn.close()  # as close() at shutdown does
+        os.dup2(foreign[0].fileno(), fd)  # another file gets the descriptor number
+        foreign[1].sendall(b"S 1 1e12\nF 1 0 0 0\nD\n")
+        first.set()  # file 0 ends: the worker writes F 0 and S 1 on its own pipe
+        found = await job
+        assert found.failure is not None, found
+    finally:
+        first.set()
+        second.set()
+        if fd >= 0:
+            os.close(fd)
+        foreign[0].close()
+        foreign[1].close()
         pool.close()
 
 

@@ -28,7 +28,7 @@ from asspng.checks.regexfile import RegexFile, RegexLibrary, Rule
 from asspng.checks.registry import default_checks
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
-from tests.support.regex_workers import fake_rule, process_pool, thread_pool
+from tests.support.regex_workers import ThreadWorker, fake_rule, process_pool, thread_pool
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
 
 SLOW = "(a|aa)+$"  # exponential on a run of "a" that does not end the text
@@ -606,6 +606,37 @@ async def test_a_worker_that_fails_leaves_the_check_not_evaluated(
             await check
     finally:
         release.set()
+
+
+class Unkillable(ThreadWorker):
+    """A thread worker the driver's kill does not end: the driver thread then cannot read
+    the job's reports to their end, as a driver late for the GIL cannot."""
+
+    def kill(self) -> None:
+        pass
+
+
+async def test_a_job_whose_reports_the_driver_did_not_read_in_time_is_not_evaluated(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Review M2: when the wait for the job ended before the proxy's driver thread had read
+    the worker's reports to their end, the job was judged on what the driver had read, as
+    content (here a hit). An incomplete report stream is the proxy's own lateness: not
+    evaluated, noted late (ruling R36)."""
+    release = threading.Event()
+    pool = RegexPool(1, 2, worker=Unkillable)
+    pool.start()
+    [hit] = library(black="x\n").get("black").rules
+    regex = RegexLibrary({"black": RegexFile("black", (hit, fake_rule(Blocks(release), 2)))})
+    e = env(etc_dir, fake_clock, pool, regex, policy={"checks.regex_black.timeout_ms": 400},
+            **{"regex.search_timeout_ms": 1500})
+    message(e, body="x")
+    try:
+        with pytest.raises(Unevaluated, match="late"):
+            await RegexBlackCheck().run(e.ctx, Phase.BODY)
+        assert e.txn.log.get("late") == "regex_black"
+    finally:
+        release.set()
+        pool.close()
 
 
 def _python_busy(stop: threading.Event) -> None:
