@@ -406,8 +406,13 @@ class RegexPool(WorkerPool):
             if now >= limit:
                 stuck = compiling and now >= held.ready_by + KILL_GRACE_S
                 held.worker.kill()
-                if self._drain(stream):
-                    progress.finish()
+                try:
+                    if self._drain(stream):
+                        progress.finish()
+                except (OSError, EOFError):
+                    # a worker killed with our messages unread (it was compiling) resets the
+                    # pipe: nothing more to read, and the reports not read stay unread (late)
+                    pass
                 return "stuck" if stuck else "killed"
             read = stream.read(limit - now)
             if read == _ENDED:

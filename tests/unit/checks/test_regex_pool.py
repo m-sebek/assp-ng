@@ -790,3 +790,24 @@ async def test_eight_jobs_at_once_do_not_stall_the_event_loop() -> None:
     # measured: at most about 1 ms (one 35 ms outlier in 30 runs of the whole module, the
     # host's or the collector's); the threads' GIL hand-off made it 58 ms
     assert lags[int(len(lags) * 0.99)] < scaled(0.01) and lags[-1] < scaled(0.05), lags[-5:]
+
+
+async def test_a_worker_process_past_its_compile_bound_is_logged_as_such(
+        caplog: pytest.LogCaptureFixture) -> None:
+    """Re-check of fix round 1 (R2): a real worker killed at the compile bound had not read
+    the job sent to it, so the pipe was reset, and the log said "failed
+    (ConnectionResetError)" instead of the line the installation guide names."""
+    big = library(black="\n".join(f"w{n}q" for n in range(30000)) + "\n")
+    pool = process_pool(1, 2, compile_limit_s=0.3)
+    try:
+        [pid] = pool.pids()
+        with caplog.at_level(logging.INFO, logger="asspng.checks"):
+            job = await search(pool, big, [("black", ("w1q",))], budget_s=0.2)
+            assert job.began is None
+            await wait_until(lambda: not alive(pid), 5.0)
+            await wait_until(lambda: any("regex worker" in m for m in caplog.messages), 5.0)
+        assert any("did not compile the rules within 0.3 s" in m for m in caplog.messages), \
+            caplog.messages
+        assert not any("ConnectionResetError" in m for m in caplog.messages)
+    finally:
+        pool.close()
