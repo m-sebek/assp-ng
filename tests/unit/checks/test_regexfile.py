@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
 from asspng.checks.regexfile import REGEX_FILES, RegexFile, RegexLibrary, Rule, SearchProgress
+from tests.support.timing import scaled
 
 
 def parse(text: str) -> RegexFile:
@@ -122,3 +124,88 @@ def test_search_reports_its_progress() -> None:
     hits = rf.search("aaaaab", timeout_s=1, max_hits=5, progress=progress)
     assert [rule.line for rule in progress.rules] == [rule.line for rule in hits.rules] == [1, 3]
     assert progress.line == 3
+
+
+def test_an_in_process_search_releases_the_gil_for_a_slow_rule() -> None:
+    """The searches left in the proxy process (the short texts on the event loop, the test
+    workers) release the GIL for each rule (``concurrent=True``, the default), so a slow
+    rule keeps another thread waiting a few milliseconds at most, not the file's 250 ms.
+    (Re-taking the GIL after each rule is what made a whole file slow in a thread while
+    another one ran Python code; ruling R39 moved the content searches to worker
+    processes, which search with ``concurrent=False``.)"""
+    rf, errors = RegexFile.parse("black", "(a|aa)+$\n")
+    assert not errors
+    gaps: list[float] = []
+    stop = threading.Event()
+
+    def ticker() -> None:
+        last = time.monotonic()
+        while not stop.is_set():
+            time.sleep(0.001)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    thread = threading.Thread(target=ticker)
+    thread.start()
+    try:
+        time.sleep(0.02)
+        found = rf.search("a" * 40 + "b", timeout_s=0.25, max_hits=1)
+    finally:
+        stop.set()
+        thread.join()
+    assert found.timed_out
+    assert max(gaps) < scaled(0.05), max(gaps)
+
+
+def test_a_search_without_the_gil_release_finds_the_same() -> None:
+    """A regex worker searches with ``concurrent=False``: the same rules, deadline and
+    progress."""
+    rf = parse("aaaaab\nzzz\nab\n^(a|aa)+$\n")
+    for concurrent in (True, False):
+        progress = SearchProgress()
+        hits = rf.search("aaaaab", timeout_s=1, max_hits=5, progress=progress,
+                         concurrent=concurrent)
+        assert [r.line for r in hits.rules] == [1, 3] and progress.line == 4
+        slow = rf.search("a" * 40 + "!", timeout_s=0.05, max_hits=5, concurrent=concurrent)
+        assert slow.timed_out and slow.timeout_line == 4
+
+
+def library_of(**files: str) -> RegexLibrary:
+    return RegexLibrary({name: RegexFile.parse(name, text)[0] for name, text in files.items()})
+
+
+def test_a_library_version_follows_its_rules() -> None:
+    """Ruling R39: a worker compiles a library version once; the version is a hash of the
+    rule sources, weights and line numbers, so loading the same files again keeps it."""
+    base = library_of(black="viagra\ncasino=>2\n", bomb="x\n")
+    assert library_of(black="viagra\ncasino=>2\n", bomb="x\n").version == base.version
+    assert library_of(bomb="x\n", black="viagra\ncasino=>2\n").version == base.version
+    for changed in (library_of(black="viagra\ncasino=>2.5\n", bomb="x\n"),
+                    library_of(black="viagra\ncasinos=>2\n", bomb="x\n"),
+                    library_of(black="# moved\nviagra\ncasino=>2\n", bomb="x\n"),
+                    library_of(black="viagra\ncasino=>2\n", bomb="x\n", sender="y\n"),
+                    library_of(black="viagra\n", bomb="casino=>2\nx\n")):
+        assert changed.version != base.version
+    assert len(base.version) == 64
+
+
+def test_a_library_compiled_from_its_sources_searches_alike() -> None:
+    """The sources a worker gets compile with the same flags (case-insensitive, ``.``
+    matching a newline) and the same rule lines and weights; a source that does not compile
+    is skipped as ``parse`` skips a bad line."""
+    base = library_of(black="# c\nViagra\nfoo.bar=>2\n\nx=>-0.5\n", charsets="^koi8-r$\n")
+    copy = RegexLibrary.from_sources(base.sources())
+    assert copy.version == base.version
+    assert base.sources() == (
+        ("black", ((2, "Viagra", 1.0), (3, "foo.bar", 2.0), (5, "x", -0.5))),
+        ("charsets", ((1, "^koi8-r$", 1.0),)))
+    for text in ("VIAGRA", "foo\nbar x", "nothing"):
+        assert ([r.line for r in copy.get("black").search(text, timeout_s=1, max_hits=5).rules]
+                == [r.line for r in base.get("black").search(text, timeout_s=1, max_hits=5)
+                    .rules])
+    assert copy.get("black").rule_at(3).weight == 2.0
+    with pytest.raises(KeyError):
+        copy.get("black").rule_at(1)
+    broken = RegexLibrary.from_sources((("black", ((1, "ok", 1.0), (2, "(unclosed", 1.0))),))
+    assert [rule.line for rule in broken.get("black").rules] == [1]
