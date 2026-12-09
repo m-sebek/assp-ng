@@ -509,16 +509,25 @@ network lists, reloaded with the configuration):
 - **Body text** means the decoded `text/*` parts (quoted-printable and base64, HTML as is) up to
   `regex.max_body_bytes` (64 KiB) in total.
 - **Matching uses `python3-regex` with a timeout** (`regex.search_timeout_ms`, 250 ms per
-  file and message, run in the check thread pool). A timeout stops that file's search, is logged
-  with the file and line number, and counts the hits found so far. python3-regex counts its
-  timeout in the process's CPU time, so on a host loaded by other processes a cut search
-  returns late, without a bound (0.2-0.5 s measured with two CPU-bound processes per CPU),
-  after the check stopped waiting for its job. A job whose function ran is then read as if it
-  had returned when the wait ended: the hits found by then count, the file it was in and every
-  later file are cut, and the R34 rules below decide, judged from when its function began
-  (`regex_overrun` in health). A job whose function never ran is "no thread in time". The wait
-  is lateness-aware (5.2 below): an overrun after a stalled event loop, or a file cut while
-  the job's window held a stall, is not evaluated.
+  file and message), in the regex worker processes (5.2, ruling R39), never in the proxy's
+  threads: there each rule gave up the GIL for its search and waited for the interpreter's
+  switch interval to take it back while another thread ran Python code, so the shipped
+  `bomb.txt` (731 rules) over 64 KiB took 14.6 s instead of 35 ms and its deadline cut it
+  after about 20 rules. A worker has no other thread and searches with `concurrent=False`.
+  Each check sends one job with all its files; a file's deadline is checked on the wall clock
+  before each rule and given to python3-regex as the rule's timeout. A timeout stops that
+  file's search, is logged with the file and line number, and counts the hits found so far.
+  The job's deadline (two margins before the check's budget) ends a file too (the worker
+  stops itself), and it is hard: python3-regex counts its timeout in the process's CPU time,
+  so a worker starved of CPU overruns it, and a worker still searching at the job's deadline
+  is killed and replaced. What it reported by then counts: the file it was in (logged with
+  the rule it was on) and every later file are cut, and the R34 rules below decide. A job
+  whose search never began before its deadline (no worker in time, a worker still compiling
+  the rules) is "no worker in time"; a job whose worker died otherwise is not evaluated. The
+  wait is lateness-aware (5.2 below): a job read after a LATE wait, or a file cut while the
+  job's window held a stall, is not evaluated. The searches over short texts on the event loop
+  (HELO and PTR names, `same-subject-skip.txt`, each within 50 ms) stay in the proxy
+  process.
 - **Shipped content:** v1's default files, converted from Perl to Python regex syntax. A pattern
   that cannot be converted faithfully is dropped and listed in the conversion notes. The files
   are installed only if absent, so the admin's edits survive upgrades.
@@ -588,10 +597,10 @@ transaction ended, the session closed) is cancelled. The core's resolver setting
 apply. For a relay connection (5.4) the IP-based lookups start once the originating address is
 known, at end of DATA.
 
-### 5.2 Check thread pool, SPF lane and DKIM worker processes
+### 5.2 Check thread pool, SPF lane, DKIM and regex worker processes
 
-The message parse and the regex searches are synchronous. They run in one dedicated
-`ThreadPoolExecutor` with `pool.threads` threads; at most `pool.queue` jobs wait. pyspf is
+The message parse is synchronous. It runs in one dedicated `ThreadPoolExecutor` with
+`pool.threads` threads; at most `pool.queue` jobs wait. pyspf is
 synchronous too and waits for DNS in its thread, so it runs in a pool of its own, the **SPF
 lane** (ruling R34, review B2: hanging SPF of four networks filled the shared pool and starved
 a fifth network's parse): `checks.spf.threads` (32) threads, `checks.spf.queue` (256) waiting
@@ -622,8 +631,43 @@ Memory: each busy worker holds one message (up to `max_message_size`) and a few 
 body hash pieces (96 MiB peak with a 50 MiB message, 31 MiB idle); the proxy holds one 1 MiB
 chunk per job.
 
-**Per-network admission (rulings R33, R35).** Every job of the check pool, the SPF lane and
-the DKIM pool counts for a client network: the network of the client address (IPv4 by
+The regex content searches do not run in the proxy process either (ruling R39). In a thread
+of the proxy each rule gave up the GIL for its search (`concurrent=True`) and waited for the
+interpreter's 5 ms switch interval to take it back whenever another thread ran Python code (a
+parse, pyspf, the event loop under load), which a sender with several sessions can cause: the
+shipped `bomb.txt` over 64 KiB took 11-15 s instead of 35 ms, and its 250 ms deadline left
+"quality rolex" (`bomb.txt:402`) unsearched, so the message was NEUTRAL. The searches run in
+`checks.regex.processes` worker processes (`asspng.checks.regex_pool`, default the number of
+CPUs, at most 4) from the same fork server, with the same mechanics as the DKIM workers
+(`asspng.checks.workers`): a driver thread per worker, at most `pool.queue` waiting jobs and a
+full queue not evaluated (`regex_pool_overflow`), at most `checks.regex.per_network` (1) jobs
+per client network, a hard deadline with a kill and a replacement, and a count fixed until a
+restart. A worker has no other thread and searches with `concurrent=False`. Each check sends
+one job: its plan (file names in order) and texts (the header, the decoded subject, the body
+text up to `regex.max_body_bytes`, the senders, the charsets: at most a few hundred KiB,
+pickled in the driver thread). A regex library has a version, a hash of its rule sources,
+weights and line numbers, so loading unchanged files again keeps it; the driver sends a
+worker the rule sources (never compiled patterns) only when the worker does not hold the
+job's version, the worker compiles them with the flags and the bad-line handling of the
+loader (about 0.13 s for the shipped files) and keeps the last two versions (a reload's old
+and new rules: sessions keep the configuration they began with). The application has every
+worker compile the configuration's files when it starts; after a reload that changed a rule
+file, each worker compiles the new files at its first job, which counts as part of that
+job's wait (review N1). The worker writes each step straight to the pipe as it happens (the
+search began, a file began with its deadline, a hit, a file ended, the job is done) and the
+rule line it is on into memory it shares with the driver, so a worker killed at the deadline
+leaves what it found and where it was. Results equal those of the in-process search for any
+input (a property test over the shipped files). Measured (R39 report): a 64 KiB body against
+`bomb.txt` 33 ms idle and 86 ms with a Python-busy thread in the proxy (in a proxy thread:
+cut at 250 ms, or 11.2 s unbounded); regex_bomb's three files 54 ms, regex_header's short
+texts 0.4 ms per job; with eight jobs at once the event loop's longest gap was 1 ms (with a
+Python-busy thread 33-44 ms, against 10 ms for that thread alone and 49 ms with the searches
+in proxy threads). Memory: a worker is about 47 MiB RSS, most of it shared with the fork
+server; the service's cgroup is charged about 16 MiB per compiled worker, 20 MiB after large
+jobs and 27 MiB while it holds two versions.
+
+**Per-network admission (rulings R33, R35, R39).** Every job of the check pool, the SPF lane,
+the DKIM pool and the regex pool counts for a client network: the network of the client address (IPv4 by
 `network.ipv4_prefix`; IPv6 by `checks.admission.ipv6_prefix`, a /48 by default, ruling R35:
 one IPv6 allocation holds many /64s, and 64 idle sessions from 64 /64s of one /48 had held
 every SPF thread), for a relay session the message's originating address grouped the same way
@@ -631,15 +675,15 @@ every SPF thread), for a relay session the message's originating address grouped
 share one /48 shares one share; raising the prefix (at most 64) gives its /56s or /64s a share
 each. A network may hold at most `checks.pool.per_network`
 running jobs in the check pool (default a quarter of `pool.threads`, at least 1),
-`checks.spf.per_network` (default 4) in the SPF lane and `checks.dkim.per_network` (default
-1) jobs in the DKIM workers. Its further jobs wait behind its own, never in front of other
+`checks.spf.per_network` (default 4) in the SPF lane, `checks.dkim.per_network` (default
+1) jobs in the DKIM workers and `checks.regex.per_network` (default 1) in the regex workers. Its further jobs wait behind its own, never in front of other
 networks' jobs: a freed thread goes first to a network that runs nothing, then to the least
 recently served one, so another network's job waits at most for the jobs running when it
 arrives. Within a network the waiting DKIM jobs are served by message size, the smallest
 first, equal sizes in arrival order (ruling R34, review B4: a genuine forwarded message is not
 held behind its forwarder's large messages); a job that has waited half of its time goes ahead
 of every younger job of its network, so a stream of smaller ones cannot starve it; the check
-pool and the lane keep arrival order.
+pool, the lane and the regex pool keep arrival order.
 A job abandoned by its check keeps its network's share until its function returns (a hanging
 SPF evaluation holds its own network's lane share). The scheduler only decides who waits: R33's
 "self-inflicted" outcomes (SPF `none`, DKIM `permerror`, the parse's header view) are gone
@@ -653,13 +697,14 @@ and the sender retries (the choice of Postfix's `milter_default_action = tempfai
 evaluated ("unevaluated") are: DKIM and SPF as 4.5 says; the message parse that could not run
 or end in time (a full pool, no thread in time, the budget) or could not read the message,
 which makes every enabled content check that needs it (the regex checks, `same_subject`) not
-evaluated; a regex job that could not start (a full pool, no thread in time), or whose
-deadline cut a rule file after it waited for its thread or started (behind the parse it waited
-for) with less than one rule file's budget left. A regex file that reaches its own deadline
+evaluated; a regex job that could not start (a full pool, no worker in time) or whose worker
+failed, or whose deadline cut a rule file after it waited for its worker or began (behind the
+parse it waited for) with less than one rule file's budget left. A regex file that reaches its own deadline
 (`regex.search_timeout_ms`), in a job that had its time, stays as before, content-dependent,
-unless the job's window held a stall (LATE, below); so does a job whose function ran and
-whose cut search returned after the wait for it (a loaded host, 4.10): it counts what it
-found by the end of the wait, unless that wait or the job's window was LATE.
+unless the job's window held a stall (LATE, below); so does a job whose worker was killed at
+the job's deadline (a worker starved of CPU, 4.10): it counts what the worker reported, also
+when the wait for the job ended before the proxy's driver thread returned it, unless that
+wait or the job's window was LATE.
 **The proxy's lateness at the end of DATA (rulings R35-R37).** When the engine ends its wait
 for a check (its budget; a stalled event loop) or the check pool is full, the check is not
 evaluated (with its maillog field); DMARC and `local_spoof` read a missing SPF or DKIM result
@@ -682,7 +727,7 @@ where dnspython's attempt timer ends the query in the same task step as the life
 `late` lists the checks that saw a LATE answer or wait and the health counter `dns_late`
 counts them. Only an end-of-DATA check's own wait for its job turns LATE into "not
 evaluated": SPF's wait for its pyspf job, `same_subject`'s state calls, and the regex job's
-wait (an overrun after a LATE wait, or a file cut in a job window that held a stall; the
+wait (a job read after a LATE wait, or a file cut in a job window that held a stall; the
 heartbeat counts a single loop block of 50-100 ms, so `content=unevaluated` with
 `late=regex_*` can follow a short block). A LATE DNS answer
 of any other consumer (a DKIM key, `_dmarc`, the DNS lists, the sender domain, the
@@ -821,8 +866,8 @@ checks' contributions as today.
   (5.2); check hits appear in the existing reasons.
 - The debug tap (core spec 8.11) gets a `DNS` line per lookup (zone or record, result, time)
   and the existing `CHK` lines.
-- Health counters: check pool, SPF lane and DKIM pool overflows, regex timeouts, DNSBL error
-  codes, `unevaluated_<check>` per check whose result was not evaluated (5.2).
+- Health counters: check pool, SPF lane, DKIM pool and regex pool overflows, regex timeouts,
+  DNSBL error codes, `unevaluated_<check>` per check whose result was not evaluated (5.2).
 - Alerts: `dnsbl-error` (4.8), `droplist-stale` (6.2).
 
 ---
@@ -956,7 +1001,8 @@ the check is neutral.
   their hit rate on today's spam is unknown.
 - **Threads cannot be cancelled.** A stuck pyspf call keeps its SPF lane thread until its
   own time limit; the lane bound limits the damage, per-network admission keeps it within its
-  own network's lane share, and it never takes a thread of the parse or the regex jobs (5.2).
+  own network's lane share, and it never takes a thread of the parse (5.2); the regex searches
+  run in worker processes, which are killed at their job's deadline (ruling R39).
 - **Our own trouble: never a rejection; DMARC's and local_spoof's temperror tempfail
   (rulings R27, R34, R37a).** DNS trouble (ours or the sender's) never rejects legitimate
   mail. When the proxy could not evaluate a check with its own resources (threads, workers,
@@ -984,7 +1030,9 @@ the check is neutral.
   holds one share (64 sessions of one /48: 250). For the DKIM workers it is
   `checks.dkim.processes` networks (4) keeping them busy with work they can force (a valid
   signature of their own over a large body: 1.6-5.5 s per 50 MiB message with two variants),
-  for the parse and regex jobs `pool.threads / checks.pool.per_network` networks (4). A share
+  for the parse `pool.threads / checks.pool.per_network` networks (4), and for the regex
+  workers `checks.regex.processes` networks (4) whose content keeps a rule file slow (a job
+  ends at its check's budget, 1 s by default). A share
   is a hard cap, also on an idle host: a network never runs more than its share while the
   rest of the pool is free. Hosting co-tenants share one: providers assign their customers
   /64s out of shared /48s, so one rented machine can keep its /48's single DKIM job
@@ -1052,8 +1100,8 @@ the check is neutral.
   worker keeps; on a host shorter of CPU its local or aligned signature can be cut, and that
   message is tempfailed (it was `temperror`, neutral, before R34).
 - **A worker that dies on a message tempfails it on every retry.** A worker that crashes (a
-  dkimpy defect, the kernel's out-of-memory killer) leaves its job not evaluated, so the same
-  message would be tempfailed until its sender gives up. No such message is known; the memory
+  dkimpy or python3-regex defect, the kernel's out-of-memory killer) leaves its job not
+  evaluated, so the same message would be tempfailed until its sender gives up. No such message is known; the memory
   limits (installation guide) leave room for the workers' peaks.
 
 ---
@@ -1084,4 +1132,5 @@ the check is neutral.
 | Timer-decided outcomes are lateness-aware: a loop-lag monitor (50 ms heartbeat, the last 256 stalls, `loop_stall` at 250 ms); LATE (fired 100 ms after its deadline, or 100 ms of stall in its window) is the resolver status `late` and not evaluated at the end of DATA for a DKIM key of rank 0/1, any `_dmarc` lookup and every end-of-DATA check's own wait; R35's `timeouts.dns` guard removed; the author reader deduplicates raw domains before IDNA (at most ten IDNA calls per message) and normalises with IDNA 2008 (`python3-idna`); the pooled parse reads obsolete field names; `same_subject`'s state calls are bounded and a slow store is neutral (ruling R36, user 2026-11-29) | The R35 review: a stall made the resolver's own lifetime timer turn delivered answers into DNS trouble (C1: three spoof routes delivered), the IDNA codec over raw UTF-8 authors was the stall (C1(a)), IDNA 2003 read `großbank` as `grossbank` (N2), `X-Foo : bar` hid the subject and the MIME body (I1), and a slow Redis answered every message 451 (N5) |
 | Engine lateness is not evidence: an engine-level timeout or full pool, a missing SPF or DKIM result that did not positively not run, a key lookup pending at the keys budget (rank 0/1) and the worker's deadline cut are not evaluated; the on-loop author work is linear; the author reader reads obs-from, UTF-8 and (without another author) encoded words; IPv6 admission by `checks.admission.ipv6_prefix` (48); smallest-first DKIM jobs age after half their budget; `MemoryHigh=832M`; `same_subject` skips an affected transaction (ruling R35, user 2026-11-28) | The R34 review: a crafted header stalled the loop 2.5-6 s and the stall turned "unevaluated" into neutral (C1); `From :` and a raw UTF-8 IDN author hid the author (C2, I1); 64 idle sessions of one /48 tempfailed everyone (I2) |
 | A message the proxy could not check because of its own resources gets `451 4.3.0 Message could not be checked now, try again later` when a check that needs the missing evidence is in block or score mode (as Postfix's `milter_default_action = tempfail`); R33's self-inflicted outcomes are removed; SPF gets its own thread pool and a session's next transaction waits for its previous SPF job; one author reader on the event loop and DMARC for every author domain (strictest policy); a network's smallest DKIM message first; `checks.dkim.timeout_ms` 15000 (ruling R34, user 2026-11-27: tempfail what cannot be checked in time) | The R33 review: R33's SPF `none` scored better than the evaluation it replaced (B1), four networks still switched DMARC off through the shared pool (B2), the per-session rule and the self-inflicted DKIM rule rejected legitimate mail (B3, B4), a held-back parse scored as clean (B5), and a second author made a spoof's DMARC `permerror` |
-| A regex job whose function ran and that overran the wait for it counts the hits found by the end of the wait, as a job that returned then, judged by review N1 from when it began; a job whose function never ran is "no thread in time"; a LATE wait or a stall in the job's window is not evaluated (`regex_overrun` in health) | python3-regex counts its timeout in process CPU time and returns 0.2-0.5 s late (unbounded) under load from other processes; that was a 451 for content the job had in time to search (2026-12-06, user: no 451 for an overloaded regex search). Cost: on a CPU-loaded host a sender whose content makes a rule slow (shipped `bomb.txt` lines 44 and 68 on a long run of "a") keeps that file's later rules and the later files unsearched, where the 451 came before (the deadline path already did this when the late search returned just before the wait ended) |
+| A regex job whose function ran and that overran the wait for it counts the hits found by the end of the wait, as a job that returned then, judged by review N1 from when it began; a job whose function never ran is "no thread in time"; a LATE wait or a stall in the job's window is not evaluated (`regex_overrun` in health; superseded by R39: a worker still searching at the job's deadline is killed and its job is the cut it is, `regex_overrun` is gone) | python3-regex counts its timeout in process CPU time and returns 0.2-0.5 s late (unbounded) under load from other processes; that was a 451 for content the job had in time to search (2026-12-06, user: no 451 for an overloaded regex search). Cost: on a CPU-loaded host a sender whose content makes a rule slow (shipped `bomb.txt` lines 44 and 68 on a long run of "a") keeps that file's later rules and the later files unsearched, where the 451 came before (the deadline path already did this when the late search returned just before the wait ended) |
+| The regex content searches run in `checks.regex.processes` worker processes (`checks.regex.per_network` jobs per network), searching with `concurrent=False`; a regex library has a version (a hash of its rule sources, weights and line numbers), a worker gets the sources only for a version it lacks, compiles them and keeps two; the worker reports each step and hit as it happens and is killed at the job's deadline, whose job is then the cut it is (the overrun path and `regex_overrun` are gone); results, scores, reasons and the order of rules and files unchanged; the on-loop searches over short texts stay in the proxy (ruling R39, user 2026-12-06: "Regex v procesoch") | In the proxy's threads each rule re-took the GIL after its search and waited for the switch interval while another thread ran Python code: the shipped `bomb.txt` over 64 KiB took 11-15 s instead of 35 ms and a body with "quality rolex" (`bomb.txt:402`) was NEUTRAL; holding the GIL for every rule made the event loop wait up to 58 ms with eight jobs and cut throughput to 40 %, holding it adaptively cascaded (85 ms), a combined alternation per chunk of rules was 4-6 times slower. Cost: four more processes, about 16-27 MiB each charged to the service (`MemoryHigh` 960M, `MemoryMax` 1152M), a job's round trip through a driver thread (0.4 ms for short texts, a few GIL hand-offs in the proxy), a fork and a compile of the rules (about 0.13 s of CPU) for every worker killed at a deadline and at each worker's first job after a rule edit (which counts as that job's wait), and a worker that dies on a message tempfails it on every retry |

@@ -94,7 +94,10 @@ installation guide.
 
 ## 2. Open minor findings by area
 
-### DKIM and the worker pool
+### DKIM and the worker pools
+
+Since R39 the DKIM pool and the regex pool share their slots, driver threads and worker lifecycle
+(`asspng/checks/workers.py`), so the first three items below hold for both pools.
 
 - ⚠ A worker that dies at start fails silently (R31 review M2, `asspng/auth/dkim_pool.py`).
 `start()` returns once the processes are forked; workers that die at once make every job return "not
@@ -104,10 +107,11 @@ ready message that `start()` waits for, and count `dkim_worker_failed` in health
 - The interpreter hangs at exit when a worker is alive and the pool was not closed (R31 review
 M1). The workers are daemons that ignore SIGTERM and still hold the pipe, so multiprocessing's exit
 handler waits forever. Production always closes the pool, so the hang is latent; register a
-`multiprocessing.util.Finalize` in `DkimPool.__init__`.
+`multiprocessing.util.Finalize` in `WorkerPool.__init__`.
 - `DkimPool.close()` stops the workers one after another (R31 review M4): up to 8 s with four busy
-workers, on the loop, after the 30 s drain and against `TimeoutStopSec=45`. Send `stop` to all, then
-join against one shared deadline and kill the rest together.
+workers, on the loop, after the 30 s drain and against `TimeoutStopSec=45`; the regex pool's close
+adds up to 2 s per busy regex worker (R39). Send `stop` to all, then join against one shared
+deadline and kill the rest together.
 - The unit has no `KillMode=mixed` (R31 review out-of-scope 5, agreed by the implementer). Without
 it systemd would kill the fork server during the drain.
 - Test hygiene in `tests/conftest.py` (R31 review M5): the session fixture silently kills workers a
@@ -174,22 +178,12 @@ deadline expires between rules; soften the GIL wording in `regexfile.py` to "may
 and does not wrap the `OSError` in `CliError`; the `install.sh` copy loop and `_require_dir` are
 untested; the conversion table's count row for `invalid-ptr` is confusing (T10).
 
-- Regex timeouts count process CPU time (2026-12-06 review): with N pool threads in slow
-searches each file's 250 ms becomes about 250/N ms of wall time, and the searches on the event
-loop bounded by `LOOP_SEARCH_S` (HELO, PTR, `same-subject-skip`) can stall it longer than 50 ms
-on a CPU-loaded host. Optional hardening for the overrun cost (spec 11): search the small files
-first (`charsets`, `suspicious`, then `bomb`), so that one slow `bomb.txt` rule cannot keep them
-unsearched.
-
-- ⚠ Each regex rule releases and re-takes the GIL (`concurrent=True`, `regexfile.py`), so while
-another thread of the process runs pure-Python work every rule waits for the switch interval:
-shipped `bomb.txt` (731 rules) over a 64 KiB body took 10 s with one Python-busy thread instead
-of 36 ms, and with the 250 ms budget only about the first 20 rules are searched. A body with a
-hit at `bomb.txt:402` was scored NEUTRAL with one busy thread (3/3, also before the overrun
-change); a sender with several sessions can create such load (back-to-back parses, pyspf).
-Ideas: one combined alternation per file (as v1's `bombRe`) with a second pass for the line
-numbers, `concurrent=False` with a short per-rule bound, or the searches in a worker process
-(overrun review, 2026-12-06).
+- The searches left on the event loop count process CPU time (2026-12-06 review; the content
+searches were fixed by R39, section 4): the ones bounded by `LOOP_SEARCH_S` (HELO, PTR,
+`same-subject-skip`) can stall the loop longer than 50 ms on a CPU-loaded host when a rule is
+slow on their short text. Optional hardening for the cost of a job cut at its deadline (spec
+11): search the small files first (`charsets`, `suspicious`, then `bomb`), so that one slow
+`bomb.txt` rule cannot keep them unsearched (it changes the order of the files, which R39 kept).
 
 ### Message parsing
 
@@ -321,7 +315,22 @@ the fix rounds of the rulings file.
   job's window was LATE (`regex_overrun` in health; spec 4.10). Its review found and the same
   change fixed: the snapshot lost the cut of a finished file (N1 bypassed in a race), the
   overrun path was not lateness-aware, a dispatched job that never ran was judged as started.
-  The regex budget tests use a slow rule that keeps wall-clock time.
+  The regex budget tests use a slow rule that keeps wall-clock time. (R39 replaced the overrun
+  path: the job's worker is killed at the deadline and its job is the cut it is.)
+- ⚠ Each regex rule released and re-took the GIL (`concurrent=True`) in a thread of the proxy,
+  so while another thread ran Python code every rule waited for the switch interval: shipped
+  `bomb.txt` (731 rules) over 64 KiB took 10-15 s instead of 35 ms and a hit at `bomb.txt:402`
+  was NEUTRAL (overrun review, 2026-12-06) — fixed by R39 (2026-12-06, user: "Regex v
+  procesoch"): the content checks' searches run in worker processes (`checks.regex.processes`),
+  each searching with `concurrent=False`; the hit is found within the default budget with a
+  Python-busy thread in the proxy (spec 4.10, 5.2).
+- Regex timeouts counted process CPU time (2026-12-06 review): with N pool threads in slow
+  searches each file's 250 ms became about 250/N ms of wall time, and a cut search returned
+  0.2-0.5 s late on a CPU-loaded host — fixed by R39 for the content checks: each worker is a
+  process of its own with one search at a time, a file's deadline is also checked on the wall
+  clock before each rule, and a worker still searching at the job's deadline is killed (its
+  reported hits count). The overrun path and `regex_overrun` are gone. The on-loop searches
+  are still open (section 2).
 - Postfix restriction names compared case-sensitively (T27, final review M2) — fixed by Fix-wave
   item 13.
 - `_verify_reader` returned "no signatures" on a read error (T18, final review M3) — fixed by

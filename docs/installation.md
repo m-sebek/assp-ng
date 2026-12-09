@@ -351,10 +351,10 @@ or exempt for the recipient, or has a temporary error because of DNS trouble, th
 sender domain counts as forged only when DKIM was evaluated without a valid signature for it
 and, for the envelope domain, SPF was evaluated and did not pass.
 
-When ASSP-NG cannot check a message because of its own resources (no thread or DKIM worker
-in time, a full pool, a job that did not finish within its budget, a check it had to stop
-waiting for because the proxy itself was late), it neither accepts the
-message as if it were checked nor rejects it: it answers `451 4.3.0 Message could not be
+When ASSP-NG cannot check a message because of its own resources (no thread, DKIM or regex
+worker in time, a full pool, a worker that failed, a job that did not finish within its
+budget, a check it had to stop waiting for because the proxy itself was late), it neither
+accepts the message as if it were checked nor rejects it: it answers `451 4.3.0 Message could not be
 checked now, try again later`, and the sending server retries later (as Postfix does with
 `milter_default_action = tempfail`). This happens only when a check that needs the missing
 result is in `block` or `score` mode for the recipient (by default SPF, DKIM, DMARC,
@@ -364,9 +364,10 @@ score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=uneva
 log has one INFO line per check with the client network and the reason, and the health
 endpoint counts `unevaluated_<check>`. Seeing these regularly means the server is short of
 threads, workers or CPU for its load. The regex checks count `regex_timeout` (a rule file
-reached its deadline; its hits so far count) and `regex_overrun` (a cut search returned after
-the check stopped waiting, which happens on a CPU-short host: the hits found by then count);
-many of either also mean the server is short of CPU. A DMARC temporary error is answered
+reached its deadline, or a regex worker was stopped at its job's deadline; the hits found so
+far count, and the log names the file and the rule line); many mean the server is short of
+CPU, or a rule is slow on some mail. (`regex_overrun` is gone: a regex worker that overruns
+is stopped at the deadline.) A DMARC temporary error is answered
 451 too, whatever its cause (`dmarc=temperror(...)` in the maillog): a sender domain
 whose `_dmarc` or DKIM key DNS is broken (SERVFAIL, name servers that do not answer) gets 451
 until it is fixed, and its
@@ -412,13 +413,14 @@ signature that needs another counts as invalid.
 
 SPF runs in threads of its own: `checks.spf.threads` (default 32), with `checks.spf.queue`
 (default 256) evaluations waiting, so senders whose name servers do not answer never take the
-threads of the message parse and the regular-expression searches (`pool.threads`, default 8).
-The DKIM workers, the check thread pool and the SPF threads are shared fairly between client
-networks: an IPv4 address by `network.ipv4_prefix`, an IPv6 address by
-`checks.admission.ipv6_prefix` (default 48: a whole /48 is one network here, since one
-allocation holds many /64s), for relayed mail the originating address. One network may have
-`checks.dkim.per_network` (default 1) message in the DKIM workers, `checks.pool.per_network`
-(default a quarter of `pool.threads`) jobs in the check pool and `checks.spf.per_network`
+threads of the message parse (`pool.threads`, default 8). The DKIM and regex workers, the check
+thread pool and the SPF threads are shared fairly between client networks: an IPv4 address by
+`network.ipv4_prefix`, an IPv6 address by `checks.admission.ipv6_prefix` (default 48: a whole
+/48 is one network here, since one allocation holds many /64s), for relayed mail the
+originating address. One network may have `checks.dkim.per_network` (default 1) message in the
+DKIM workers, `checks.regex.per_network` (default 1) job in the regex workers,
+`checks.pool.per_network` (default a quarter of `pool.threads`) jobs in the check pool and
+`checks.spf.per_network`
 (default 4) SPF evaluations at a time; its further jobs wait behind its own, after other
 networks' jobs, and its waiting DKIM jobs go smallest message first (a job that has waited
 half of its time goes first), so a forwarder's small message is not held behind its large
@@ -444,21 +446,36 @@ count takes effect at the next restart. Plan the memory for them: each busy work
 message of up to `max_message_size` (default 50 MiB) plus a few MiB, about 100 MiB at its
 peak with the defaults (about 30 MiB idle).
 
-The packaged unit limits the whole service, workers included, with `MemoryHigh=832M` and
-`MemoryMax=1G`. They are sized as
+The regular-expression checks (`regex_black`, `regex_bomb`, `regex_header`) search in worker
+processes of their own too: `checks.regex.processes` (default: the number of CPUs, at most 4).
+In the proxy's threads the proxy's other work slowed every rule down, so a busy server left
+rules unsearched. They start and stop with the service, and each compiles the rule files of
+`/etc/assp-ng/regex/` when it starts (about 0.13 s of CPU for the shipped files); a changed
+count takes effect at the next restart. After a reload that changed a rule file, each worker
+compiles the new files at its first job. A worker still searching when its check's budget
+ends (a rule that is slow on some mail, on a host short of CPU) is stopped and replaced; the
+rules it had found count. Each worker is about 47 MiB in `ps`, most of it shared with the
+fork server: the service is charged about 20 MiB per worker, up to 30 MiB once it holds the
+rules of two reloads.
+
+The packaged unit limits the whole service, workers included, with `MemoryHigh=960M` and
+`MemoryMax=1152M`. They are sized as
 
     proxy plateau + fork server (about 40 MiB)
         + checks.dkim.processes x about 100 MiB peak per worker
+        + checks.regex.processes x about 30 MiB per worker
 
 The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
 refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) count
 in it. The fork server (multiprocessing's, which starts the workers) holds about 40 MiB. With
-four workers that is 360 + 40 + 4 x 100 = 800 MiB at the full-load peak, below `MemoryHigh`
-(the kernel would slow the service down above it, and late checks are tempfailed);
-`MemoryMax` leaves room above it before the kernel kills anything. A worker's peak grows with
-`max_message_size` (about `max_message_size` + 50 MiB). If you raise `max_message_size`,
-`memory.soft_limit_mb` or `checks.dkim.processes`, raise both limits by the same amount with
-`systemctl edit assp-ng-proxy`; on a small host lower `checks.dkim.processes` instead.
+four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 30 = 920 MiB at the full-load
+peak, below `MemoryHigh` (the kernel would slow the service down above it, and late checks are
+tempfailed); `MemoryMax` leaves room above it before the kernel kills anything. A DKIM
+worker's peak grows with `max_message_size` (about `max_message_size` + 50 MiB). If you raise
+`max_message_size`, `memory.soft_limit_mb`, `checks.dkim.processes` or
+`checks.regex.processes`, raise both limits by the same amount with
+`systemctl edit assp-ng-proxy`; on a small host lower `checks.dkim.processes` and
+`checks.regex.processes` instead.
 
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
