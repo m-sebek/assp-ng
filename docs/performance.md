@@ -41,13 +41,13 @@ The spec sets no throughput target. It sets these memory figures (8.2, 8.7):
 |---|---|
 | Concurrent sessions in the test | 500 |
 | `memory.soft_limit_mb` (new connections get `421 4.3.0` above it) | 360 MB |
-| systemd `MemoryHigh` | 960 MB |
-| systemd `MemoryMax` | 1152 MB |
+| systemd `MemoryHigh` | 1056 MB |
+| systemd `MemoryMax` | 1248 MB |
 
 The spec's 384 MB and 512 MB covered the proxy process alone. Since DKIM and the regex
 searches run in worker processes in the same unit (subproject 2a, rulings R31 and R39), the
 unit's limits are the proxy plateau plus `checks.dkim.processes` x about 100 MiB and
-`checks.regex.processes` x about 30 MiB (rulings R32 and R39, see
+`checks.regex.processes` x about 55 MiB (rulings R32 and R39, see
 [installation](installation.md)); the proxy process's own figures above are unchanged.
 
 The peak RSS with 500 concurrent sessions must stay below the soft limit, and the RSS after the

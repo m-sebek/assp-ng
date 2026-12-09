@@ -184,6 +184,11 @@ searches were fixed by R39, section 4): the ones bounded by `LOOP_SEARCH_S` (HEL
 slow on their short text. Optional hardening for the cost of a job cut at its deadline (spec
 11): search the small files first (`charsets`, `suspicious`, then `bomb`), so that one slow
 `bomb.txt` rule cannot keep them unsearched (it changes the order of the files, which R39 kept).
+- A regex worker keeps the memory of its largest job (R39 review M1): a 1 MiB header of 8-bit
+bytes takes a worker from about 20 to about 50 MiB, and glibc keeps it; the unit's limits are
+sized for it (55 MiB per worker). The job also carries the header twice (in `header + body`
+and alone): about 6 MiB pickled for such a header. Optional: `malloc_trim(0)` in the worker
+after a job above a size, and the header sent once with the plan naming it twice.
 
 ### Message parsing
 

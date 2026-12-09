@@ -451,24 +451,30 @@ processes of their own too: `checks.regex.processes` (default: the number of CPU
 In the proxy's threads the proxy's other work slowed every rule down, so a busy server left
 rules unsearched. They start and stop with the service, and each compiles the rule files of
 `/etc/assp-ng/regex/` when it starts (about 0.13 s of CPU for the shipped files); a changed
-count takes effect at the next restart. After a reload that changed a rule file, each worker
-compiles the new files at its first job. A worker still searching when its check's budget
-ends (a rule that is slow on some mail, on a host short of CPU) is stopped and replaced; the
-rules it had found count. Each worker is about 47 MiB in `ps`, most of it shared with the
-fork server: the service is charged about 20 MiB per worker, up to 30 MiB once it holds the
-rules of two reloads.
+count takes effect at the next restart. After a reload that changed a rule file, the idle
+workers compile the new files at once and a busy one right after its job; a worker keeps the
+rules of the last two reloads, for the sessions that began before. A worker that is
+compiling is never stopped for a check's budget, but its checks are not evaluated meanwhile
+(451 in block or score mode), so keep the files quick to compile: `time assp-ng config check`
+compiles them too and shows about how long it takes. A worker that has not compiled them
+within 10 s is replaced and the log says `did not compile the rules within 10 s`. A worker
+still searching when its check's budget ends (a rule that is slow on some mail, on a host
+short of CPU) is stopped and replaced; the rules it had found count. Each worker is about
+47 MiB in `ps` when idle, most of it shared with the fork server, so the service is charged
+about 20 MiB for it; its largest job (a 1 MiB header of 8-bit bytes) with the rules of two
+reloads raises that to about 55 MiB, and the worker keeps that memory.
 
-The packaged unit limits the whole service, workers included, with `MemoryHigh=960M` and
-`MemoryMax=1152M`. They are sized as
+The packaged unit limits the whole service, workers included, with `MemoryHigh=1056M` and
+`MemoryMax=1248M`. They are sized as
 
     proxy plateau + fork server (about 40 MiB)
         + checks.dkim.processes x about 100 MiB peak per worker
-        + checks.regex.processes x about 30 MiB per worker
+        + checks.regex.processes x about 55 MiB peak per worker
 
 The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
 refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) count
 in it. The fork server (multiprocessing's, which starts the workers) holds about 40 MiB. With
-four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 30 = 920 MiB at the full-load
+four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 55 = 1020 MiB at the full-load
 peak, below `MemoryHigh` (the kernel would slow the service down above it, and late checks are
 tempfailed); `MemoryMax` leaves room above it before the kernel kills anything. A DKIM
 worker's peak grows with `max_message_size` (about `max_message_size` + 50 MiB). If you raise
