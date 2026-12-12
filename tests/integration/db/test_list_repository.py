@@ -316,9 +316,35 @@ def test_a_deletion_is_dated_after_its_wait_for_the_row(
     assert row.deleted_at >= released and row.updated_at >= released
 
 
+def test_automatic_entries_are_dated_after_a_wait_for_another_writer(
+        repo: ListRepository, migrated_url: str) -> None:
+    # In a small table MySQL scans every row to date the new ones, and waits for a row that
+    # another instance has inserted and not yet committed.
+    if migrated_url.startswith("sqlite"):
+        pytest.skip("SQLite has no row locks")
+    engine = sa.create_engine(migrated_url)
+    other = {"list": "redlist", "pattern": "z@firma.sk", "scope": SERVER, "source": "manual",
+             "created_by": "mx2", "created_at": utc_now(), "updated_at": utc_now()}
+    addresses = [f"partner{n}@firma.sk" for n in range(20)]
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            with engine.begin() as holder:
+                holder.execute(sa.insert(list_entry).values(**other))
+                writing = pool.submit(repo.write, sent(time.time(), *addresses))
+                time.sleep(2.5)
+                waited = not writing.done()  # the server may also find the rows without a scan
+                released = holder.execute(sa.select(sa.func.utc_timestamp())).scalar_one()
+            assert writing.result(10) == len(addresses)
+    finally:
+        engine.dispose()
+    if waited:
+        assert all(row.updated_at >= released for row in stored(migrated_url, list_entry)
+                   if row.source == "auto")
+
+
 def test_transactions_read_committed_rows(repo: ListRepository, migrated_url: str) -> None:
-    # With the server's default, REPEATABLE READ, instances that write the same entries end in
-    # deadlocks that one repeat does not solve.
+    # With the server's default, REPEATABLE READ, instances that write the same entries run into
+    # many more deadlocks.
     if migrated_url.startswith("sqlite"):
         pytest.skip("SQLite has no such isolation level")
     with repo._engine.connect() as conn:

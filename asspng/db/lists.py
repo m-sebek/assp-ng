@@ -202,6 +202,9 @@ class ListRepository:
                     _add_hits(conn, key, *batch.hits[key])
             if written:
                 # A full queue takes longer than _OVERLAP: date the changes when they commit.
+                # Finding the rows can wait for other transactions (a small table is scanned):
+                # do that first, for the reason given in _delete_live.
+                conn.execute(sa.select(_c.id).where(_c.id.in_(written)).with_for_update()).all()
                 _update(conn, written, updated_at=utc_now())
             return len(written)
 
