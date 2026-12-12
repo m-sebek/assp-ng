@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from ipaddress import IPv4Network, IPv6Network, ip_network
+from ipaddress import IPv6Network, ip_network
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.net.ipnet import IPNetwork, parse_cidr_strict
