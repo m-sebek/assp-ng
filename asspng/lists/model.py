@@ -111,14 +111,14 @@ def _parse_address_pattern(text: str, psl: PublicSuffixList) -> str:
         raise ListError("Not an address pattern: use user@domain, @domain or @.domain.")
     if text.startswith("@"):
         dotted = text.startswith("@.")
-        domain = _clean_domain(text[2:] if dotted else text[1:], psl)
+        domain = _clean_domain(text[2:] if dotted else text[1:], psl, whole=True)
         stored = f"@.{domain}" if dotted else f"@{domain}"
     else:
         try:
             addr = parse_path(f"<{text}>")
             if addr is None or not addr.domain or f"{addr.local}@{addr.domain}" != text:
                 raise AddressError("not a plain mailbox")
-            domain = _clean_domain(addr.domain, psl)
+            domain = _clean_domain(addr.domain, psl, whole=False)
             stored = addr.key
         except AddressError:
             raise ListError(
@@ -128,14 +128,14 @@ def _parse_address_pattern(text: str, psl: PublicSuffixList) -> str:
     return stored
 
 
-def _clean_domain(domain: str, psl: PublicSuffixList) -> str:
+def _clean_domain(domain: str, psl: PublicSuffixList, whole: bool) -> str:
     try:
         name = normalize_domain(domain)
     except AddressError:
         name = ""
     if not name or not is_ldh_domain(name):
         raise ListError("The domain is not a valid host name.")
-    if name == psl.public_suffix(name):
+    if whole and name == psl.public_suffix(name):
         raise ListError("A public suffix such as com or co.uk cannot be listed as a whole.")
     return name
 

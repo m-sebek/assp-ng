@@ -14,7 +14,7 @@ from asspng.lists.model import (
     scopes_of,
 )
 
-PSL = PublicSuffixList.parse("com\nsk\nuk\nco.uk\nexample\n")
+PSL = PublicSuffixList.parse("com\nsk\nuk\nco.uk\nexample\nwordpress.com\n")
 
 
 @pytest.mark.parametrize("text, stored", [
@@ -42,6 +42,15 @@ def test_bad_address_patterns(text):
     with pytest.raises(ListError) as info:
         parse_pattern(ListName.BLACKLIST, text, PSL)
     assert "\n" not in str(info.value) and "Error" not in str(info.value)
+
+
+def test_full_addresses_at_a_public_suffix_can_be_listed():
+    assert parse_pattern(ListName.WHITELIST, "a@co.uk", PSL) == "a@co.uk"
+    assert (parse_pattern(ListName.WHITELIST, "DoNotReply@wordpress.com", PSL)
+            == "donotreply@wordpress.com")
+    for bad in ("@co.uk", "@.co.uk", "@wordpress.com", "@.sk"):
+        with pytest.raises(ListError):
+            parse_pattern(ListName.WHITELIST, bad, PSL)
 
 
 def test_networks():
