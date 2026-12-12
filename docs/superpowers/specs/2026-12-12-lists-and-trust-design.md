@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| Status | Draft, waiting for the user's approval |
+| Status | Approved by the user on 2026-12-12 |
 | Date | 2026-12-12 |
 | Related | [Decisions for later subprojects](2026-11-14-later-subprojects-decisions.md) (sections 1 to 5), [Subproject 2a: v1 Checks](2026-11-18-v1-checks-design.md), [Subproject 1: Core SMTP Proxy](2026-11-12-core-proxy-design.md) |
 
