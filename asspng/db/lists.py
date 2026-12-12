@@ -285,8 +285,12 @@ def _update(conn: Connection, ids: Iterable[int], **values: object) -> None:
 
 
 def _delete_live(conn: Connection, which: sa.ColumnElement[bool]) -> int:
-    return conn.execute(sa.update(list_entry).where(which, _LIVE).values(
-        deleted_at=utc_now(), updated_at=utc_now())).rowcount
+    # Locked first: MySQL fixes the time when a statement starts, so an UPDATE that waits for
+    # another transaction would date the deletion before the wait.
+    ids = conn.execute(sa.select(_c.id).where(which, _LIVE).with_for_update()).scalars().all()
+    if ids:
+        _update(conn, ids, deleted_at=utc_now(), updated_at=utc_now())
+    return len(ids)
 
 
 def _add_hits(conn: Connection, key: EntryKey, count: int, last: float) -> None:

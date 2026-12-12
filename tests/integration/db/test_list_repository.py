@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 
@@ -287,6 +287,42 @@ def test_a_long_transaction_dates_its_changes_at_the_end(
     add(repo, ListName.BLACKLIST, "@firma.sk")
     for row in stored(migrated_url, list_entry):
         assert row.updated_at >= resumed[0], row.list
+
+
+@pytest.mark.parametrize("delete", [
+    lambda repo: repo.remove(*PARTNER_KEY, actor="bob"),
+    lambda repo: repo.erase(ListName.WHITELIST, JANO, actor="bob"),
+], ids=["remove", "erase"])
+def test_a_deletion_is_dated_after_its_wait_for_the_row(
+        repo: ListRepository, migrated_url: str, delete: Callable[[ListRepository], int]) -> None:
+    # MySQL fixes the time when a statement starts, so one that waits for a lock is dated too
+    # early for the next read of the other instances.
+    if migrated_url.startswith("sqlite"):
+        pytest.skip("SQLite has no row locks")
+    add(repo, ListName.WHITELIST, PARTNER, JANO)
+    engine = sa.create_engine(migrated_url)
+    try:
+        with ThreadPoolExecutor(1) as pool:
+            with engine.begin() as holder:
+                holder.execute(sa.select(list_entry.c.id).with_for_update()).all()
+                deletion = pool.submit(delete, repo)
+                time.sleep(2.5)
+                assert not deletion.done()
+                released = holder.execute(sa.select(sa.func.utc_timestamp())).scalar_one()
+            assert deletion.result(10) == 1
+    finally:
+        engine.dispose()
+    [row] = stored(migrated_url, list_entry)
+    assert row.deleted_at >= released and row.updated_at >= released
+
+
+def test_transactions_read_committed_rows(repo: ListRepository, migrated_url: str) -> None:
+    # With the server's default, REPEATABLE READ, instances that write the same entries end in
+    # deadlocks that one repeat does not solve.
+    if migrated_url.startswith("sqlite"):
+        pytest.skip("SQLite has no such isolation level")
+    with repo._engine.connect() as conn:
+        assert conn.get_isolation_level() == "READ COMMITTED"  # asks the server
 
 
 def test_hits_do_not_count_as_changes(repo: ListRepository, migrated_url: str) -> None:
