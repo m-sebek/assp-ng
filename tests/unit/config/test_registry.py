@@ -59,8 +59,9 @@ def test_every_default_coerces_and_fingerprint_matches_level() -> None:
     for s in REGISTRY.all():
         REGISTRY.coerce(s.key, s.default)
         # greylisting and spam traps are recipient-level but decided per recipient at RCPT
-        # (no policy split)
-        per_recipient = s.key.startswith(("checks.greylist.", "checks.spamtrap."))
+        # (no policy split); whitelist.auto* is read for the local envelope sender
+        per_recipient = s.key.startswith(
+            ("checks.greylist.", "checks.spamtrap.", "whitelist.auto"))
         assert s.fingerprint == (s.level is Level.RECIPIENT and not per_recipient), s.key
 
 

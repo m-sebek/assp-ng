@@ -275,6 +275,9 @@ _check("regex_black", 40, "regular-expression blacklist", R, msg_score=40)
 _check("regex_bomb", 20, "regular-expression bomb words in the body", R,
        mode="score", msg_score=20)
 _check("regex_header", 20, "regular-expression header rules", R, mode="score", msg_score=20)
+_check("blacklist", 0, "blacklist (sender or author address on the blacklist)", R,
+       msg_score=20)
+_check("blacklistip", 0, "IP blacklist (client network on the IP blacklist)", R, msg_score=20)
 
 # --- DNS blocklists and allowlists -------------------------------------------------
 _add("dnsbl.zones", "list[str]",
@@ -325,6 +328,37 @@ _add("mail_loop.max_own", "int", 10,
      S, minimum=1)
 _add("spamtrap.addresses", "list[str]", [],
      "Recipient addresses that are spam traps; a message to one of them fails the check.")
+
+# --- whitelist and trust -----------------------------------------------------------
+_add("trust.enabled", "bool", True,
+     "When false, the lists give no trust to this recipient's mail; blacklists still work.",
+     R)
+_add("trust.bonus", "int", 30,
+     "Points taken off the message score at every trust level, so trusted mail is not "
+     "rejected for points that a listed correspondent's mail collects anyway.",
+     R, minimum=0, maximum=100)
+_add("trust.protect_days", "int", 30,
+     "Number of days that trusted mail protects its client network from the penalty box; "
+     "0 turns the protection off.", S, minimum=0)
+_add("whitelist.auto", "bool", True,
+     "Feed the automatic whitelist: the recipients of a message that a logged-in user sends "
+     "are added to the whitelist. Read for the local envelope sender.",
+     R, fingerprint=False)
+_add("whitelist.auto_scope", "str", "user",
+     "Whom an automatically whitelisted address is trusted by: user (the sending mailbox "
+     "only), domain (the whole domain of the sending mailbox) or server (every recipient). "
+     "Read for the local envelope sender.",
+     R, choices=("user", "domain", "server"), fingerprint=False)
+_add("whitelist.auto_days", "int", 365,
+     "Lifetime in days of an automatic whitelist entry, counted from the last message sent "
+     "to that address. Read for the local envelope sender.",
+     R, minimum=1, fingerprint=False)
+_add("whitelist.auto_trusted", "bool", False,
+     "Also feed the automatic whitelist from mail sent by a trusted network without a "
+     "login. Read for the local envelope sender.", R, fingerprint=False)
+_add("whitelist.auto_max_recipients", "int", 50,
+     "A message with more recipients than this adds nothing to the automatic whitelist. "
+     "Read for the local envelope sender.", R, minimum=1, fingerprint=False)
 _add("regex.max_score", "int", 70,
      "Largest score that each regular-expression check (regex_black, regex_bomb, "
      "regex_header) can add to a message; each check is capped on its own.")

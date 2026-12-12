@@ -76,6 +76,17 @@ def test_spamtrap_settings_are_not_part_of_the_fingerprint(etc_dir: Path) -> Non
     assert jano.fingerprint == r.for_recipient(rcpt("ann@example.com")).fingerprint
 
 
+def test_auto_whitelist_settings_do_not_split_recipients(etc_dir: Path) -> None:
+    write(etc_dir, "user.d", "jano@example.com", "whitelist.auto = false\n")
+    write(etc_dir, "user.d", "eva@example.com", "trust.bonus = 10\n")
+    r = resolver(etc_dir)
+    jano = r.for_recipient(rcpt("jano@example.com"))
+    other = r.for_recipient(rcpt("ann@example.com"))
+    assert jano.values["whitelist.auto"] is False
+    assert jano.fingerprint == other.fingerprint
+    assert r.for_recipient(rcpt("eva@example.com")).fingerprint != other.fingerprint
+
+
 def test_different_testmode_different_fingerprint(etc_dir: Path) -> None:
     write(etc_dir, "user.d", "jano@example.com", "testmode = true\n")
     r = resolver(etc_dir)
