@@ -154,7 +154,7 @@ def test_address_patterns_are_normalised(text, stored):
 
 @pytest.mark.parametrize("text", [
     "", "firma.sk", "@", "@.", "@.sk", "@co.uk", "@.co.uk", "a@b@c.sk", "a b@c.sk",
-    "a@[192.0.2.1]", "@*.firma.sk", "x" * 300 + "@firma.sk"])
+    "a@[192.0.2.1]", "@*.firma.sk", "x" * 320 + "@firma.sk"])
 def test_bad_address_patterns(text):
     with pytest.raises(ListError):
         parse_pattern(ListName.BLACKLIST, text, PSL)
@@ -475,7 +475,8 @@ class Identities:
     raw_envelope: str = ""  # normalised as sent
     author: str = ""        # "" unless From: names exactly one usable address
     list: str = ""          # "" unless owns_list(envelope, list)
-def identities(txn: TransactionInfo) -> Identities
+def envelope_identity(sender: Address | None) -> tuple[str, str]   # (as sent, decoded)
+def identities(txn: TransactionInfo) -> Identities                 # only once txn.header is set
 def owns_list(envelope: str, list_address: str) -> bool
 class Status(Enum): PASS = "pass"; NONE = "none"; FAIL = "fail"
 @dataclass(frozen=True)
@@ -488,15 +489,18 @@ async def gather(ctx: CheckContext, ids: Identities, deadline: float) -> Evidenc
 Rules, all from §4.1 and 4.2:
 - `decode_sender`: `prvs=<tag>=<local>@<domain>` → `<local>@<domain>`; `SRS0[=+-]<hash>=<tt>=<domain>=<local>@…` → `<local>@<domain>`; `SRS1[=+-]<hash>=<host>=[=+-]<hash>=<tt>=<domain>=<local>@…` → `<local>@<domain>`; case-insensitive; a decoded domain that is not a usable domain → unchanged.
 - `owns_list`: same domain, and the envelope's local part is `name-bounces`, `name-bounce`, `name-owner` or `owner-name`, alone or followed by `+` or `=`. The list address comes from exactly one `List-Post:` field with exactly one `<mailto:…>`.
+- `identities` reads the authors through `message.authors`, which keeps its first answer on the transaction. Before DATA there is no header, so it would keep "no author" and DMARC would fail the message. Checks that run at RCPT use `envelope_identity` only.
 - Strong signatures are those with result `pass` and `partial` False.
 - Envelope PASS: SPF `pass` with identity `mailfrom` for exactly the domain of `ids.envelope`, or a strong signature aligned with it (same `psl.org_domain`).
 - DMARC is evaluated with `evaluate_dmarc` over `LookupsDns` for every author domain (`transaction_author_domains`) with the non-partial signatures. `dmarc_failed` is True when the author set is malformed or any result is neither `pass` nor `none`. Author PASS: result `pass`, or `none` with SPF `pass` or a strong signature aligned with it.
+- `Evidence.list` is True when `ids.list` is set and the envelope is PASS, whatever DMARC says.
 - NONE, for envelope and author alike: not PASS; the domain's TXT answer has status `ok`, `nodata` or `nxdomain` and no value starting with `v=spf1` (then a space or the end, any case); `evaluate_dmarc` says `none` for it; DKIM was evaluated (`txn.auth.dkim is not None`) and no signature, whatever its result, is aligned with it.
 - Everything else is FAIL, including an answer missing at `deadline`. Answers already in count even when `deadline` has passed.
 
 - [ ] **Step 1: Failing tests**
   - `test_decode_sender` as a table: the three forms above, upper-case `PRVS=` and `srs0=`, a plain address, `srs0=x@y.sk` (unchanged), an SRS address naming `[192.0.2.1]` (unchanged).
   - `test_owns_list`: `list-bounces@l.sk`, `list-bounces+jano=example.sk@l.sk`, `owner-list@l.sk` own `list@l.sk`; `evil@l.sk`, `list@l.sk`, `list-bounces@x.l.sk`, `otherlist-bounces@l.sk`, `list-bouncesx@l.sk` do not.
+  - `test_envelope_identity_does_not_read_the_authors`: after it ran at RCPT, `txn.authors` is still None.
   - `test_author_needs_exactly_one_address`: two addresses, two `From:` fields, none, `[192.0.2.1]` → `""`.
   - `test_list_post`: two fields, `NO`, two `mailto:` → `""`.
   - `test_evidence` as a table over FakeDns records, each row one line: SPF pass for the exact domain; SPF pass for a parent domain (envelope FAIL, author PASS when relaxed); strong aligned signature; only an `l=` signature (FAIL); SPF softfail with an SPF record (FAIL); no SPF, no DMARC, no signature (NONE); the same with an aligned signature that failed (FAIL); no SPF but a DMARC record (FAIL); TXT answer `error` (FAIL); DKIM not evaluated (FAIL); SPF check off and the domain publishes SPF (FAIL).
@@ -558,11 +562,11 @@ Rules of `grade` (§4.3), per mailbox, then the lowest level over all mailboxes:
 - Test: `tests/unit/checks/test_blacklist.py`, `tests/session/test_blacklist_session.py`
 
 **Interfaces:**
-- Consumes: `ListIndex.effective`, `effective_ip`, `has_narrower_ip`, `identities`, `ip_for`.
+- Consumes: `ListIndex.effective`, `effective_ip`, `has_narrower_ip`, `envelope_identity`, `message.authors`, `ip_for`.
 - Produces `R_BLACKLISTED = Reply.of(554, "5.7.1 Sender rejected by policy")`, `R_BLACKLISTED_IP = Reply.of(554, "5.7.1 Access denied")`, `BlacklistCheck` (`blacklist`; RCPT, HEADER), `BlacklistIpCheck` (`blacklistip`; CONNECT, RCPT, HEADER). Both exempt `{"trusted", "authenticated"}`; every hit has `skip_ip_score=True` and calls `Lists.note_hit`.
 
 Rules (§6):
-- `blacklist` at RCPT: `raw_envelope` or `envelope` has a blacklist entry in effect for `current_rcpt`; never for the null sender.
+- `blacklist` at RCPT: either form of `envelope_identity(txn.mail_from)` has a blacklist entry in effect for `current_rcpt`; never for the null sender.
 - `blacklist` at HEADER: for each distinct author address with a usable domain (at most `MAX_AUTHOR_DOMAINS`), in effect for every recipient → a normal hit; for some → `score_only=True`.
 - `blacklistip` at CONNECT: listener kind `SMTP`, no relay session, the server-scope entry in effect is `blacklistip` and `has_narrower_ip` is False. At RCPT: the same listener, in effect for `current_rcpt`. At HEADER: relay sessions only, for the originating address, all or some recipients as above.
 - Reasons name the list and the scope kind, never the address: `sender on the blacklist (user)`.
@@ -583,7 +587,7 @@ Rules (§6):
 - Test: `tests/unit/checks/test_greylist.py`, `tests/unit/checks/test_droplist.py`, `tests/unit/checks/test_penalty_box.py`, `tests/session/test_greylist_session.py`
 
 **Interfaces:**
-- Consumes: `ListIndex.vouched`, `nodelay`, `effective`, `effective_ip`, `identities`, the lookup `t<number>:spf` that `SpfCheck` started at MAIL.
+- Consumes: `ListIndex.vouched`, `nodelay`, `effective`, `effective_ip`, `envelope_identity`, the lookup `t<number>:spf` that `SpfCheck` started at MAIL.
 - Produces maillog `grey=listed` for a recipient that skipped greylisting through a list.
 
 Rules (§5.4): `nodelayip` skips greylisting always; `whitelistip`, `noprocessingip` and an envelope entry only with `trust.enabled`. An envelope entry (whitelist or noprocessing in effect for `current_rcpt`) also needs SPF `pass` with identity `mailfrom` for exactly the domain of the decoded envelope. The SPF and RWL waits run side by side within the existing bound `_rwl_wait_s`; without an envelope entry nothing waits for SPF. A vouched client skips `PenaltyBoxCheck` and `DroplistCheck` and collects no IP score, in the engine and in `Session._penalize`; `conn_limits` still applies.
