@@ -17,7 +17,7 @@ from asspng.db.schema import make_engine
 if TYPE_CHECKING:
     from alembic.config import Config
 
-HEAD_REVISION = "0001"
+HEAD_REVISION = "0002"
 
 _SCRIPT_LOCATION = Path(__file__).resolve().parent / "migrations"
 _VERSION_TABLE = "alembic_version"  # Alembic's default, which env.py keeps

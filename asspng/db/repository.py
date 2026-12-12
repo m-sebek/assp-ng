@@ -16,7 +16,7 @@ class DomainExistsError(ValueError):
     """The domain is already in local_domain."""
 
 
-def _insert_audit(
+def insert_audit(
     conn: Connection,
     *,
     instance: str,
@@ -58,7 +58,7 @@ class DomainRepository:
                         domain=name, include_subdomains=include_subdomains, note=note
                     )
                 )
-                _insert_audit(
+                insert_audit(
                     conn,
                     instance=self._instance,
                     actor=actor,
@@ -75,7 +75,7 @@ class DomainRepository:
             result = conn.execute(sa.delete(local_domain).where(local_domain.c.domain == name))
             if result.rowcount == 0:
                 return False
-            _insert_audit(
+            insert_audit(
                 conn,
                 instance=self._instance,
                 actor=actor,
@@ -114,7 +114,7 @@ def write_audit(
     engine = make_engine(url)
     try:
         with engine.begin() as conn:
-            _insert_audit(
+            insert_audit(
                 conn, instance=instance, actor=actor, action=action, target=target, details=details
             )
     finally:

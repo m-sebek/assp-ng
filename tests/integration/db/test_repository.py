@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-import os
-from collections.abc import Iterator
-from pathlib import Path
-
 import pytest
 import sqlalchemy as sa
 
@@ -15,36 +11,6 @@ from asspng.db.repository import (
 )
 from asspng.db.schema import audit_log
 from asspng.domains.index import DomainEntry
-
-MYSQL_URL = os.environ.get("ASSPNG_TEST_DB_URL", "")
-
-
-@pytest.fixture(
-    params=[
-        "sqlite",
-        pytest.param(
-            "mysql",
-            marks=pytest.mark.skipif(not MYSQL_URL, reason="set ASSPNG_TEST_DB_URL"),
-        ),
-    ]
-)
-def db_url(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[str]:
-    """A clean database per test: every table, alembic_version included, is dropped."""
-    url = f"sqlite:///{tmp_path / 'test.db'}" if request.param == "sqlite" else MYSQL_URL
-    engine = sa.create_engine(url)
-    try:
-        meta = sa.MetaData()
-        meta.reflect(engine)
-        meta.drop_all(engine)
-    finally:
-        engine.dispose()
-    yield url
-
-
-@pytest.fixture
-def migrated_url(db_url: str) -> str:
-    upgrade(db_url)
-    return db_url
 
 
 def _audit_rows(url: str) -> list[sa.Row[tuple[object, ...]]]:
@@ -59,15 +25,15 @@ def _audit_rows(url: str) -> list[sa.Row[tuple[object, ...]]]:
 def test_upgrade_creates_tables_and_revision(db_url: str) -> None:
     assert current_revision(db_url) is None
     upgrade(db_url)
-    assert current_revision(db_url) == HEAD_REVISION == "0001"
+    assert current_revision(db_url) == HEAD_REVISION == "0002"
     engine = sa.create_engine(db_url)
     try:
         names = set(sa.inspect(engine).get_table_names())
     finally:
         engine.dispose()
-    assert {"local_domain", "audit_log", "alembic_version"} <= names
+    assert {"local_domain", "audit_log", "list_entry", "alembic_version"} <= names
     upgrade(db_url)  # idempotent
-    assert current_revision(db_url) == "0001"
+    assert current_revision(db_url) == "0002"
 
 
 def test_add_normalizes_idn(migrated_url: str) -> None:

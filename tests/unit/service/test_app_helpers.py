@@ -515,7 +515,7 @@ async def test_schema_is_checked_when_an_unreachable_database_comes_back(
     domains = LocalDomains(domains_config(etc_dir, tmp_path, f"sqlite:///{path}"), sender)
     await domains.start()  # the directory does not exist yet: unreachable
     assert domains.refresher is not None and domains.holder.origin == "none"
-    create_database(path, "0002")
+    create_database(path, "9999")
     for _ in range(2):
         await domains.refresher.refresh()
         await settle(tasks)
