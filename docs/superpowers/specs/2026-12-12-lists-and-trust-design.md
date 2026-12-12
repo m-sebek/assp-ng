@@ -122,12 +122,12 @@ narrower scopes, each with an audit record. An expired or removed entry restores
 
 ### 3.4 Storage
 
-Two MySQL tables, shared by all instances of one database:
+One MySQL table, shared by all instances of one database:
 
 ```
 list_entry(id, list, pattern, scope, source, note, expires_at NULL, created_by, hits, last_hit,
            created_at, updated_at, deleted_at NULL)         UNIQUE (list, pattern, scope)
-ip_list_entry(id, list, first_ip, last_ip, prefix, scope, ... the same columns)
+  pattern  an address pattern, or a network in CIDR form for the IP lists
   source   auto | manual | import | web | learn
 ```
 
@@ -160,9 +160,9 @@ assp-ng whitelistip add 203.0.113.0/24 --note "partner company"
 assp-ng <list> del PATTERN [SCOPE] | list [SCOPE] | show PATTERN
 
 $ assp-ng whitelist show partner@firma.sk
-ENTRY             SCOPE                   SOURCE  EXPIRES     HITS  LAST HIT
-partner@firma.sk  user:jano@example.sk    auto    2027-12-11    14  2026-12-10
-@firma.sk         server                  manual  never         52  2026-12-12
+LIST       ENTRY             SCOPE                 SOURCE  EXPIRES     HITS  LAST HIT
+whitelist  @firma.sk         server                manual  never         52  2026-12-12
+whitelist  partner@firma.sk  user:jano@example.sk  auto    2027-12-11    14  2026-12-10
 ```
 
 `show` lists every entry that covers the address, also those on other lists, in the order of 3.3.
@@ -237,14 +237,16 @@ For one recipient, over all identities:
    message refers to another one.
 2. Without a candidate the message takes today's path. The only thing lists can still change for
    it is the IP score of a protected network (5.5).
-3. With a candidate the checks run as today, but a rejection by a check that trust can cover
-   (5.3) is noted instead of ending the phase.
+3. With a candidate the checks run as today, but their results are only recorded: nothing is
+   scored, marked or rejected yet.
 4. After the last HEADER check the authentication results are final. The level is fixed for the
    rest of the transaction, and the HEADER phase is settled.
 5. After the last BODY check the BODY phase is settled with the same level.
 
-Settling a phase, in this order: take back what the level covers; add the bonus (once per
-message); answer with the first rejection that remains; otherwise decide on the score limit.
+Settling the HEADER phase applies the recorded results in their order, leaving out or softening
+what the level covers. The first rejection that remains is the answer, as it would be today. Then
+the bonus is added (once per message) and the score limit decides. In the BODY phase the level is
+known, so each result is covered as it arrives.
 
 ### 5.2 Deferral is limited to candidates
 
