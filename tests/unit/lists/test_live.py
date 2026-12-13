@@ -33,8 +33,8 @@ def auto(pattern: str, expires_at: float, scope: str = JANO) -> ListEntry:
     return ListEntry(ListName.WHITELIST, pattern, scope, auto=True, expires_at=expires_at)
 
 
-def changes(*entries: ListEntry, removed: tuple = ()) -> Changes:
-    return Changes(list(entries), list(removed), CURSOR)
+def changes(*entries: ListEntry, removed: dict | None = None) -> Changes:
+    return Changes(list(entries), removed or {}, CURSOR)
 
 
 def drain(lists: Lists) -> list[Batch]:
@@ -46,11 +46,10 @@ def drain(lists: Lists) -> list[Batch]:
     return batches
 
 
-def test_new_lists_are_empty():
-    lists = Lists()
+def test_new_lists_are_empty(lists, clock):
     assert (len(lists.index), lists.origin) == (0, "none")
     assert lists.take() is None
-    assert (lists.unwritten(), lists.unwritten_since()) == (0, None)
+    assert (lists.unwritten(), lists.unwritten_since()) == (0, clock.now())
 
 
 # --- sent messages ---------------------------------------------------------------------------
@@ -213,18 +212,55 @@ def test_replace_prefers_what_the_database_knows_better(lists, clock):
 def test_changes_are_applied(lists, clock):
     lists.replace(ListIndex([manual("@firma.sk"), manual("@old.sk")]), "db")
     lists.change(changes(manual("@firma.sk", name="blacklist"), manual("@firma.sk", JANO),
-                         removed=(manual("@old.sk").key, manual("@unknown.sk").key)))
+                         removed={manual("@old.sk").key: 1.0, manual("@unknown.sk").key: 1.0}))
     assert lists.origin == "db"
     assert set(lists.index.entries()) == {manual("@firma.sk"), manual("@firma.sk", JANO),
                                           manual("@firma.sk", name="blacklist")}
 
 
-def test_a_deleted_entry_goes_although_its_renewal_waits(lists):
-    """The database refuses the older message too, so nothing would remove the entry here."""
+@pytest.mark.parametrize("taken", [False, True])
+@pytest.mark.parametrize("deleted_after, stays", [
+    (60.0, False), (0.0, False),  # a whole second decides, as in the database
+    (-1.0, True), (None, True),  # None: the stored entry expired
+])
+def test_the_later_of_message_and_deletion_wins(clock, taken, deleted_after, stays):
+    """As the database will decide when the message is written."""
+    clock.advance(0.5)
+    lists = Lists(clock=clock.now)
     lists.note_sent(JANO, [PARTNER], 365)
-    lists.change(changes(removed=(KEY,)))
+    if taken:
+        lists.take()
+    deleted_at = None if deleted_after is None else clock.now() - 0.5 + deleted_after
+    noted = lists.index.get(KEY)
+    lists.change(changes(removed={KEY: deleted_at}))
+    assert lists.index.get(KEY) == (noted if stays else None)
+    assert lists.unwritten() == 1
+
+
+def test_the_newest_message_counts_against_a_deletion(lists, clock):
+    lists.note_sent(JANO, [PARTNER], 365)
+    lists.take()
+    clock.advance(2 * DAY)
+    lists.note_sent(JANO, [PARTNER], 365)
+    lists.change(changes(removed={KEY: clock.now() - DAY}))
+    assert lists.index.get(KEY) == auto(PARTNER, clock.now() + 365 * DAY)
+
+
+def test_a_deleted_manual_entry_gives_way_to_a_newer_message(lists, clock):
+    """Noted while this instance did not know the manual entry yet."""
+    lists.note_sent(JANO, [PARTNER], 365)
+    lists.change(changes(manual(PARTNER, JANO)))
+    lists.change(changes(removed={KEY: clock.now() - 5,
+                                  manual(PARTNER, JANO, name="blacklist").key: clock.now() - 5}))
+    assert lists.index.entries() == [auto(PARTNER, clock.now() + 365 * DAY)]
+
+
+def test_only_the_whitelist_is_compared_with_messages(lists, clock):
+    """An older removal from another list says nothing about the deleted whitelist entry."""
+    lists.note_sent(JANO, [PARTNER], 365)
+    lists.change(changes(removed={KEY: clock.now() + 60,
+                                  manual(PARTNER, JANO, name="blacklist").key: clock.now() - 5}))
     assert len(lists.index) == 0
-    assert list(lists.take().sent) == [(JANO, PARTNER)]
 
 
 def test_unwritten_since_is_the_oldest_message(lists, clock):
@@ -236,6 +272,7 @@ def test_unwritten_since_is_the_oldest_message(lists, clock):
     lists.note_hit(manual("@firma.sk"))
     assert lists.unwritten_since() == start
     lists.written(batch)
+    clock.advance(10)
     assert lists.unwritten_since() == start + 10
 
 

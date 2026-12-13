@@ -182,14 +182,14 @@ class ListRepository:
         """What changed after the read that returned ``since``, or shortly before it. An entry
         whose new expiry has already passed counts as removed."""
         entries: list[ListEntry] = []
-        removed: list[EntryKey] = []
+        removed: dict[EntryKey, float | None] = {}
         with self._engine.connect() as conn:
             cursor = _clock(conn)
             for row in conn.execute(_SELECT.where(_c.updated_at >= since - _OVERLAP, _KNOWN)):
                 if row.live:
                     entries.append(_entry(row))
                 else:
-                    removed.append(_key(row))
+                    removed[_key(row)] = _to_unix(row.deleted_at)
         return Changes(entries, removed, cursor)
 
     def write(self, batch: Batch) -> int:

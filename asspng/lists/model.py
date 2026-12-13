@@ -65,8 +65,10 @@ class Loaded:
 
 @dataclass(frozen=True)
 class Changes:
+    """``removed`` gives the time of each deletion, or None for an entry that expired."""
+
     entries: list[ListEntry]
-    removed: list[EntryKey]
+    removed: Mapping[EntryKey, float | None]
     cursor: datetime
 
 

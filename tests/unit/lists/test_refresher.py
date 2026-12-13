@@ -5,6 +5,7 @@ import logging
 import os
 import stat
 import threading
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -48,7 +49,8 @@ class FakeRepo:
     def __init__(self, *entries: ListEntry) -> None:
         self.entries = list(entries)
         self.changed: list[ListEntry] = []
-        self.removed: list[EntryKey] = []
+        self.removed: dict[EntryKey, float | None] = {}
+        self.delay = 0.0
         self.calls: list[str] = []
         self.since: list[datetime] = []
         self.batches: list[Batch] = []
@@ -62,6 +64,7 @@ class FakeRepo:
     def _call(self, name: str) -> None:
         self.calls.append(name)
         self.in_main_thread.add(threading.current_thread() is threading.main_thread())
+        time.sleep(self.delay)
         if name in self.gates:
             assert self.gates[name].wait(5)
         if self.fail:
@@ -76,7 +79,7 @@ class FakeRepo:
         self._call("changes")
         self.since.append(since)
         self.cursor += timedelta(seconds=60)
-        return Changes(list(self.changed), list(self.removed), self.cursor)
+        return Changes(list(self.changed), dict(self.removed), self.cursor)
 
     def write(self, batch: Batch) -> int:
         self._call("write")
@@ -128,15 +131,17 @@ async def reached(condition: Callable[[], bool]) -> None:
 async def test_a_full_load_first_then_only_the_changes(env: Setup) -> None:
     await env.refresher.refresh()
     assert (env.lists.origin, env.patterns()) == ("db", {"@spam.example", "@firma.sk"})
-    assert env.repo.calls == ["load"]
+    assert env.repo.calls == ["load", "changes"]
+    env.repo.calls.clear()
+    env.repo.since.clear()
     cursor = env.repo.cursor
-    env.repo.changed, env.repo.removed = [auto(PARTNER)], [WHITE.key]
+    env.repo.changed, env.repo.removed = [auto(PARTNER)], {WHITE.key: 1.0}
     await env.refresher.refresh()
     assert env.patterns() == {"@spam.example", PARTNER}
-    env.repo.changed, env.repo.removed = [], []
+    env.repo.changed, env.repo.removed = [], {}
     await env.refresher.refresh()
     assert env.patterns() == {"@spam.example", PARTNER}
-    assert env.repo.calls == ["load", "changes", "changes"]
+    assert env.repo.calls == ["changes", "changes"]
     assert env.repo.since == [cursor, cursor + timedelta(seconds=60)]
 
 
@@ -149,10 +154,10 @@ async def test_a_full_load_again_after_a_day(env: Setup) -> None:
     assert env.patterns() == {"@spam.example", "@firma.sk"}
     env.clock.advance(1)
     await env.refresher.refresh()
-    assert env.repo.calls == ["load", "changes", "load"]
+    assert env.repo.calls == ["load", "changes"] + ["changes"] + ["load", "changes"]
     assert env.patterns() == {"@spam.example"}
     await env.refresher.refresh()
-    assert env.repo.calls[3:] == ["changes"]
+    assert env.repo.calls[5:] == ["changes"]
 
 
 async def test_a_failed_load_at_start_uses_the_snapshot(env: Setup) -> None:
@@ -162,7 +167,7 @@ async def test_a_failed_load_at_start_uses_the_snapshot(env: Setup) -> None:
     assert (env.lists.origin, env.lists.index.entries()) == ("snapshot", [BLACK])
     env.repo.fail = False
     await env.refresher.refresh()
-    assert env.repo.calls == ["load", "load"]
+    assert env.repo.calls == ["load", "load", "changes"]
     assert (env.lists.origin, env.patterns()) == ("db", {"@spam.example", "@firma.sk"})
 
 
@@ -190,7 +195,7 @@ async def test_a_failure_after_a_load_keeps_the_index(env: Setup) -> None:
         env.clock.advance(seconds)
         await env.refresher.refresh()
         assert (env.lists.origin, env.lists.index) == ("db", index)
-    assert env.repo.calls == ["load", "changes", "load"]
+    assert env.repo.calls == ["load", "changes"] + ["changes"] + ["load"]
 
 
 async def test_the_time_the_database_is_down_is_reported(env: Setup) -> None:
@@ -216,7 +221,31 @@ async def test_a_failing_callback_does_not_stop_the_refresh(env: Setup) -> None:
 
 async def test_overlapping_refreshes_coalesce(env: Setup) -> None:
     await asyncio.gather(*(env.refresher.refresh() for _ in range(5)))
-    assert env.repo.calls == ["load", "changes"]
+    assert env.repo.calls == ["load", "changes"] + ["changes"]
+
+
+async def test_a_stream_of_events_does_not_hold_up_a_flush(env: Setup) -> None:
+    """Events that come faster than a read takes: the lock is free after each read."""
+    await env.refresher.refresh()
+    env.repo.delay = 0.03
+    tasks: list[asyncio.Task[None]] = []
+
+    async def events() -> None:
+        while True:
+            tasks.append(asyncio.create_task(env.refresher.on_event("lists-changed")))
+            await asyncio.sleep(0.01)
+    sender = asyncio.create_task(events())
+    try:
+        await asyncio.sleep(0.1)
+        env.lists.note_sent(JANO, [PARTNER], 365)
+        async with asyncio.timeout(2):
+            await env.refresher.flush()
+    finally:
+        sender.cancel()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(sender, *tasks, return_exceptions=True)
+    assert env.lists.unwritten() == 0
 
 
 async def test_only_the_event_of_the_lists_refreshes(env: Setup) -> None:
@@ -224,7 +253,7 @@ async def test_only_the_event_of_the_lists_refreshes(env: Setup) -> None:
     assert env.repo.calls == []
     assert EVENT_LISTS_CHANGED == "lists-changed"
     await env.refresher.on_event("lists-changed")
-    assert env.repo.calls == ["load"]
+    assert env.repo.calls == ["load", "changes"]
 
 
 async def test_database_work_and_index_builds_leave_the_event_loop(
@@ -245,7 +274,7 @@ async def test_database_work_and_index_builds_leave_the_event_loop(
     env.lists.note_sent(JANO, [PARTNER], 365)
     await env.refresher.flush()
     await env.refresher.purge()
-    assert env.repo.calls == ["load", "load", "changes", "write", "purge"]
+    assert env.repo.calls == ["load", "load", "changes", "changes", "write", "purge"]
     assert (env.repo.in_main_thread, built) == ({False}, {False})
 
 
@@ -267,23 +296,31 @@ async def test_an_entry_the_index_cannot_take_is_skipped(
 
 async def test_an_entry_deleted_while_its_renewal_waits_stays_deleted(env: Setup) -> None:
     """A full load does not show deletions, and the renewal is put back into the new index: the
-    deletions since the oldest waiting message are read with it."""
+    deletions since the oldest waiting message are read before that index is used."""
     sent_at = env.wall.now()
     env.lists.note_sent(JANO, [PARTNER, "other@firma.sk"], 365)
     env.repo.cursor = at(sent_at + 3600)
-    env.repo.removed = [KEY]  # deleted half an hour ago, by another instance
-    await env.refresher.refresh()
-    assert env.repo.calls == ["load", "changes"]
+    env.repo.removed = {KEY: sent_at + 1800}  # by another instance
+    env.repo.gates["changes"] = threading.Event()
+    refreshing = asyncio.create_task(env.refresher.refresh())
+    await reached(lambda: env.repo.calls == ["load", "changes"])
+    assert env.lists.origin == "none"  # the new index is not in use yet
+    env.repo.gates["changes"].set()
+    await refreshing
     assert env.repo.since == [at(sent_at)]
     assert env.patterns() == {"@spam.example", "@firma.sk", "other@firma.sk"}
 
 
-async def test_those_deletions_are_read_again_after_a_failure(env: Setup) -> None:
+async def test_a_deleted_entry_does_not_come_back_when_a_read_fails(env: Setup) -> None:
+    """The daily load succeeds, the read of the deletions does not: the old index stays."""
+    await env.refresher.refresh()
     sent_at = env.wall.now()
     env.lists.note_sent(JANO, [PARTNER], 365)
-    env.repo.cursor = at(sent_at + 3600)
-    env.repo.removed = [KEY]
-    load = env.repo.load
+    env.repo.removed = {KEY: sent_at + 1}
+    await env.refresher.refresh()
+    assert PARTNER not in env.patterns()
+    env.clock.advance(DAY)
+    index, load = env.lists.index, env.repo.load
 
     def load_then_fail() -> Loaded:
         loaded = load()
@@ -291,11 +328,36 @@ async def test_those_deletions_are_read_again_after_a_failure(env: Setup) -> Non
         return loaded
     env.repo.load = load_then_fail  # type: ignore[method-assign]
     await env.refresher.refresh()
-    assert PARTNER in env.patterns()
-    env.repo.fail = False
+    assert env.lists.index is index and PARTNER not in env.patterns()
+    env.repo.fail, env.repo.load = False, load  # type: ignore[method-assign]
+    env.repo.since.clear()
     await env.refresher.refresh()
+    assert env.repo.calls[-2:] == ["load", "changes"]
     assert env.repo.since == [at(sent_at)]
-    assert PARTNER not in env.patterns()
+    assert env.lists.index is not index and PARTNER not in env.patterns()
+
+
+@pytest.mark.parametrize("older_waits", [False, True])
+@pytest.mark.parametrize("deleted_after, stays", [(-5, True), (5, False)])
+async def test_a_message_sent_during_a_full_load(
+        env: Setup, older_waits: bool, deleted_after: int, stays: bool) -> None:
+    """Its entry survives the new index and an older deletion, but not a later one."""
+    started_at = env.wall.now()
+    if older_waits:
+        env.lists.note_sent(JANO, ["other@firma.sk"], 365)
+        env.wall.advance(60)
+    env.repo.cursor = at(env.wall.now() + 3600)
+    env.repo.gates["load"] = threading.Event()
+    refreshing = asyncio.create_task(env.refresher.refresh())
+    await reached(lambda: env.repo.calls == ["load"])
+    env.wall.advance(20)
+    env.lists.note_sent(JANO, [PARTNER], 365)
+    env.repo.removed = {KEY: env.wall.now() + deleted_after}
+    env.repo.gates["load"].set()
+    await refreshing
+    assert env.repo.since == [at(started_at)]
+    assert env.lists.origin == "db"
+    assert (PARTNER in env.patterns()) is stays
 
 
 async def test_an_entry_written_during_a_full_load_is_kept(env: Setup) -> None:
@@ -532,9 +594,35 @@ async def test_manual_changes_are_saved_at_once(env: Setup) -> None:
     assert saved(env) == {"@spam.example", "@firma.sk", "@more.example"}
     await env.refresher.refresh()  # the overlap shows the same change again
     assert saved(env) is None
-    env.repo.changed, env.repo.removed = [], [manual.key]
+    env.repo.changed, env.repo.removed = [], {manual.key: 1.0}
     await env.refresher.refresh()
     assert saved(env) == {"@spam.example", "@firma.sk"}
+
+
+async def test_a_deleted_automatic_entry_leaves_the_snapshot_at_once(env: Setup) -> None:
+    """A restart without the database would trust the address again, and erasing a mailbox's
+    entries would leave them in the file."""
+    env.repo.entries = [BLACK, auto(PARTNER)]
+    await env.refresher.refresh()
+    assert saved(env) == {"@spam.example", PARTNER}
+    env.clock.advance(60)
+    env.repo.removed = {KEY: 1.0}
+    await env.refresher.refresh()
+    assert saved(env) == {"@spam.example"}
+    await env.refresher.refresh()  # the overlap shows the same deletion again
+    assert saved(env) is None
+
+
+async def test_a_deletion_that_removes_nothing_is_not_saved(env: Setup) -> None:
+    """A newer message trusts the address again; the overlap repeats the deletion."""
+    await env.refresher.refresh()
+    saved(env)
+    env.lists.note_sent(JANO, [PARTNER], 365)
+    env.repo.removed = {KEY: env.wall.now() - 5}
+    for _ in range(2):
+        await env.refresher.refresh()
+        assert PARTNER in env.patterns()
+        assert saved(env) is None
 
 
 async def test_automatic_changes_are_saved_every_ten_minutes(env: Setup) -> None:
@@ -562,7 +650,7 @@ async def test_a_manual_change_saves_the_automatic_ones_too(env: Setup) -> None:
     saved(env)
     env.repo.changed = [auto("a@firma.sk")]
     await env.refresher.refresh()
-    env.repo.changed, env.repo.removed = [], [WHITE.key]
+    env.repo.changed, env.repo.removed = [], {WHITE.key: 1.0}
     await env.refresher.refresh()
     assert saved(env) == {"@spam.example", "a@firma.sk"}
 
@@ -575,11 +663,11 @@ async def test_a_failed_save_is_repeated(env: Setup, monkeypatch: pytest.MonkeyP
     saved(env)
     with monkeypatch.context() as patch:
         patch.setattr(refresher_mod, "save_list_snapshot", broken)
-        env.repo.changed, env.repo.removed = [], [WHITE.key]
+        env.repo.changed, env.repo.removed = [], {WHITE.key: 1.0}
         await env.refresher.refresh()
     assert (env.lists.origin, saved(env)) == ("db", None)
     assert "OSError" in caplog.text and "secret" not in caplog.text
-    env.repo.changed, env.repo.removed = [auto(PARTNER)], []  # does not put it off
+    env.repo.changed, env.repo.removed = [auto(PARTNER)], {}  # does not put it off
     await env.refresher.refresh()
     assert saved(env) == {"@spam.example", PARTNER}
 

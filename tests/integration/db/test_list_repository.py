@@ -80,14 +80,16 @@ def test_add_update_remove(repo: ListRepository, migrated_url: str) -> None:
     assert (row.hits, row.last_hit) == (0, None)
     assert repo.load().entries == [row.entry]
     changes = repo.changes(cursor)
-    assert (changes.entries, changes.removed) == ([row.entry], [])
+    assert (changes.entries, changes.removed) == ([row.entry], {})
 
     assert repo.remove(*PARTNER_KEY, actor="bob") is True
     assert repo.remove(*PARTNER_KEY, actor="bob") is False
     assert repo.load().entries == []
     assert repo.rows([ListName.WHITELIST]) == []
     changes = repo.changes(cursor)
-    assert (changes.entries, changes.removed) == ([], [PARTNER_KEY])
+    [row] = stored(migrated_url, list_entry)
+    assert changes.entries == []
+    assert changes.removed == {PARTNER_KEY: row.deleted_at.replace(tzinfo=UTC).timestamp()}
 
     audit = stored(migrated_url, audit_log)
     assert [(r.action, r.target, r.actor, r.instance) for r in audit] == [
@@ -148,7 +150,7 @@ def test_expired_entries_are_not_live(repo: ListRepository) -> None:
     assert repo.load().entries == [] and repo.rows([ListName.WHITELIST]) == []
     # An instance that still has the entry without its new expiry must drop it.
     changes = repo.changes(cursor)
-    assert (changes.entries, changes.removed) == ([], [PARTNER_KEY])
+    assert (changes.entries, changes.removed) == ([], {PARTNER_KEY: None})
     assert repo.remove(*PARTNER_KEY, actor="bob") is False
     assert add(repo, ListName.WHITELIST, PARTNER, JANO).created is True
 
@@ -360,7 +362,7 @@ def test_hits_do_not_count_as_changes(repo: ListRepository, migrated_url: str) -
     assert repo.write(hits(PARTNER_KEY, count=3, at=last)) == 0
     assert repo.write(hits(PARTNER_KEY, count=2, at=last - 30)) == 0  # of a slower instance
     changes = repo.changes(cursor)
-    assert (changes.entries, changes.removed) == ([], [])
+    assert (changes.entries, changes.removed) == ([], {})
     [row] = repo.rows([ListName.WHITELIST])
     assert (row.hits, row.last_hit) == (5, last)
 

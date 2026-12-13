@@ -118,8 +118,9 @@ class Lists:
         self._taken.remove(batch)
 
     def give_back(self, batch: Batch) -> None:
-        """The batch was not written: queue it again, behind what waits already, so that a batch
-        that fails every time does not stop the others."""
+        """The batch was not written: queue it again, behind what waits already. Only when more
+        than one batch waits do others get their turn before it fails again; a shorter queue is
+        one batch, and new entries fail with it."""
         self._taken.remove(batch)
         for address, sent in batch.sent.items():
             newer = self._sent.get(address, sent)
@@ -134,9 +135,10 @@ class Lists:
         return (len(self._sent) + len(self._hits)
                 + sum(len(batch.sent) + len(batch.hits) for batch in self._taken))
 
-    def unwritten_since(self) -> float | None:
-        """When the oldest message was sent whose entries are unwritten."""
-        return min((sent.at for _, sent in self._unwritten_entries()), default=None)
+    def unwritten_since(self) -> float:
+        """The time of the oldest unwritten message, or now: no message that is unwritten at a
+        later moment is older."""
+        return min((sent.at for _, sent in self._unwritten_entries()), default=self._clock())
 
     def _unwritten_entries(self) -> Iterator[tuple[tuple[str, str], Sent]]:
         for batch in self._taken:
@@ -154,12 +156,23 @@ class Lists:
                 index.put(_entry(address, scope, sent))
 
     def change(self, changes: Changes) -> None:
-        """Apply what changed in the database. A removed entry goes although a renewal of it is
-        unwritten: the database decides by their times which of the two was later."""
-        for key in changes.removed:
+        """Apply what changed in the database. Of a deletion and an unwritten message to the same
+        address the later one counts, as it will when the message is written."""
+        for key, deleted_at in changes.removed.items():
             self.index.drop(key)
+            name, address, scope = key
+            sent = self._last_sent(scope, address) if name is ListName.WHITELIST else None
+            # In whole seconds, as ListRepository.write compares them.
+            if sent is not None and (deleted_at is None or int(sent.at) > deleted_at):
+                self.index.put(_entry(address, scope, sent))
         for entry in changes.entries:
             self.index.put(entry)
+
+    def _last_sent(self, scope: str, address: str) -> Sent | None:
+        for queue in (self._sent, *(batch.sent for batch in reversed(self._taken))):
+            if (scope, address) in queue:
+                return queue[scope, address]
+        return None
 
 
 def _entry(address: str, scope: str, sent: Sent) -> ListEntry:

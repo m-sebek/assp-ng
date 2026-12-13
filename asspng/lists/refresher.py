@@ -62,15 +62,18 @@ class ListRefresher:
     # --- from the database ------------------------------------------------------------------
 
     async def refresh(self) -> None:
-        """Bring the index up to date. Never raises. Overlapping calls are coalesced."""
+        """Bring the index up to date. Never raises. Overlapping calls are coalesced: those that
+        wait for one read share the next. The lock is free after each read, so a stream of
+        events does not hold up a flush."""
         self._pending = True
         async with self._lock:
-            while self._pending:
-                self._pending = False
-                try:
-                    await self._refresh_once()
-                except Exception as exc:  # noqa: BLE001 - refresh must never raise
-                    log.warning("list refresh failed unexpectedly: %s", type(exc).__name__)
+            if not self._pending:  # a read that began after this call has served it
+                return
+            self._pending = False
+            try:
+                await self._refresh_once()
+            except Exception as exc:  # noqa: BLE001 - refresh must never raise
+                log.warning("list refresh failed unexpectedly: %s", type(exc).__name__)
 
     async def on_event(self, msg: str) -> None:
         if msg == EVENT_LISTS_CHANGED:
@@ -90,43 +93,37 @@ class ListRefresher:
         await self._save_if_due()
 
     async def _load(self) -> None:
-        index, cursor = await asyncio.to_thread(self._read_all)
+        """Read everything. This does not show deletions, and ``Lists.replace`` puts the
+        unwritten entries back: the deletions since the oldest unwritten message are read along
+        and applied before the new index answers anybody."""
+        since = self._lists.unwritten_since()
+        index, changes = await asyncio.to_thread(self._read_all, since)
         self._lists.replace(index, "db")
+        self._lists.change(changes)
+        self._cursor = changes.cursor
         self._loaded_at = self._save_at = self._clock()
-        self._cursor = cursor
-        unwritten_since = self._lists.unwritten_since()
-        if unwritten_since is not None:
-            # An entry may have been deleted while its renewal waited, and a full load does not
-            # show that: read the deletions since the oldest message that waits.
-            self._cursor = min(cursor, _utc(unwritten_since))
-            await self._load_changes(self._cursor)
 
-    def _read_all(self) -> tuple[ListIndex, datetime]:
+    def _read_all(self, since: float) -> tuple[ListIndex, Changes]:
         loaded = self._repo.load()
-        return _index_of(loaded.entries), loaded.cursor
+        return _index_of(loaded.entries), self._read_changes(min(loaded.cursor, _utc(since)))
 
     async def _load_changes(self, since: datetime) -> None:
         changes = await asyncio.to_thread(self._read_changes, since)
-        if changes.entries or changes.removed:
-            now = self._clock()
-            due = now if self._manual_differ(changes) else self._saved_at + _AUTO_SNAPSHOT_S
-            self._save_at = due if self._save_at is None else min(self._save_at, due)
+        known = self._lists.index.get
+        keys = [*changes.removed, *(entry.key for entry in changes.entries)]
+        before = [known(key) for key in keys]
         self._lists.change(changes)
         self._cursor = changes.cursor
+        if keys:
+            urgent = any(_is_urgent(old, known(key)) for key, old in zip(keys, before))
+            due = self._clock() if urgent else self._saved_at + _AUTO_SNAPSHOT_S
+            self._save_at = due if self._save_at is None else min(self._save_at, due)
 
     def _read_changes(self, since: datetime) -> Changes:
         changes = self._repo.changes(since)
         usable = _index_of(changes.entries)
         return replace(changes, entries=[entry for entry in changes.entries
                                          if usable.get(entry.key) is not None])
-
-    def _manual_differ(self, changes: Changes) -> bool:
-        """Whether the changes add, alter or remove a manual entry. Two reads overlap, so a
-        change can come twice."""
-        known = self._lists.index.get
-        return (any(_is_manual(known(key)) for key in changes.removed)
-                or any((_is_manual(entry) or _is_manual(known(entry.key)))
-                       and entry != known(entry.key) for entry in changes.entries))
 
     async def _on_failure(self) -> None:
         now = self._clock()
@@ -140,8 +137,8 @@ class ListRefresher:
             log.warning("on_db_down callback failed: %s", type(exc).__name__)
 
     async def _save_if_due(self) -> None:
-        """Save the snapshot: at once after a change by hand, for automatic entries at most
-        every 10 minutes."""
+        """Save the snapshot: at once after an urgent change, for the others at most every 10
+        minutes."""
         if self._save_at is None or self._clock() < self._save_at:
             return
         entries = self._lists.index.entries()
@@ -228,8 +225,10 @@ def _index_of(entries: Iterable[ListEntry]) -> ListIndex:
     return index
 
 
-def _is_manual(entry: ListEntry | None) -> bool:
-    return entry is not None and not entry.auto
+def _is_urgent(old: ListEntry | None, new: ListEntry | None) -> bool:
+    """Whether the snapshot must show this change of an entry now: a removal, or anything done
+    to a manual entry. Two reads overlap, so a change can come twice; then nothing differs."""
+    return old != new and (new is None or not new.auto or (old is not None and not old.auto))
 
 
 def _utc(at: float) -> datetime:
