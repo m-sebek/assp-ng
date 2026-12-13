@@ -50,7 +50,7 @@ class ListRefresher:
         # Reads and writes take turns: what a full load did not see is still unwritten, and
         # ``Lists.replace`` puts it back.
         self._lock = asyncio.Lock()
-        self._pending = False
+        self._refresh_waits = False  # a refresh waits for the lock
         self._cursor: datetime | None = None  # of the last read; None: nothing loaded yet
         self._loaded_at = 0.0
         self._down_since: float | None = None
@@ -62,18 +62,24 @@ class ListRefresher:
     # --- from the database ------------------------------------------------------------------
 
     async def refresh(self) -> None:
-        """Bring the index up to date. Never raises. Overlapping calls are coalesced: those that
-        wait for one read share the next. The lock is free after each read, so a stream of
-        events does not hold up a flush."""
-        self._pending = True
-        async with self._lock:
-            if not self._pending:  # a read that began after this call has served it
-                return
-            self._pending = False
-            try:
-                await self._refresh_once()
-            except Exception as exc:  # noqa: BLE001 - refresh must never raise
-                log.warning("list refresh failed unexpectedly: %s", type(exc).__name__)
+        """Bring the index up to date. Never raises.
+
+        While one call reads, one more waits for its turn. Any further call returns at once: the
+        read of the waiting one begins after it and serves it too. So a write waits for two
+        reads at most, however fast events come."""
+        if self._refresh_waits:
+            return
+        self._refresh_waits = True
+        try:
+            await self._lock.acquire()
+        finally:  # also when cancelled: the mark left behind would stop every later refresh
+            self._refresh_waits = False
+        try:
+            await self._refresh_once()
+        except Exception as exc:  # noqa: BLE001 - refresh must never raise
+            log.warning("list refresh failed unexpectedly: %s", type(exc).__name__)
+        finally:
+            self._lock.release()
 
     async def on_event(self, msg: str) -> None:
         if msg == EVENT_LISTS_CHANGED:

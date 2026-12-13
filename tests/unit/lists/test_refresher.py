@@ -225,7 +225,8 @@ async def test_overlapping_refreshes_coalesce(env: Setup) -> None:
 
 
 async def test_a_stream_of_events_does_not_hold_up_a_flush(env: Setup) -> None:
-    """Events that come faster than a read takes: the lock is free after each read."""
+    """Events that come faster than reads, for a while: the write waits for the read that runs
+    and for one more, not for a read per event."""
     await env.refresher.refresh()
     env.repo.delay = 0.03
     tasks: list[asyncio.Task[None]] = []
@@ -236,16 +237,65 @@ async def test_a_stream_of_events_does_not_hold_up_a_flush(env: Setup) -> None:
             await asyncio.sleep(0.01)
     sender = asyncio.create_task(events())
     try:
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(0.6)
         env.lists.note_sent(JANO, [PARTNER], 365)
-        async with asyncio.timeout(2):
+        env.repo.calls.clear()
+        async with asyncio.timeout(10):
             await env.refresher.flush()
     finally:
         sender.cancel()
         for task in tasks:
             task.cancel()
         await asyncio.gather(sender, *tasks, return_exceptions=True)
+    assert env.repo.calls.index("write") <= 2
     assert env.lists.unwritten() == 0
+
+
+async def test_one_waiting_refresh_serves_the_later_calls(env: Setup) -> None:
+    """They return at once: its read begins after them and shows what they were called for."""
+    env.repo.gates["load"] = threading.Event()
+    reading = asyncio.create_task(env.refresher.refresh())
+    await reached(lambda: env.repo.calls == ["load"])
+    waiting = asyncio.create_task(env.refresher.refresh())
+    await asyncio.sleep(0)
+    env.repo.changed = [auto(PARTNER)]
+    async with asyncio.timeout(1):
+        for _ in range(3):
+            await env.refresher.refresh()  # for example the periodic one
+    assert env.repo.calls == ["load"]
+    env.repo.gates["load"].set()
+    await asyncio.gather(reading, waiting)
+    assert env.repo.calls == ["load", "changes"] + ["changes"]
+    assert PARTNER in env.patterns()
+
+
+async def test_a_cancelled_wait_does_not_stop_the_refreshing(env: Setup) -> None:
+    env.repo.gates["load"] = threading.Event()
+    reading = asyncio.create_task(env.refresher.refresh())
+    await reached(lambda: env.repo.calls == ["load"])
+    waiting = asyncio.create_task(env.refresher.refresh())
+    await asyncio.sleep(0)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    env.repo.gates["load"].set()
+    await reading
+    env.repo.calls.clear()
+    await env.refresher.refresh()
+    assert env.repo.calls == ["changes"]
+
+
+async def test_a_cancelled_read_does_not_stop_the_refreshing(env: Setup) -> None:
+    env.repo.gates["load"] = threading.Event()
+    reading = asyncio.create_task(env.refresher.refresh())
+    await reached(lambda: env.repo.calls == ["load"])
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+    env.repo.gates["load"].set()
+    async with asyncio.timeout(5):
+        await env.refresher.refresh()
+    assert env.lists.origin == "db"
 
 
 async def test_only_the_event_of_the_lists_refreshes(env: Setup) -> None:
