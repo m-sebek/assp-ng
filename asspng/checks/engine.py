@@ -11,8 +11,9 @@ so a relay never collects IP score itself (spec 5.4).
 
 Debug output (spec 8.11): every check decision goes to the context's tap as one ``CHK`` line
 with the phase, the check, its outcome (pass, error, exempt, reject, tempfail, would-reject,
-monitor or score), the hit's effective message and IP scores and the duration in ms. Reaching
-the score limit is a decision of its own (check ``score_limit``).
+monitor, score or, for a hit that trust takes back, taken), the hit's effective message and IP
+scores and the duration in ms. Reaching the score limit is a decision of its own (check
+``score_limit``), and so is the settled trust level (check ``trust``).
 
 Ruling R34: a check whose evidence the proxy could not produce because of its own resources
 (``CheckResult.unevaluated``, or ``Unevaluated`` raised) is neither a pass nor a failure. Its
@@ -24,6 +25,23 @@ block-mode check that was evaluated rejects (that rejection wins), and the score
 not decide (a missing check could carry a bonus). The IP scores of the end-of-DATA phases
 are held until the message's outcome is known and dropped with that 451: the retry is
 checked again.
+
+Trust (spec 5 of the lists design): the ``TrustGate`` says at the start of HEADER whether the
+message is a *candidate*, one that could be trusted at all. Any other message is handled as
+above. For a candidate all HEADER checks run, but what they found (hits, bonuses, notes of
+unevaluated results) waits. Then the gate settles the level, what the level covers is taken
+back from the earlier phases, and the waiting results are applied in their order by the same
+method that applies a result at once: the first rejection that remains is the answer. An
+unevaluated result marks the transaction at once all the same, because later checks read
+``affected``; the settlement removes the checks that the level takes back. In BODY the level
+is known, so each result is covered as it arrives. With level NONE all of this gives exactly
+what a message that is no candidate gets. The trust bonus is part of the score once and is
+computed anew at the end of HEADER and of BODY, so it is never spent before the points it
+should offset exist.
+
+A protected network (spec 5.5) gets no IP score from the checks of messages, whoever sent the
+message; the gate is asked right before such a score would be sent, once per transaction and
+network. An error in the gate is reported as ``trust`` and means no trust.
 """
 from __future__ import annotations
 
@@ -31,7 +49,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
 from asspng.checks.base import (
@@ -42,9 +60,13 @@ from asspng.checks.base import (
     Mode,
     Phase,
     SessionInfo,
+    TransactionInfo,
+    TrustGate,
+    TrustOutcome,
     Unevaluated,
     spared_from_ip_score,
 )
+from asspng.checks.coverage import ABUSE_CHECKS, Effect, Level, check_of, effect, floor_points
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net, net_for
 from asspng.log.debug import CHK
@@ -79,10 +101,21 @@ class Decision:
     would_reject: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class _Ran:
+    """A check that ran, with what applying its result needs."""
+
+    check: Check
+    settings: CheckSettings
+    result: CheckResult
+    ms: float
+
+
 class CheckEngine:
     """``on_error(name, exc)`` hears of a check that failed (and of broken settings);
     ``on_timeout(name, exc)`` of one that ran out of time or found the check pool full, which
-    is a busy or slow environment, not a failure (review I7). Both outcomes are neutral."""
+    is a busy or slow environment, not a failure (review I7). Both outcomes are neutral.
+    ``trust`` says which messages and networks are trusted; without it none is."""
 
     def __init__(
         self,
@@ -90,15 +123,21 @@ class CheckEngine:
         ip_score_sink: Callable[[CheckContext, int, str, str], Awaitable[None]],
         on_error: Callable[[str, BaseException], None],
         on_timeout: Callable[[str, BaseException], None] | None = None,
+        *,
+        trust: TrustGate | None = None,
     ) -> None:
         self._checks = tuple(checks)
         self._sink = ip_score_sink
         self._on_error = on_error
         self._on_timeout = on_timeout or _ignore
+        self._trust = trust
 
     async def run_phase(self, phase: Phase, ctx: CheckContext) -> Decision:
         notes: list[str] = []
         testmode = bool(self._read(ctx, "testmode"))
+        # The trust gate, when this HEADER phase is to be settled; the results that wait for it.
+        gate = self._gate(ctx) if phase is Phase.HEADER else None
+        waiting: list[_Ran] = []
         for check in self._checks:
             if phase not in check.phases:
                 continue
@@ -113,24 +152,25 @@ class CheckEngine:
             started = time.perf_counter()
             result = await self._run_check(check, ctx, phase, settings.timeout_s)
             ms = (time.perf_counter() - started) * 1000
-            if result is not None and result.unevaluated:
-                self._unevaluated(check, ctx, settings, result.unevaluated, phase, testmode,
-                                  notes, ms)
+            if result is None:
+                _tap(ctx, phase, check.name, "error", ms=ms)
                 continue
-            if result is not None and result.bonus:
-                self._bonus(check, ctx, settings, result, phase)
-            if result is None or not result.hit:
-                _tap(ctx, phase, check.name, "error" if result is None else "pass", ms=ms)
+            ran = _Ran(check, settings, result, ms)
+            if result.unevaluated:
+                self._unevaluated(ran, ctx, phase, testmode)
+            if gate is not None and (result.hit or result.bonus or result.unevaluated):
+                waiting.append(ran)
                 continue
-            await self._ip_score(ctx, settings, result, phase)
-            ended = self._apply(check, ctx, settings, result, testmode, notes)
-            _tap(ctx, phase, check.name, _hit_outcome(settings.mode, testmode, result),
-                 score=result.msg_score or settings.msg_score,
-                 ip_score=result.ip_score or settings.ip_score, ms=ms, reason=result.reason)
-            if ended is not None:  # an evaluated check decided: it wins over R34's 451
-                self._record(ctx, notes)
-                await self._release_ip(ctx)
-                return Decision(ended[0], ended[1], tuple(notes))
+            ended = await self._apply_result(ran, ctx, phase, testmode, notes)
+            if ended is not None:
+                return await self._decided(ctx, notes, ended)
+        if gate is not None:
+            await self._settle(gate, ctx, phase)
+            for ran in waiting:
+                ended = await self._apply_result(ran, ctx, phase, testmode, notes)
+                if ended is not None:
+                    return await self._decided(ctx, notes, ended)
+        self._sum_up_trust(ctx)
         txn = ctx.txn
         if txn is not None and txn.affected and phase in _END_OF_DATA:
             self._record(ctx, notes)
@@ -148,13 +188,106 @@ class CheckEngine:
             return Decision(Outcome.REJECT, rejected, tuple(notes))
         return Decision(Outcome.CONTINUE, None, tuple(notes))
 
-    def _unevaluated(self, check: Check, ctx: CheckContext, settings: CheckSettings,
-                     reason: str, phase: Phase, testmode: bool, notes: list[str],
-                     ms: float) -> None:
+    async def _decided(self, ctx: CheckContext, notes: list[str],
+                       ended: tuple[Outcome, Reply]) -> Decision:
+        """The end of a phase on a check's evidence: it wins over ruling R34's 451."""
+        self._sum_up_trust(ctx)
+        self._record(ctx, notes)
+        await self._release_ip(ctx)
+        return Decision(ended[0], ended[1], tuple(notes))
+
+    async def _apply_result(self, ran: _Ran, ctx: CheckContext, phase: Phase, testmode: bool,
+                            notes: list[str]) -> tuple[Outcome, Reply] | None:
+        """Apply what one check found, as far as the message's trust level lets it count;
+        return (outcome, reply) when it ends the phase. The only place where a result takes
+        effect: at once, or for a candidate's HEADER phase after the settlement."""
+        check, settings, result = ran.check, ran.settings, ran.result
+        treatment = effect(check.name, _level(ctx))
+        if result.unevaluated:
+            if treatment is not Effect.TAKEN and testmode and _tempfails(ran, ctx, phase):
+                note = f"{check.name}: not evaluated ({result.unevaluated})"
+                notes.append(note)
+                _log.info("s=%s would tempfail: %s", ctx.session.session_id, note)
+            return None
+        if result.bonus:
+            self._bonus(check, ctx, settings, result, phase)
+        if not result.hit:
+            _tap(ctx, phase, check.name, "pass", ms=ran.ms)
+            return None
+        if treatment is Effect.TAKEN and ctx.txn is not None:
+            points = 0
+            if settings.mode in (Mode.BLOCK, Mode.SCORE):
+                points = result.msg_score or settings.msg_score
+            _cover(ctx.txn, check.name, points)
+            _tap(ctx, phase, check.name, "taken", score=points, ms=ran.ms, reason=result.reason)
+            return None
+        if treatment is Effect.SCORES and ctx.txn is not None:
+            if _blocks(settings.mode, result) and check.name not in ctx.txn.softened:
+                ctx.txn.softened.append(check.name)
+            result = replace(result, score_only=True, enforce=False)
+        await self._ip_score(check, ctx, settings, result, phase)
+        ended = self._apply(check, ctx, settings, result, testmode, notes)
+        _tap(ctx, phase, check.name, _hit_outcome(settings.mode, testmode, result),
+             score=result.msg_score or settings.msg_score,
+             ip_score=result.ip_score or settings.ip_score, ms=ran.ms, reason=result.reason)
+        return ended
+
+    def _gate(self, ctx: CheckContext) -> TrustGate | None:
+        """The trust gate when the message is a candidate (spec 5.1), else None."""
+        if self._trust is None or ctx.txn is None:
+            return None
+        try:
+            return self._trust if self._trust.candidate(ctx) else None
+        except Exception as exc:
+            self._on_error("trust", exc)
+            return None
+
+    async def _settle(self, gate: TrustGate, ctx: CheckContext, phase: Phase) -> None:
+        """Fix the trust level of a candidate and take back what it covers so far."""
+        txn = ctx.txn
+        assert txn is not None  # only a transaction is a candidate
+        started = time.perf_counter()
+        try:
+            txn.trust = await gate.settle(ctx)
+        except Exception as exc:  # CancelledError propagates
+            self._on_error("trust", exc)
+            txn.trust = TrustOutcome(label="none(error)")
+        level, label = txn.trust.level, txn.trust.label
+        _tap(ctx, phase, "trust", level.name.lower(),
+             ms=(time.perf_counter() - started) * 1000, reason=label)
+        if level is not Level.NONE:
+            _take_back(txn, level)
+
+    def _sum_up_trust(self, ctx: CheckContext) -> None:
+        """Bring the trust bonus of a settled message up to date (spec 5.3: it never takes the
+        score below the floor) and write its maillog fields (spec 5.6)."""
+        txn = ctx.txn
+        if txn is None or txn.trust is None:
+            return
+        level = txn.trust.level
+        note = f"trust: {level.name.lower()}"
+        if txn.trust_bonus:
+            txn.reasons.remove((note, txn.trust_bonus))
+            txn.score -= txn.trust_bonus
+            txn.trust_bonus = 0
+        score = txn.score
+        if level is not Level.NONE:
+            spare = max(0, score - floor_points(txn.reasons, level))
+            txn.trust_bonus = -min(_as_int(self._read(ctx, "trust.bonus")), spare)
+            if txn.trust_bonus:
+                _add_score(ctx, note, txn.trust_bonus)
+        txn.log["trust"] = txn.trust.label
+        txn.log["untrusted"] = str(score + sum(txn.covered.values()))
+        if txn.covered or txn.softened:
+            txn.log["covered"] = ",".join(
+                [f"{check}:{points}" for check, points in txn.covered.items()] + txn.softened)
+
+    def _unevaluated(self, ran: _Ran, ctx: CheckContext, phase: Phase, testmode: bool) -> None:
         """A result the proxy could not produce (ruling R34): recorded on the transaction
         for the checks that depend on it, logged with the client network and counted; in
-        block or score mode the check is affected (under ``testmode`` only noted)."""
-        txn = ctx.txn
+        block or score mode the check is affected (under ``testmode`` only noted, by
+        ``_apply_result``), unless the trust level is known and takes the check back."""
+        check, reason, txn = ran.check, ran.result.unevaluated, ctx.txn
         session_id = ctx.session.session_id
         _log.info("s=%s check %s not evaluated (network %s): %s", session_id, check.name,
                   admission_net(ctx), reason)
@@ -164,18 +297,13 @@ class CheckEngine:
                 services.health(f"unevaluated_{check.name}")
             except Exception as exc:
                 self._on_error("health", exc)
-        _tap(ctx, phase, check.name, "unevaluated", ms=ms, reason=reason)
+        _tap(ctx, phase, check.name, "unevaluated", ms=ran.ms, reason=reason)
         if txn is None:
             return
         txn.unevaluated.setdefault(check.name, reason)
-        if settings.mode not in (Mode.BLOCK, Mode.SCORE) or phase not in _END_OF_DATA:
-            return  # before DATA only noted: the 451 is the end of DATA's answer
-        if testmode:
-            note = f"{check.name}: not evaluated ({reason})"
-            notes.append(note)
-            _log.info("s=%s would tempfail: %s", session_id, note)
-            return
-        txn.affected.append(check.name)
+        if (_tempfails(ran, ctx, phase) and not testmode
+                and effect(check.name, _level(ctx)) is not Effect.TAKEN):
+            txn.affected.append(check.name)
 
     def prefetch(self, trigger: Phase, ctx: CheckContext) -> None:
         """Let the checks that want it start early lookups; never raises."""
@@ -247,30 +375,53 @@ class CheckEngine:
             self._on_error(check.name, exc)
             return None
 
-    async def _ip_score(self, ctx: CheckContext, settings: CheckSettings,
+    async def _ip_score(self, check: Check, ctx: CheckContext, settings: CheckSettings,
                         result: CheckResult, phase: Phase) -> None:
         score = result.ip_score or settings.ip_score
         net = result.ip_net or net_for(ctx)
         if score <= 0 or result.skip_ip_score or not net or _spared(ctx.session):
             return
         if ctx.txn is not None and phase in _END_OF_DATA:  # sent with the outcome (R34)
-            ctx.txn.held_ip.append((score, result.reason, net))
+            ctx.txn.held_ip.append((score, result.reason, net, check.name))
             return
-        await self._send_ip(ctx, score, result.reason, net)
+        await self._send_ip(ctx, score, result.reason, net, check.name)
 
     async def _release_ip(self, ctx: CheckContext) -> None:
         """Send the IP scores held during the end-of-DATA phases."""
         if ctx.txn is None:
             return
         held, ctx.txn.held_ip = ctx.txn.held_ip, []
-        for score, reason, net in held:
-            await self._send_ip(ctx, score, reason, net)
+        for score, reason, net, check in held:
+            await self._send_ip(ctx, score, reason, net, check)
 
-    async def _send_ip(self, ctx: CheckContext, score: int, reason: str, net: str) -> None:
+    async def _send_ip(self, ctx: CheckContext, score: int, reason: str, net: str,
+                       check: str) -> None:
+        if check not in ABUSE_CHECKS and await self._protected(ctx, net):
+            return
         try:
             await self._sink(ctx, score, reason, net)
         except Exception as exc:
             self._on_error("ip_score", exc)
+
+    async def _protected(self, ctx: CheckContext, net: str) -> bool:
+        """Whether trusted mail protects ``net`` from the IP scores of message checks (spec
+        5.5): this message itself, or an earlier one. Asked once per transaction."""
+        gate, txn = self._trust, ctx.txn
+        if gate is None:
+            return False
+        if txn is not None:
+            if txn.trust is not None and txn.trust.protects and net == net_for(ctx):
+                return True
+            if net in txn.protected_nets:
+                return txn.protected_nets[net]
+        try:
+            protected = await gate.protected(ctx, net)
+        except Exception as exc:
+            self._on_error("trust", exc)
+            protected = False
+        if txn is not None:
+            txn.protected_nets[net] = protected
+        return protected
 
     def _read(self, ctx: CheckContext, key: str) -> object:
         """Read a policy setting; on error report it and use the built-in default."""
@@ -287,8 +438,7 @@ class CheckEngine:
         """Apply one hit; return (outcome, reply) when it ends the phase."""
         note = f"{check.name}: {result.reason}"
         mode = settings.mode
-        blocks = (mode is Mode.BLOCK and not result.score_only) or (
-            mode is Mode.SCORE and result.enforce)
+        blocks = _blocks(mode, result)
         if blocks and not testmode:
             if result.temporary:
                 return Outcome.TEMPFAIL, result.reply or R_TEMPFAIL
@@ -363,10 +513,57 @@ def _spared(session: SessionInfo) -> bool:
     return spared_from_ip_score(session)
 
 
+def _blocks(mode: Mode, result: CheckResult) -> bool:
+    """Whether a hit refuses the message (unless ``testmode`` only notes it)."""
+    return (mode is Mode.BLOCK and not result.score_only) or (
+        mode is Mode.SCORE and result.enforce)
+
+
+def _tempfails(ran: _Ran, ctx: CheckContext, phase: Phase) -> bool:
+    """Whether a result that was not evaluated makes the message a 451 (ruling R34). Before
+    DATA it is only recorded: the 451 is the end of DATA's answer."""
+    return (ctx.txn is not None and phase in _END_OF_DATA
+            and ran.settings.mode in (Mode.BLOCK, Mode.SCORE))
+
+
+def _level(ctx: CheckContext) -> Level:
+    """The settled trust level of the message; NONE before that and without a candidate."""
+    if ctx.txn is None or ctx.txn.trust is None:
+        return Level.NONE
+    return ctx.txn.trust.level
+
+
+def _cover(txn: TransactionInfo, check: str, points: int) -> None:
+    txn.covered[check] = txn.covered.get(check, 0) + points
+
+
+def _take_back(txn: TransactionInfo, level: Level) -> None:
+    """Take back what the checks that ``level`` covers left on the message before the
+    settlement: points and notes of the earlier phases, and the 451 of unevaluated ones. A
+    negative score is a check's bonus, which always stays. There is no mark to take back: the
+    covered checks that run before DATA run before there is a transaction to mark."""
+    reasons, txn.reasons = txn.reasons, []
+    for note, points in reasons:
+        if points > 0 and effect(check_of(note), level) is Effect.TAKEN:
+            txn.score -= points
+            _cover(txn, check_of(note), points)
+        else:
+            txn.reasons.append((note, points))
+    notes, txn.would_reject = txn.would_reject, []
+    for note in notes:
+        if effect(check_of(note), level) is Effect.TAKEN:
+            _cover(txn, check_of(note), 0)
+        else:
+            txn.would_reject.append(note)
+    txn.affected = [check for check in txn.affected if effect(check, level) is not Effect.TAKEN]
+    # An earlier phase may have reached the warning level with points that are gone now or that
+    # the bonus offsets; the end of this phase decides again (a mark stays).
+    txn.warn = bool(txn.marks)
+
+
 def _hit_outcome(mode: Mode, testmode: bool, result: CheckResult) -> str:
     """The debug name of what a hit did (see ``CheckEngine._apply``)."""
-    blocks = (mode is Mode.BLOCK and not result.score_only) or (
-        mode is Mode.SCORE and result.enforce)
+    blocks = _blocks(mode, result)
     if blocks and not testmode:
         return "tempfail" if result.temporary else "reject"
     if blocks or mode is Mode.TEST:

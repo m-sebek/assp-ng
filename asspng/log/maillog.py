@@ -29,10 +29,11 @@ class MaillogRecord:
     result: str
     mta: str
     duration_s: float
-    extra: dict[str, str] = field(default_factory=dict)  # spf dkim dmarc dnsbl grey
+    extra: dict[str, str] = field(default_factory=dict)  # see _EXTRA_KEYS
 
 
-_EXTRA_KEYS = ("spf", "dkim", "dmarc", "dnsbl", "grey")
+# Right after the score: what trust did with it (spec 5.6), then the checks' own fields.
+_EXTRA_KEYS = ("untrusted", "trust", "covered", "spf", "dkim", "dmarc", "dnsbl", "grey")
 
 
 def _is_control(ch: str) -> bool:

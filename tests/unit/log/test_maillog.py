@@ -175,6 +175,14 @@ def test_extra_fields_follow_the_score_in_a_fixed_order() -> None:
             "dnsbl=a.example,b.example grey=new result=accepted") in line
 
 
+def test_the_trust_fields_come_right_after_the_score() -> None:
+    rec = make(score=10, extra={"dnsbl": "a.example", "covered": "dnsbl:50,regex_black",
+                                "trust": "whitelist(author,user)", "untrusted": "90"})
+    assert ("score=10 untrusted=90 trust=whitelist(author,user) "
+            "covered=dnsbl:50,regex_black dnsbl=a.example result=accepted"
+            ) in format_maillog(rec)
+
+
 def test_absent_and_unknown_extra_keys_are_omitted() -> None:
     line = format_maillog(make(extra={"dkim": "none", "other": "x"}))
     assert "score=0 dkim=none result=accepted" in line

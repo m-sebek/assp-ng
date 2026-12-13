@@ -11,8 +11,10 @@ from asspng.auth.results import AuthResults
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import Policy
 from asspng.config.registry import Level, Registry
+from asspng.checks.coverage import Level as TrustLevel
 from asspng.checks.pool import Ticket
 from asspng.config.settings import REGISTRY
+from asspng.lists.model import ListEntry
 from asspng.net.dns import PtrResult
 from asspng.net.ipnet import IPAddress, is_private
 from asspng.proxy.buffer import MessageBuffer
@@ -122,6 +124,16 @@ class CheckSettings:
     timeout_s: float
 
 
+@dataclass(frozen=True)
+class TrustOutcome:
+    """How far a message is trusted, settled once at the end of the HEADER phase (spec 5)."""
+
+    level: TrustLevel = TrustLevel.NONE
+    label: str = ""  # maillog: "whitelist(author,user)", "none(author:fail)"; no address
+    protects: bool = False  # spec 5.5: protect this message's network from now on
+    entries: tuple[ListEntry, ...] = ()  # the entries used, for the hit counters
+
+
 @dataclass
 class SessionInfo:
     session_id: str
@@ -186,13 +198,22 @@ class TransactionInfo:
     # that says so, as SPF without an originating address): a missing result of any other
     # check is read as not evaluated (ruling R35: a missing result is never neutral).
     skipped: set[str] = field(default_factory=set)
-    # The IP scores of the end-of-DATA phases, sent once the message's outcome is known: a
-    # message tempfailed as not checked adds none (its retry is checked again).
-    held_ip: list[tuple[int, str, str]] = field(default_factory=list)
+    # The IP scores of the end-of-DATA phases (points, reason, network, check), sent once the
+    # message's outcome is known: a message tempfailed as not checked adds none (its retry is
+    # checked again).
+    held_ip: list[tuple[int, str, str, str]] = field(default_factory=list)
     spf_ticket: Ticket | None = None  # the admission record of this transaction's SPF job
     authors: tuple[str, ...] | None = None  # the From: addresses (``message.authors``)
     author_domains: AuthorDomains | None = None  # ``message.transaction_author_domains``
     local_domains: tuple[str, ...] | None = None  # ``sender.local_sender_domains``
+    # Trust (spec 5): the settled outcome, None unless the message is a candidate; the points
+    # taken back per check; the checks whose rejection became points; the trust bonus within
+    # ``score`` (<= 0); and whether each network asked about is protected (spec 5.5).
+    trust: TrustOutcome | None = None
+    covered: dict[str, int] = field(default_factory=dict)
+    softened: list[str] = field(default_factory=list)
+    trust_bonus: int = 0
+    protected_nets: dict[str, bool] = field(default_factory=dict)
 
 
 @dataclass
@@ -226,6 +247,22 @@ class CheckContext:
         if self.sender_policy is not None:
             return self.sender_policy.values[key]
         return self.registry.coerce(key, self.registry.get(key).default)
+
+
+class TrustGate(Protocol):
+    """Who is trusted: the engine asks, and treats an error as no trust (spec 10)."""
+
+    def candidate(self, ctx: CheckContext) -> bool:
+        """Whether the message could be trusted at all (start of HEADER; no I/O wait)."""
+        ...
+
+    async def settle(self, ctx: CheckContext) -> TrustOutcome:
+        """The final level of a candidate, once SPF, DKIM and DMARC are known."""
+        ...
+
+    async def protected(self, ctx: CheckContext, net: str) -> bool:
+        """Whether trusted mail came from ``net`` lately (spec 5.5)."""
+        ...
 
 
 class Check(Protocol):
