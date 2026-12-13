@@ -129,12 +129,12 @@ def _db_call(call: Callable[[], _T]) -> _T:
         raise CliError(1, f"the database operation failed ({type(exc).__name__})") from None
 
 
-def _publish_domains_changed(deps: Deps, config: ConfigSnapshot) -> None:
+def _publish_event(deps: Deps, config: ConfigSnapshot, event: str) -> None:
     async def publish() -> None:
         store = deps.store_factory(_text(config, "redis.url"), _text(config, "redis.key_prefix"),
                                    int(str(config.get("redis.op_timeout_ms"))) / 1000)
         try:
-            await store.publish("events", "domains-changed")
+            await store.publish("events", event)
         finally:
             close = getattr(store, "close", None)
             if close is not None:
@@ -145,6 +145,10 @@ def _publish_domains_changed(deps: Deps, config: ConfigSnapshot) -> None:
     except Exception as exc:
         _warn(f"the change is saved but the proxy was not notified ({type(exc).__name__}); "
               "it picks the change up at its next periodic refresh")
+
+
+def _publish_domains_changed(deps: Deps, config: ConfigSnapshot) -> None:
+    _publish_event(deps, config, "domains-changed")
 
 
 def _check_domain(text: str) -> None:

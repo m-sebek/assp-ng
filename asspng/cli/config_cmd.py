@@ -38,6 +38,8 @@ from asspng.config.model import ConfigSnapshot
 from asspng.config.registry import Level, Setting
 from asspng.config.settings import REGISTRY
 from asspng.db.migrate import upgrade
+from asspng.auth.psl import PublicSuffixList
+from asspng.db.lists import ListRepository
 from asspng.db.repository import DomainRepository, write_audit
 from asspng.domains.index import DomainEntry, DomainIndex, load_snapshot
 from asspng.net.lookup import AsyncDns, Dns
@@ -83,6 +85,8 @@ class Deps:
     # operations commands (ops_cmd)
     upgrade: Callable[[str], None] = upgrade
     repo_factory: Callable[[str, str], DomainRepository] = DomainRepository
+    list_repo_factory: Callable[[str, str], ListRepository] = ListRepository
+    psl_factory: Callable[[], PublicSuffixList] = PublicSuffixList.load
     store_factory: Callable[[str, str, float], StateStore] = RedisStore
     control: Callable[..., Awaitable[object]] = control_request
     alerter_factory: Callable[..., Alerter] = Alerter
