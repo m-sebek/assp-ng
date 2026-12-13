@@ -347,7 +347,8 @@ def test_control_socket_errors_print_hint(run: Callable[..., int], env: Env,
 
 STATUS = {
     "status": "degraded", "instance": "mx1", "mode": "DEGRADED", "redis": "down", "db": "ok",
-    "domains": {"source": "db", "count": 3}, "backends": {"inbound": "ok", "sub": "down"},
+    "domains": {"source": "db", "count": 3}, "lists": {"source": "snapshot", "count": 1204},
+    "backends": {"inbound": "ok", "sub": "down"},
     "sessions": 4, "rss_mb": 123.4, "uptime_s": 93784, "debug_rules": 1,
     "certificates": {"mx": {"days_left": 40}}, "counters": {"rejected": 9, "accepted": 100},
 }
@@ -362,6 +363,17 @@ def test_status_table(run: Callable[..., int], env: Env,
                  "inbound", "sub", "sessions", "rss_mb", "123.4", "uptime", "1d 2h 3m",
                  "debug_rules", "certificates", "mx", "40", "counters", "rejected", "9"):
         assert word in out, word
+    lines = [line.split(None, 1) for line in out.splitlines()]
+    assert ["domains", "3 (source db)"] in lines
+    assert ["lists", "1204 (source snapshot)"] in lines
+
+
+def test_status_of_an_older_proxy(run: Callable[..., int], env: Env,
+                                  capsys: pytest.CaptureFixture[str]) -> None:
+    """The package was upgraded, the service not restarted yet."""
+    env.control_replies["status"] = {k: v for k, v in STATUS.items() if k != "lists"}
+    assert run("status") == 0
+    assert ["lists", "?"] in [line.split() for line in capsys.readouterr().out.splitlines()]
 
 
 async def test_status_against_real_control_server(

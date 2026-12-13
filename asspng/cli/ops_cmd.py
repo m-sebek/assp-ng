@@ -368,6 +368,12 @@ def cmd_debug_list(args: argparse.Namespace, deps: Deps) -> int:
     return 0
 
 
+def _count_and_source(part: object) -> str:
+    if not isinstance(part, dict):
+        return "?"
+    return f"{part.get('count')} (source {part.get('source')})"
+
+
 def cmd_status(args: argparse.Namespace, deps: Deps) -> int:
     result = _control(args, deps, "status", {})
     if not isinstance(result, dict):
@@ -376,15 +382,14 @@ def cmd_status(args: argparse.Namespace, deps: Deps) -> int:
     def get(key: str) -> object:
         return result.get(key, "?")
 
-    domains = result.get("domains")
     backends = result.get("backends")
     certs = result.get("certificates")
     counters = result.get("counters")
     rows: list[tuple[str, str]] = [
         ("status", str(get("status"))), ("mode", str(get("mode"))),
         ("redis", str(get("redis"))), ("db", str(get("db"))),
-        ("domains", (f"{domains.get('count')} (source {domains.get('source')})"
-                     if isinstance(domains, dict) else "?")),
+        ("domains", _count_and_source(get("domains"))),
+        ("lists", _count_and_source(get("lists"))),
         ("backends", (", ".join(f"{k}={v}" for k, v in backends.items()) or "none")
          if isinstance(backends, dict) else "?"),
         ("sessions", str(get("sessions"))), ("rss_mb", str(get("rss_mb"))),

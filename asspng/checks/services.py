@@ -9,7 +9,7 @@ Sessions get the services through ``SessionDeps`` and the checks through
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
@@ -20,6 +20,7 @@ from asspng.checks.regex_pool import RegexPool
 from asspng.checks.regexfile import RegexLibrary
 from asspng.config.model import ListenerConfig
 from asspng.domains.index import DomainIndex
+from asspng.lists.live import Lists
 from asspng.net.dns import PtrResolver
 from asspng.net.ipnet import IPAddress, parse_ip
 from asspng.net.lookup import Dns
@@ -39,7 +40,8 @@ class CheckServices:
     reloaded by the application) and ``dnsbl_alerts`` the DNSBL error alert limiter (also owned
     by the application, so it survives configuration reloads). ``ptr`` is the core's
     forward-confirming PTR resolver, the one sessions use for their client; the checks use it
-    for the originating address of relayed mail (spec 5.4)."""
+    for the originating address of relayed mail (spec 5.4). ``lists`` holds the address and IP
+    lists (owned by the application as well: unwritten entries survive a reload)."""
 
     dns: Dns
     pool: CheckPool
@@ -56,6 +58,7 @@ class CheckServices:
     droplist: DropList
     dnsbl_alerts: DnsblAlerts
     ptr: PtrResolver
+    lists: Lists = field(default_factory=Lists)
 
 
 def listener_addresses(listeners: Iterable[ListenerConfig]) -> frozenset[IPAddress]:

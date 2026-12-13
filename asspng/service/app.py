@@ -37,6 +37,7 @@ from asspng.config.errors import ConfigError
 from asspng.config.loader import load_config
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.domains.index import DomainIndex
+from asspng.lists.refresher import EVENT_LISTS_CHANGED
 from asspng.log.debug import DebugLog, DebugRules
 from asspng.log.maillog import log_maillog
 from asspng.log.setup import configure_logging, shutdown_logging
@@ -51,7 +52,9 @@ from asspng.proxy.session import Session, SessionDeps
 from asspng.proxy.session_util import config_int, config_seconds, config_text
 from asspng.service.app_build import (
     LocalDomains,
+    ProxyLists,
     Runtime,
+    SchemaGate,
     build_alerter,
     build_debug,
     build_runtime,
@@ -89,6 +92,9 @@ _WATCHDOG_S = 10.0
 _HOUSEKEEPING_S = 10.0
 _CERT_CHECK_S = 86400.0
 _DROPLIST_CHECK_S = 60.0
+_LIST_REFRESH_S = 60.0  # when Redis delivers no events (lists design 3.4)
+_LIST_FLUSH_S = 5.0
+_LIST_PURGE_S = 86400.0
 _CLOSE_TIMEOUT_S = 1.0
 _CANCEL_WAIT_S = 10.0  # for cancelled sessions to close their connections
 _STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT)
@@ -132,7 +138,9 @@ class Application:
     _droplist: DropList
     _droplist_stale: StaleWatch
     _dnsbl_alerts: DnsblAlerts
+    _schema: SchemaGate
     _domains: LocalDomains
+    _lists: ProxyLists
     _tls: CertificateStore
     _debug_rules: DebugRules
     _debug_log: DebugLog
@@ -310,6 +318,8 @@ class Application:
         self._runtime = build_runtime(config, self._state, self._clock, self._on_check_error,
                                       self._check_services(config), self._on_check_timeout)
         await self._start_domains(config)
+        await self._start_lists()
+        self._start_event_bus(config)
         await self._start_serving(config)
         self._start_loops(config)
         self._serving = True
@@ -357,7 +367,7 @@ class Application:
         """What every configuration's check services share: the DNS resolver of the checks,
         the check thread pool, the SPF thread pool, the DKIM worker processes and the regex
         worker processes (closed on shutdown; the regex workers compile the configuration's
-        rule files at once) and the public suffix list."""
+        rule files at once), the public suffix list and the lists (loaded later)."""
         self._dns = self._dns_override or AsyncDns(config_seconds(config, "timeouts.dns"))
         health = self._health
         self._pool = CheckPool(config_int(config, "pool.threads"),
@@ -387,6 +397,11 @@ class Application:
         self._droplist = _load_droplist(droplist_path(config))
         self._droplist_stale = StaleWatch(self._alerts.send, self._clock)
         self._dnsbl_alerts = DnsblAlerts(self._alerts.send, self._clock)
+        self._schema = SchemaGate(self._alerts)
+        self._lists = ProxyLists(
+            config, self._alerts, self._schema,
+            publish=partial(self._state.publish, "events", EVENT_LISTS_CHANGED),
+            on_drop=health.record, clock=self._clock)
 
     def _check_services(self, config: ConfigSnapshot) -> CheckServices:
         """The check services of ``config`` (built for each runtime)."""
@@ -395,24 +410,39 @@ class Application:
                               regex_pool=self._regex, psl=self._psl,
                               domains=self._domain_index, alert=self._alerts.send,
                               health=self._health.record, droplist=self._droplist,
-                              dnsbl_alerts=self._dnsbl_alerts, ptr=self._resolver)
+                              dnsbl_alerts=self._dnsbl_alerts, ptr=self._resolver,
+                              lists=self._lists.lists)
 
     def _domain_index(self) -> DomainIndex:
         """The current local domains; the checks run only once they were loaded."""
         return self._domains.holder()
 
     async def _start_domains(self, config: ConfigSnapshot) -> None:
-        self._domains = LocalDomains(config, self._alerts)
+        self._domains = LocalDomains(config, self._alerts, self._schema)
         self._stack.callback(self._domains.close)
         await self._domains.start()
-        refresher = self._domains.refresher
+        if self._domains.refresher is not None:
+            self._loop("domain refresh", config_seconds(config, "domains.refresh_interval_s"),
+                       self._domains.refresher.refresh)
+
+    async def _start_lists(self) -> None:
+        self._stack.push_async_callback(self._lists.close)
+        await self._lists.start()
+        refresher = self._lists.refresher
         if refresher is None:
             return
-        self._loop("domain refresh", config_seconds(config, "domains.refresh_interval_s"),
-                   refresher.refresh)
+        self._loop("list refresh", _LIST_REFRESH_S, refresher.refresh)
+        self._loop("list flush", _LIST_FLUSH_S, refresher.flush)
+        self._loop("list purge", _LIST_PURGE_S, refresher.purge, immediately=True)
+
+    def _start_event_bus(self, config: ConfigSnapshot) -> None:
+        """Hear of changes made by the command line and by other instances: only a refresher
+        can read them."""
+        if self._domains.refresher is None and self._lists.refresher is None:
+            return
         bus = EventBus(config_text(config, "redis.url"), config_text(config, "redis.key_prefix"))
         self._spawn_loop(supervise(
-            "event bus", partial(bus.run, refresher.on_event, on_subscribed=refresher.refresh)))
+            "event bus", partial(bus.run, self._on_event, on_subscribed=self._on_subscribed)))
 
     async def _start_serving(self, config: ConfigSnapshot) -> None:
         health_host, health_port = host_port(config, "health.listen")
@@ -482,6 +512,21 @@ class Application:
 
     # --- events and periodic jobs -----------------------------------------------------------
 
+    async def _on_event(self, msg: str) -> None:
+        """An event of the bus. The bus waits for the domains only, which decide about relaying:
+        the lists, which can take seconds, are read in a task of their own."""
+        if self._lists.refresher is not None:
+            self._spawn_loop(self._lists.refresher.on_event(msg))
+        if self._domains.refresher is not None:
+            await self._domains.refresher.on_event(msg)
+
+    async def _on_subscribed(self) -> None:
+        """Events may have been missed: read both."""
+        if self._lists.refresher is not None:
+            self._spawn_loop(self._lists.refresher.refresh())
+        if self._domains.refresher is not None:
+            await self._domains.refresher.refresh()
+
     def _on_check_error(self, name: str, exc: BaseException) -> None:
         _log.warning("check %s failed: %s", name, type(exc).__name__)
         self._health.record("check_error")
@@ -525,7 +570,9 @@ class Application:
         return self._health.snapshot(
             instance=config_text(self.config, "instance"), mode=self._state.mode,
             db_ok=self._domains.db_ok, domains_origin=self._domains.holder.origin,
-            domains_count=len(self._domains.holder.index), sessions=len(self._sessions),
+            domains_count=len(self._domains.holder.index),
+            lists_origin=self._lists.lists.origin, lists_count=len(self._lists.lists.index),
+            sessions=len(self._sessions),
             rss_mb=_rss(), uptime_s=int(time.monotonic() - self._started_at),
             debug_rules=len(self._debug_rules.active()), cert_days=self._tls.days_left())
 
@@ -554,6 +601,7 @@ class Application:
         self._spawn_loop(run_every(name, interval_s, job, immediately=immediately))
 
     def _spawn_loop(self, coro: Coroutine[Any, Any, None]) -> None:
+        """Run until done or until the service stops: before the stores are closed."""
         task = asyncio.get_running_loop().create_task(coro)
         self._loops.add(task)
         task.add_done_callback(self._loops.discard)

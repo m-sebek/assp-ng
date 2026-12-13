@@ -21,6 +21,7 @@ from asspng.db.repository import insert_audit
 from asspng.db.schema import list_entry, make_engine, utc_now
 from asspng.lists.model import (
     MAX_PATTERN,
+    MAX_SCOPE,
     Batch,
     Changes,
     EntryKey,
@@ -50,8 +51,10 @@ _c = list_entry.c
 _LIVE = sa.and_(_c.deleted_at.is_(None),
                 sa.or_(_c.expires_at.is_(None), _c.expires_at > utc_now()))
 _SELECT = sa.select(list_entry, _LIVE.label("live"))
-_MAX_SCOPE = 330  # list_entry.scope
+# A newer version sharing the database may have more lists.
+_KNOWN = _c.list.in_([name.value for name in ListName])
 _MAX_TARGET = 255  # audit_log.target
+_STREAMED_ROWS = 1000
 
 
 @dataclass(frozen=True)
@@ -165,9 +168,15 @@ class ListRepository:
                     for row in conn.execute(query.order_by(_c.list, _c.pattern, _c.scope))]
 
     def load(self) -> Loaded:
+        """Every live entry. This runs once a day beside the index in use, so it needs little
+        memory: the rows are streamed, and equal patterns and scopes share one string."""
+        shared: dict[str, str] = {}
         with self._engine.connect() as conn:
             cursor = _clock(conn)  # before the rows, so that nothing falls between two reads
-            return Loaded([_entry(row) for row in conn.execute(_SELECT.where(_LIVE))], cursor)
+            rows = conn.execute(_SELECT.where(_LIVE, _KNOWN),
+                                execution_options={"yield_per": _STREAMED_ROWS})
+            entries = [_entry(row, shared) for row in rows]
+        return Loaded(entries, cursor)
 
     def changes(self, since: datetime) -> Changes:
         """What changed after the read that returned ``since``, or shortly before it. An entry
@@ -176,7 +185,7 @@ class ListRepository:
         removed: list[EntryKey] = []
         with self._engine.connect() as conn:
             cursor = _clock(conn)
-            for row in conn.execute(_SELECT.where(_c.updated_at >= since - _OVERLAP)):
+            for row in conn.execute(_SELECT.where(_c.updated_at >= since - _OVERLAP, _KNOWN)):
                 if row.live:
                     entries.append(_entry(row))
                 else:
@@ -190,7 +199,7 @@ class ListRepository:
         # fail the batch at every attempt.
         sent = {(ListName.WHITELIST, address, scope): message
                 for (scope, address), message in batch.sent.items()
-                if len(address) <= MAX_PATTERN and len(scope) <= _MAX_SCOPE}
+                if len(address) <= MAX_PATTERN and len(scope) <= MAX_SCOPE}
 
         def work(conn: Connection) -> int:
             written: list[int] = []
@@ -312,8 +321,12 @@ def _key(row: sa.Row[Any]) -> EntryKey:
     return (ListName(row.list), row.pattern, row.scope)
 
 
-def _entry(row: sa.Row[Any]) -> ListEntry:
-    return ListEntry(*_key(row), auto=row.source == _AUTO, expires_at=_to_unix(row.expires_at))
+def _entry(row: sa.Row[Any], shared: dict[str, str] | None = None) -> ListEntry:
+    name, pattern, scope = _key(row)
+    if shared is not None:
+        pattern, scope = shared.setdefault(pattern, pattern), shared.setdefault(scope, scope)
+    return ListEntry(name, pattern, scope, auto=row.source == _AUTO,
+                     expires_at=_to_unix(row.expires_at))
 
 
 def _to_db(at: float | None) -> datetime | None:

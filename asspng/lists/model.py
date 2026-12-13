@@ -14,7 +14,8 @@ from asspng.net.ipnet import IPNetwork, parse_cidr_strict
 from asspng.smtp.address import AddressError, is_ldh_domain, normalize_domain, parse_path
 
 SERVER = "server"
-MAX_PATTERN = 320
+MAX_PATTERN = 320  # characters, as list_entry.pattern and .scope hold
+MAX_SCOPE = 330
 _V4_IN_V6 = 96
 
 

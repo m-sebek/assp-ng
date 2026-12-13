@@ -515,3 +515,26 @@ def test_audit_target_is_cut_and_details_are_complete(
     for row in stored(migrated_url, audit_log):
         assert row.target == pattern[:255]
         assert row.details["pattern"] == pattern
+
+
+def test_load_keeps_one_copy_of_equal_strings(repo: ListRepository) -> None:
+    """Every mailbox has several entries and popular addresses are in many: the copies would be
+    a fifth to a third of the memory of 200 000 entries."""
+    repo.write(sent(time.time(), PARTNER, "other@firma.sk"))
+    repo.write(sent(time.time(), PARTNER, scope="user:eva@example.sk"))
+    entries = repo.load().entries
+    assert len(entries) == 3
+    assert len({id(entry.pattern) for entry in entries}) == 2
+    assert len({id(entry.scope) for entry in entries}) == 2
+
+
+def test_a_list_this_version_does_not_know_is_ignored(
+    repo: ListRepository, migrated_url: str
+) -> None:
+    """A newer instance may share the database (ruling P10: one row must not cost all lists)."""
+    add(repo, ListName.BLACKLIST, "@new.example")
+    add(repo, ListName.BLACKLIST, "@spam.example")
+    change_row(migrated_url, "@new.example", list="bulkblock")
+    loaded = repo.load()
+    assert keys(loaded.entries) == {(ListName.BLACKLIST, "@spam.example", SERVER)}
+    assert keys(repo.changes(loaded.cursor).entries) == keys(loaded.entries)

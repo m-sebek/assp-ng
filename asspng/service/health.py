@@ -42,6 +42,8 @@ class HealthState:
         db_ok: bool,
         domains_origin: str,
         domains_count: int,
+        lists_origin: str,
+        lists_count: int,
         sessions: int,
         rss_mb: float,
         uptime_s: int,
@@ -55,7 +57,7 @@ class HealthState:
         if mode_name == "TEMPFAIL" or all_down:
             status = "failing"
         elif (mode_name == "DEGRADED" or not db_ok or domains_origin != "db"
-              or "down" in backends.values()):
+              or lists_origin != "db" or "down" in backends.values()):
             status = "degraded"
         else:
             status = "ok"
@@ -66,6 +68,7 @@ class HealthState:
             "redis": "ok" if mode_name == "NORMAL" else "down",
             "db": "ok" if db_ok else "down",
             "domains": {"source": domains_origin, "count": domains_count},
+            "lists": {"source": lists_origin, "count": lists_count},
             "backends": backends,
             "sessions": sessions,
             "rss_mb": rss_mb,

@@ -35,6 +35,7 @@ from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ListenerConfig, ListenerKind
 from asspng.config.policy import PolicyResolver
 from asspng.domains.index import DomainIndex
+from asspng.lists.live import Lists
 from asspng.log.debug import DebugLog, DebugRules, RuleKind
 from asspng.log.maillog import MaillogRecord
 from asspng.net.dns import PtrResult
@@ -283,7 +284,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     session sees instead of 127.0.0.1, or a function giving each new connection's),
     ``listener`` (field overrides for the listener),
     ``checks`` (extra checks after the production list of ``default_checks``), ``dns`` (the
-    checks' ``FakeDns``), ``dkim`` (the DKIM pool, closed with the proxy), ``implicit_tls``
+    checks' ``FakeDns``), ``lists`` (the checks' ``Lists``, empty by default), ``dkim`` (the
+    DKIM pool, closed with the proxy), ``implicit_tls``
     (a ``submissions`` listener, whatever ``listener`` says: the session starts TLS with the
     ``tls`` store's context) and any ``SessionDeps`` field (``resolver``, ``tls``,
     ``domains``, ``backend_factory``...).
@@ -316,6 +318,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         listener: dict[str, object] | None = None,
         checks: Sequence[Check] = (),
         dns: FakeDns | None = None,
+        lists: Lists | None = None,
         dkim: DkimPool | None = None,
         implicit_tls: bool = False,
         **overrides: Any,
@@ -382,7 +385,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
                 health=health.record, regex=snap.regex, droplist=DropList.empty(),
                 dnsbl_alerts=DnsblAlerts(
                     lambda event, message: alerts.append((event, message)), time.time),
-                ptr=resolver)
+                ptr=resolver, lists=lists or Lists())
 
         async def ip_score_sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
             await box.add_score(net, score, reason)

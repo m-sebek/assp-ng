@@ -33,11 +33,18 @@ from asspng.config.settings import REGISTRY
 from asspng.proxy.connections import ConnectionTracker
 from asspng.log.debug import DebugRules
 from asspng.service.alerts import Alerter
+from asspng.db.lists import ListRepository
 from asspng.db.migrate import HEAD_REVISION, upgrade
 from asspng.db.repository import DomainRepository
 from asspng.domains.index import DomainIndex
+from asspng.lists.live import Lists
+from asspng.lists.model import ListEntry, ListName
+from asspng.lists.refresher import load_list_snapshot, save_list_snapshot
+from asspng.service import app_build
 from asspng.service.app_build import (
     LocalDomains,
+    ProxyLists,
+    SchemaGate,
     build_runtime,
     build_services,
     host_port,
@@ -541,3 +548,194 @@ async def test_database_that_comes_back_with_the_head_schema_is_used(
     assert domains.holder().is_local("db.test")
     assert alerter.sent == []
     domains.close()
+
+
+# --- the schema check that domains and lists share -----------------------------------------
+
+
+async def test_the_schema_is_read_once_at_start(
+    tmp_path: Path, alerts: tuple[Alerts, RecordingAlerter, list[asyncio.Task[Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each look at an unreachable server can take 5 s: domains and lists share one."""
+    sender, alerter, tasks = alerts
+    looks: list[str] = []
+
+    def unreachable(url: str) -> str:
+        looks.append(url)
+        raise OSError("mysql://user:secret@db")
+    monkeypatch.setattr(app_build, "current_revision", unreachable)
+    gate = SchemaGate(sender)
+    assert await gate.matches("db-url") and await gate.matches("db-url")
+    assert looks == ["db-url"]
+    with pytest.raises(OSError):
+        gate.check()
+    monkeypatch.setattr(app_build, "current_revision", lambda url: HEAD_REVISION)
+    gate.check()
+    monkeypatch.setattr(app_build, "current_revision", unreachable)
+    gate.check()  # known to match: not asked again
+    await settle(tasks)
+    assert alerter.sent == []
+
+
+@pytest.mark.parametrize("at_start", [True, False])
+async def test_a_schema_mismatch_is_alerted_once(
+    at_start: bool, alerts: tuple[Alerts, RecordingAlerter, list[asyncio.Task[Any]]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sender, alerter, tasks = alerts
+
+    def unreachable(url: str) -> str:
+        raise OSError
+    gate = SchemaGate(sender)
+    if not at_start:
+        monkeypatch.setattr(app_build, "current_revision", unreachable)
+        assert await gate.matches("db-url") is True
+        gate.load_failed(400.0)
+    monkeypatch.setattr(app_build, "current_revision", lambda url: "0001")
+    if at_start:
+        assert await gate.matches("db-url") is False
+        assert await gate.matches("db-url") is False
+    for _ in range(2):
+        with pytest.raises(app_build._SchemaMismatch):
+            gate.check()
+        gate.load_failed(400.0)
+    await settle(tasks)
+    assert [event for event, _ in alerter.sent] == \
+        ([] if at_start else ["database-down"]) + ["schema-mismatch"]
+    assert "0001" in alerter.sent[-1][1]
+
+
+# --- the lists of the proxy ----------------------------------------------------------------
+
+
+SPAM = ListEntry(ListName.BLACKLIST, "@spam.example", "server")
+
+
+@dataclasses.dataclass
+class ListsEnv:
+    lists: ProxyLists
+    url: str
+    snapshot: Path
+    alerter: RecordingAlerter
+    tasks: list[asyncio.Task[Any]]
+    published: list[str]
+
+    def repository(self) -> ListRepository:
+        return ListRepository(self.url, "cli")
+
+
+@pytest.fixture
+def lists_env(etc_dir: Path, tmp_path: Path,
+              alerts: tuple[Alerts, RecordingAlerter, list[asyncio.Task[Any]]]) -> ListsEnv:
+    sender, alerter, tasks = alerts
+    path = tmp_path / "db" / "lists.sqlite"
+    config = domains_config(etc_dir, tmp_path, f"sqlite:///{path}")
+    published: list[str] = []
+
+    async def publish() -> None:
+        published.append("lists-changed")
+    lists = ProxyLists(config, sender, SchemaGate(sender), publish=publish,
+                       on_drop=lambda event: None)
+    return ListsEnv(lists, f"sqlite:///{path}", tmp_path / "cache" / "lists.json", alerter,
+                    tasks, published)
+
+
+def add_spam(env: ListsEnv) -> None:
+    repo = env.repository()
+    repo.add(*SPAM.key, note=None, expires_at=None, actor="t")
+    repo.close()
+
+
+async def test_lists_come_from_the_database(lists_env: ListsEnv, tmp_path: Path) -> None:
+    create_database(tmp_path / "db" / "lists.sqlite", HEAD_REVISION)
+    add_spam(lists_env)
+    live = lists_env.lists.lists
+    assert isinstance(live, Lists) and live.origin == "none"
+    await lists_env.lists.start()
+    assert (live.origin, live.index.entries()) == ("db", [SPAM])
+    assert lists_env.lists.lists is live  # the checks hold it across reloads
+    assert load_list_snapshot(lists_env.snapshot) == [SPAM]
+    await lists_env.lists.close()
+
+
+async def test_lists_without_a_database(
+    etc_dir: Path, tmp_path: Path,
+    alerts: tuple[Alerts, RecordingAlerter, list[asyncio.Task[Any]]],
+) -> None:
+    sender, alerter, tasks = alerts
+    config = domains_config(etc_dir, tmp_path, "")
+    save_list_snapshot(tmp_path / "cache" / "lists.json", [SPAM])
+
+    async def publish() -> None:
+        raise AssertionError
+    lists = ProxyLists(config, sender, SchemaGate(sender), publish=publish,
+                       on_drop=lambda event: None)
+    await lists.start()
+    assert (lists.refresher, lists.lists.origin, len(lists.lists.index)) == (None, "none", 0)
+    await lists.close()
+    await settle(tasks)
+    assert alerter.sent == []
+
+
+async def test_lists_of_another_schema_come_from_the_snapshot(
+    lists_env: ListsEnv, tmp_path: Path
+) -> None:
+    create_database(tmp_path / "db" / "lists.sqlite", "0001")
+    save_list_snapshot(lists_env.snapshot, [SPAM])
+    await lists_env.lists.start()
+    lists = lists_env.lists
+    assert (lists.refresher, lists.lists.origin) == (None, "snapshot")
+    assert lists.lists.index.entries() == [SPAM]
+    await lists.close()
+    await settle(lists_env.tasks)
+    assert [event for event, _ in lists_env.alerter.sent] == ["schema-mismatch"]
+
+
+async def test_no_list_statement_runs_before_the_schema_check(
+    lists_env: ListsEnv, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unreachable at start, the database comes back with another schema."""
+    lists = lists_env.lists
+    await lists.start()
+    assert lists.refresher is not None and lists.lists.origin == "none"
+    create_database(tmp_path / "db" / "lists.sqlite", "9999")
+
+    ran: list[str] = []
+    for name in ("load", "write", "purge"):
+        monkeypatch.setattr(ListRepository, name, lambda *args, name=name: ran.append(name))
+    lists.lists.note_sent("user:a@b.sk", ["c@d.sk"], 365)
+    await lists.refresher.flush()
+    await lists.refresher.refresh()
+    with pytest.raises(app_build._SchemaMismatch):
+        await lists.refresher.purge()
+    assert ran == []
+    assert (lists.lists.origin, lists.lists.unwritten()) == ("none", 1)
+    await lists.close()
+    await settle(lists_env.tasks)
+    assert [event for event, _ in lists_env.alerter.sent] == ["schema-mismatch"]
+
+
+async def test_closing_the_lists_writes_what_waits(
+    lists_env: ListsEnv, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    create_database(tmp_path / "db" / "lists.sqlite", HEAD_REVISION)
+    await lists_env.lists.start()
+    lists_env.lists.lists.note_sent("user:a@b.sk", [f"p{i}@d.sk" for i in range(1500)], 365)
+    await lists_env.lists.close()
+    repo = lists_env.repository()
+    assert len(repo.load().entries) == 1500
+    repo.close()
+    assert lists_env.published == ["lists-changed"]
+    assert "lost" not in caplog.text
+
+
+async def test_what_cannot_be_written_at_the_end_is_logged(
+    lists_env: ListsEnv, caplog: pytest.LogCaptureFixture
+) -> None:
+    await lists_env.lists.start()  # unreachable
+    lists_env.lists.lists.note_sent("user:a@b.sk", ["c@d.sk", "e@d.sk"], 365)
+    lists_env.lists.lists.note_hit(SPAM)
+    await lists_env.lists.close()
+    assert "3 list changes were not written to the database and are lost" in caplog.text
+    assert "c@d.sk" not in caplog.text

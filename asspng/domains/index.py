@@ -9,9 +9,10 @@ import json
 import logging
 import os
 import tempfile
-from collections.abc import Container, Iterable, Sequence
+from collections.abc import Callable, Container, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 import idna
 
@@ -175,7 +176,7 @@ def _parent(name: str, parents: Container[str], longest: int) -> str | None:
 
 
 def save_snapshot(path: Path, entries: Sequence[DomainEntry]) -> None:
-    """Write the snapshot atomically: temp file, fsync, rename, mode 0640."""
+    """Write the snapshot atomically, mode 0640."""
     payload = {
         "version": _SNAPSHOT_VERSION,
         "entries": [
@@ -187,10 +188,16 @@ def save_snapshot(path: Path, entries: Sequence[DomainEntry]) -> None:
             for e in entries
         ],
     }
+    write_snapshot(path, lambda fh: json.dump(payload, fh))
+
+
+def write_snapshot(path: Path, write: Callable[[TextIO], None]) -> None:
+    """Replace a snapshot file by what ``write`` puts into it: temp file, fsync, rename, mode
+    0640. After a failure the old file is still there."""
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
+            write(fh)
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp_name, _SNAPSHOT_MODE)

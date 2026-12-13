@@ -13,8 +13,8 @@ from asspng.state.controller import StateMode
 def _snap(state: HealthState, **kw: object) -> dict[str, object]:
     args: dict[str, object] = dict(
         instance="mx1", mode=StateMode.NORMAL, db_ok=True, domains_origin="db",
-        domains_count=2, sessions=12, rss_mb=74.0, uptime_s=86400, debug_rules=1,
-        cert_days={"mx1": 61},
+        domains_count=2, lists_origin="db", lists_count=5, sessions=12, rss_mb=74.0,
+        uptime_s=86400, debug_rules=1, cert_days={"mx1": 61},
     )
     args.update(kw)
     return state.snapshot(**args)  # type: ignore[arg-type]
@@ -33,7 +33,8 @@ def test_health_json_shape() -> None:
     snap = _snap(st)
     assert snap == {
         "status": "ok", "instance": "mx1", "mode": "NORMAL", "redis": "ok", "db": "ok",
-        "domains": {"source": "db", "count": 2}, "backends": {"inbound": "ok"},
+        "domains": {"source": "db", "count": 2}, "lists": {"source": "db", "count": 5},
+        "backends": {"inbound": "ok"},
         "sessions": 12, "rss_mb": 74.0, "uptime_s": 86400, "debug_rules": 1,
         "certificates": {"mx1": {"days_left": 61}},
         "counters": {"accepted": 2, "rejected": 1, "tempfailed": 1, "session_error": 1,
@@ -60,7 +61,8 @@ def test_status_codes() -> None:
     assert _snap(st, mode=StateMode.TEMPFAIL)["status"] == "failing"
     assert st.status_code(_snap(st, mode=StateMode.TEMPFAIL)) == 503
     degraded = [_snap(st, mode=StateMode.DEGRADED), _snap(st, db_ok=False),
-                _snap(st, domains_origin="snapshot")]
+                _snap(st, domains_origin="snapshot"), _snap(st, lists_origin="snapshot"),
+                _snap(st, lists_origin="none")]
     for snap in degraded:
         assert snap["status"] == "degraded"
         assert st.status_code(snap) == 200

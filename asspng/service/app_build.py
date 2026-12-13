@@ -9,7 +9,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -28,10 +28,14 @@ from asspng.checks.services import CheckServices, listener_addresses
 from asspng.config.errors import ConfigError
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import PolicyResolver
+from asspng.db.lists import ListRepository
 from asspng.db.migrate import HEAD_REVISION, current_revision
 from asspng.db.repository import DatabaseDomainSource
 from asspng.domains.index import DomainEntry, DomainIndex, load_snapshot
 from asspng.domains.refresher import DomainHolder, DomainRefresher
+from asspng.lists.live import Lists
+from asspng.lists.model import Batch, Loaded
+from asspng.lists.refresher import ListRefresher, use_list_snapshot
 from asspng.log.debug import DebugLog, DebugRules
 from asspng.net.dns import PtrResolver
 from asspng.net.lookup import Dns
@@ -47,6 +51,7 @@ from asspng.state.redis_store import RedisStore
 _log = logging.getLogger("asspng.service")
 
 SNAPSHOT_FILE = "local-domains.json"
+LIST_SNAPSHOT_FILE = "lists.json"
 
 
 @dataclass(frozen=True)
@@ -93,10 +98,11 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                    health: Callable[[str], None],
                    dnsbl_alerts: DnsblAlerts,
                    ptr: PtrResolver,
-                   droplist: DropList | None = None) -> CheckServices:
+                   droplist: DropList | None = None,
+                   lists: Lists | None = None) -> CheckServices:
     """The check services of ``config`` around the application's DNS resolver, check pool,
-    SPF pool, DKIM and regex worker pools, public suffix list and PTR resolver (they live as
-    long as the application)."""
+    SPF pool, DKIM and regex worker pools, public suffix list, PTR resolver and lists (they
+    live as long as the application)."""
     return CheckServices(dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim,
                          regex_pool=regex_pool, psl=psl,
                          domains=domains,
@@ -104,7 +110,7 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                          listener_addresses=listener_addresses(config.listeners),
                          alert=alert, health=health, regex=config.regex,
                          droplist=droplist or DropList.empty(), dnsbl_alerts=dnsbl_alerts,
-                         ptr=ptr)
+                         ptr=ptr, lists=lists or Lists())
 
 
 def build_state(config: ConfigSnapshot, clock: Callable[[], float],
@@ -193,36 +199,91 @@ def _durations(config: ConfigSnapshot, key: str) -> tuple[int, ...]:
 
 
 class _SchemaMismatch(Exception):
-    """The database has another schema revision; its domains are not used."""
+    """The database has another schema revision; nothing is read from it or written to it."""
+
+
+class SchemaGate:
+    """The check that the database has the schema of this version, which the local domains and
+    the lists share: the server is asked, and a mismatch alerted, once.
+
+    The revision is read at start. When the database is unreachable then, it is read before the
+    first statement instead, in the thread that runs it. A mismatch stands until a restart.
+    """
+
+    def __init__(self, alerts: Alerts) -> None:
+        self._alerts = alerts
+        self._url = ""  # set by the first ``matches``
+        self._unchecked = False  # set by ``matches``, cleared by ``check`` in a thread
+        self._mismatch: str | None = None  # the alert message, once a mismatch is found
+        self._alerted = False
+
+    async def matches(self, url: str) -> bool:
+        """At start: whether the database may be used, as far as that is known. An unreachable
+        one may: its user retries, calls ``check`` first and has a snapshot."""
+        if not self._url:
+            self._url = url
+            try:
+                await asyncio.to_thread(self._read)
+            except _SchemaMismatch:
+                self._report()
+            except Exception as exc:
+                _log.warning("cannot read the database schema revision: %s; it is checked "
+                             "before the first load", type(exc).__name__)
+                self._unchecked = True
+        return self._mismatch is None
+
+    def check(self) -> None:
+        """Before a statement, in its thread: raises ``_SchemaMismatch``, or the error of a
+        database that is still unreachable. Two threads that get here together find the same."""
+        if self._mismatch is not None:
+            raise _SchemaMismatch
+        if self._unchecked:
+            self._read()
+            self._unchecked = False
+
+    def load_failed(self, down_s: float) -> None:
+        """Raise the alert for a failed load: the outage, or (once) the mismatch."""
+        if self._mismatch is None:
+            self._alerts.database_down(down_s)
+        elif not self._alerted:
+            self._report()
+
+    def _read(self) -> None:
+        revision = current_revision(self._url)
+        if revision != HEAD_REVISION:
+            self._mismatch = (
+                f"database schema revision {revision or 'none'} does not match "
+                f"{HEAD_REVISION}; local domains and lists come from their snapshots until "
+                "'assp-ng db upgrade' has run and the service is restarted")
+            raise _SchemaMismatch
+
+    def _report(self) -> None:
+        assert self._mismatch is not None
+        self._alerted = True
+        _log.error("%s", self._mismatch)
+        self._alerts.send("schema-mismatch", self._mismatch)
 
 
 class LocalDomains:
     """The local domains of the relay decision (spec 5.8): from the database, kept fresh by
     ``refresher``, or without a usable database from the snapshot; with neither they are
-    unavailable. ``holder`` is what the sessions ask.
+    unavailable. ``holder`` is what the sessions ask."""
 
-    The schema revision is checked at start. When the database is unreachable then, the check
-    runs before the first load instead; a mismatch found there is handled as at start.
-    """
-
-    def __init__(self, config: ConfigSnapshot, alerts: Alerts) -> None:
+    def __init__(self, config: ConfigSnapshot, alerts: Alerts,
+                 gate: SchemaGate | None = None) -> None:
         self.holder = DomainHolder()
         self.db_ok = True
         self.refresher: DomainRefresher | None = None
         self._config = config
-        self._alerts = alerts
+        self._gate = gate or SchemaGate(alerts)
         self._source: DatabaseDomainSource | None = None
-        self._url = ""
-        self._schema_unchecked = False  # set by start, cleared by the loader thread
-        self._mismatch: str | None = None  # the alert message, once a mismatch is found
-        self._mismatch_alerted = False
 
     async def start(self) -> None:
         """Load the domains; ``refresher`` is set when the database is usable."""
         config = self._config
         snapshot = Path(config_text(config, "paths.cache")) / SNAPSHOT_FILE
-        url = self._url = config_text(config, "database.url")
-        if not url or not await self._schema_matches(url):
+        url = config_text(config, "database.url")
+        if not url or not await self._gate.matches(url):
             self.db_ok = not url
             await self._load_snapshot(snapshot)
             return
@@ -235,23 +296,6 @@ class LocalDomains:
     def close(self) -> None:
         if self._source is not None:
             self._source.close()
-
-    async def _schema_matches(self, url: str) -> bool:
-        try:
-            revision = await asyncio.to_thread(current_revision, url)
-        except Exception as exc:  # unreachable: the refresher retries and uses the snapshot
-            _log.warning("cannot read the database schema revision: %s; it is checked before "
-                         "the first load", type(exc).__name__)
-            self._schema_unchecked = True
-            return True
-        if revision == HEAD_REVISION:
-            return True
-        self._report_mismatch(_mismatch_message(revision))
-        return False
-
-    def _report_mismatch(self, message: str) -> None:
-        _log.error("%s", message)
-        self._alerts.send("schema-mismatch", message)
 
     async def _load_snapshot(self, path: Path) -> None:
         entries = await asyncio.to_thread(load_snapshot, path)
@@ -266,28 +310,74 @@ class LocalDomains:
     def _load(self, source: DatabaseDomainSource) -> list[DomainEntry]:
         """The refresher's loader; runs in a worker thread. A schema mismatch fails every
         load, so the refresher keeps the snapshot, as when the mismatch is found at start."""
-        if self._mismatch is not None:
-            raise _SchemaMismatch
-        if self._schema_unchecked:
-            revision = current_revision(self._url)  # raises while still unreachable
-            if revision != HEAD_REVISION:
-                self._mismatch = _mismatch_message(revision)
-                raise _SchemaMismatch
-            self._schema_unchecked = False
+        self._gate.check()
         entries = source.load()
         self.db_ok = True
         return entries
 
     def _on_db_down(self, down_s: float) -> None:
         self.db_ok = False
-        if self._mismatch is None:
-            self._alerts.database_down(down_s)
-        elif not self._mismatch_alerted:
-            self._mismatch_alerted = True
-            self._report_mismatch(self._mismatch)
+        self._gate.load_failed(down_s)
 
 
-def _mismatch_message(revision: str | None) -> str:
-    return (f"database schema revision {revision or 'none'} does not match "
-            f"{HEAD_REVISION}; local domains come from the snapshot until "
-            "'assp-ng db upgrade' has run and the service is restarted")
+class ProxyLists:
+    """The address and IP lists (lists design 3.4). ``lists`` is what the checks ask, the same
+    object for every configuration; ``refresher`` keeps it and the database in step. Without a
+    usable database there is no refresher: with another schema the entries come from the
+    snapshot, and with no database configured the lists start empty."""
+
+    def __init__(self, config: ConfigSnapshot, alerts: Alerts, gate: SchemaGate, *,
+                 publish: Callable[[], Awaitable[None]], on_drop: Callable[[str], None],
+                 clock: Callable[[], float] = time.time) -> None:
+        self.lists = Lists(clock=clock, on_drop=on_drop)
+        self.refresher: ListRefresher | None = None
+        self._config = config
+        self._gate = gate
+        self._publish = publish
+        self._repo: ListRepository | None = None
+
+    async def start(self) -> None:
+        """Load the entries; ``refresher`` is set when the database is usable."""
+        config = self._config
+        url = config_text(config, "database.url")
+        if not url:
+            return
+        snapshot = Path(config_text(config, "paths.cache")) / LIST_SNAPSHOT_FILE
+        if not await self._gate.matches(url):
+            await use_list_snapshot(self.lists, snapshot)
+            return
+        self._repo = _GatedListRepository(url, config_text(config, "instance"), self._gate)
+        self.refresher = ListRefresher(self._repo, self.lists, snapshot, self._gate.load_failed,
+                                       self._publish)
+        await self.refresher.refresh()
+
+    async def close(self) -> None:
+        """Write what still waits, for at most 5 s. The loops have been stopped."""
+        if self.refresher is not None:
+            await self.refresher.close()
+        if self._repo is not None:
+            self._repo.close()
+        lost = self.lists.unwritten()
+        if lost:
+            _log.warning("%d list changes were not written to the database and are lost", lost)
+
+
+class _GatedListRepository(ListRepository):
+    """The repository as the refresher uses it: the schema is checked first. (``changes`` only
+    follows a successful ``load``.)"""
+
+    def __init__(self, url: str, instance: str, gate: SchemaGate) -> None:
+        super().__init__(url, instance)
+        self._gate = gate
+
+    def load(self) -> Loaded:
+        self._gate.check()
+        return super().load()
+
+    def write(self, batch: Batch) -> int:
+        self._gate.check()
+        return super().write(batch)
+
+    def purge(self) -> int:
+        self._gate.check()
+        return super().purge()
