@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 from collections.abc import Callable, Sequence
 from typing import cast
@@ -273,7 +274,8 @@ class DkimCheck:
             if ended_late or (pending and late(started, started + keys_s)):
                 note_late(txn, services, "dkim")  # a diagnostic: temperror (ruling R37a)
             if not any(_needs_worker(sig, keys) for sig in chosen):
-                return [DkimSignature(sig.domain, sig.selector, "permerror") for sig in chosen]
+                return [DkimSignature(sig.domain, sig.selector, "permerror", sig.partial)
+                        for sig in chosen]
             reader = buffer.open_reader()  # on the event loop (ruling R7b)
             reported: set[int] = set()
             results = await services.dkim.verify(
@@ -286,7 +288,8 @@ class DkimCheck:
                    for pos in range(len(results))):
                 raise Unevaluated("the DKIM job's deadline cut a local or aligned signature",
                                   "dkim")
-            return results
+            return [dataclasses.replace(result, partial=sig.partial)
+                    for sig, result in zip(chosen, results, strict=True)]
 
         lookups.start(f"t{txn.number}:dkim", compute)
 
@@ -376,19 +379,23 @@ async def _dkim_keys(lookups: Lookups, dns: Dns, number: int,
     return keys, pending, ended_late
 
 
-class _LookupsDns:
+class LookupsDns:
     """The ``Dns`` protocol over a session's ``Lookups``: a query already started (by the
-    prefetch) is reused, and every query shows in the debug tap."""
+    prefetch, or by trust) is reused, and every query shows in the debug tap."""
 
     def __init__(self, lookups: Lookups, dns: Dns, number: int) -> None:
         self._lookups = lookups
         self._dns = dns
         self._number = number
 
-    async def query(self, name: str, rdtype: str) -> Answer:
+    def start(self, name: str, rdtype: str) -> str:
+        """Start the query, unless it was started before; its key in the lookups."""
         key = f"t{self._number}:dns:{rdtype}:{name}"
         self._lookups.start_dns(key, self._dns, name, rdtype)
-        answer = await self._lookups.get(key)
+        return key
+
+    async def query(self, name: str, rdtype: str) -> Answer:
+        answer = await self._lookups.get(self.start(name, rdtype))
         assert isinstance(answer, Answer)
         return answer
 
@@ -432,15 +439,11 @@ class DmarcCheck:
         txn = ctx.txn
         if txn is None or txn.message is None:
             return
-        lookups = ctx.lookups
-        dns = ctx.services.dns
-        number = txn.number
-
+        dns = LookupsDns(ctx.lookups, ctx.services.dns, txn.number)
         found = transaction_author_domains(txn)  # on the event loop (ruling R34)
         if not found.malformed:
             for domain in found.domains:  # start the author queries now; the evaluation reuses them
-                name = f"_dmarc.{domain}"
-                lookups.start_dns(f"t{number}:dns:TXT:{name}", dns, name, "TXT")
+                dns.start(f"_dmarc.{domain}", "TXT")
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
         if ctx.lookups is None or ctx.txn is None or ctx.services is None:
@@ -458,7 +461,7 @@ class DmarcCheck:
             outcome = DmarcResult("fail", "", "reject", cause="malformed-author")
             txn.log["dmarc_reason"] = "malformed-author"
         else:
-            dns = _LookupsDns(ctx.lookups, ctx.services.dns, txn.number)
+            dns = LookupsDns(ctx.lookups, ctx.services.dns, txn.number)
             psl, spf, dkim = ctx.services.psl, txn.auth.spf, txn.auth.dkim
 
             async def one(domain: str) -> DmarcResult:

@@ -3,21 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
+import hashlib
 import io
+import re
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import dkim  # type: ignore[import-untyped]
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature
 from asspng.checks.authchecks import DkimCheck, _signature_priority
 from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase, Unevaluated
+from asspng.checks.identity import Status, gather, identities, start_lookups
 from asspng.checks.pool import CheckPool
 from asspng.checks.sender import sender_domains
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -391,3 +398,125 @@ async def test_the_key_lookups_never_wait_for_the_parse(
         release.set()
         await blocker
         busy.close()
+
+
+# --- signatures over a part of the body (spec 4.1) -------------------------------------------
+
+
+def sign_with(tag: bytes, length: int | None = None, message: bytes = MSG) -> bytes:
+    """``message`` signed by example.com with ``tag`` as written among the signature's tags
+    and the body hash over its first ``length`` bytes. Signed by hand: dkimpy writes ``l=``
+    in one spelling only."""
+    head, _, body = message.partition(b"\r\n\r\n")
+    bh = base64.b64encode(hashlib.sha256(body[:length]).digest())
+    field = (b" v=1; a=rsa-sha256; c=relaxed/simple; d=example.com; s=sel; h=from; bh=" + bh
+             + b";" + tag + b"; b=")
+
+    def relaxed(name: bytes, value: bytes) -> bytes:
+        return name + b":" + re.sub(rb"[ \t]+", b" ", value.replace(b"\r\n", b"")).strip()
+    author = head.partition(b"\r\n")[0].partition(b":")[2]
+    signed = relaxed(b"from", author) + b"\r\n" + relaxed(b"dkim-signature", field)
+    key = serialization.load_pem_private_key(PRIV, None)
+    assert isinstance(key, rsa.RSAPrivateKey)
+    b = base64.b64encode(key.sign(signed, padding.PKCS1v15(), hashes.SHA256()))
+    return b"DKIM-Signature:" + field + b + b"\r\n" + message
+
+
+async def partial_results(e: DnsblEnv) -> list[tuple[str, bool]]:
+    await run(e)
+    return [(s.result, s.partial) for s in e.txn.auth.dkim or []]
+
+
+async def test_a_signature_over_a_part_of_the_body_is_marked(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    for length in (True, False):
+        signed = dkim.sign(MSG, b"sel", b"example.com", PRIV, length=length) + MSG
+        e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+        r = await run(e)
+        assert r.bonus == -5 and e.txn.log["dkim"] == "pass(example.com)"
+        assert [s.partial for s in e.txn.auth.dkim or []] == [length]
+
+
+async def test_each_result_keeps_the_mark_of_its_own_signature(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The signatures are verified by rank, not in header order."""
+    key_dns(monkeypatch)
+    esp = dkim.sign(MSG, b"s", b"esp.example", PRIV, length=True)
+    own = dkim.sign(MSG, b"s", b"example.com", PRIV)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, esp + own + MSG)
+    await run(e)
+    assert [(s.domain, s.partial) for s in e.txn.auth.dkim or []] == [
+        ("example.com", False), ("esp.example", True)]
+
+
+@pytest.mark.parametrize("tag", [
+    b"l=5", b" l = 5 ", b"\r\n\tl\t=\r\n 5", b" \x0bl\x0c=5", b"l=005"])
+async def test_no_spelling_hides_the_length_from_us(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, tag: bytes) -> None:
+    """The attacker appends text to a genuine message whose ``l=`` is written oddly: dkimpy
+    honours it, so the signature passes."""
+    key_dns(monkeypatch)
+    signed = sign_with(tag, 5) + b"appended\r\n"
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+    assert await partial_results(e) == [("pass", True)]
+
+
+async def test_an_invalid_length_or_an_unreadable_field_is_marked_too(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    key_dns(monkeypatch)
+    for tag in (b"l=", b"l=x", b"l=-1", b"garbage", b"l=5;l=6"):
+        e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign_with(tag))
+        assert await partial_results(e) == [("permerror", True)]
+
+
+async def test_another_tag_is_no_length(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tag names are case-sensitive: dkimpy signs and checks the whole body for these."""
+    key_dns(monkeypatch)
+    for tag in (b"L=5", b"xl=5", b"z=l=5"):
+        e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign_with(tag))
+        assert await partial_results(e) == [("pass", False)]
+
+
+async def test_a_signature_whose_tags_are_not_read_is_marked(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The attacker hides ``l=`` behind more tags than the proxy reads."""
+    key_dns(monkeypatch)
+    many = b";".join(b"x%d=y" % n for n in range(70))
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign_with(many + b";l=5", 5))
+    assert await partial_results(e) == [("pass", True)]
+
+
+async def test_signatures_without_a_worker_are_marked(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without any key no worker is asked."""
+    key_dns(monkeypatch, None)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, sign_with(b"l=5", 5))
+    assert await partial_results(e) == [("permerror", True)]
+
+
+async def test_text_appended_to_a_genuine_message_proves_nothing(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The attacker appends his text to a partner's genuine message signed with ``l=`` and
+    sends it on: DKIM passes, but neither the author nor the envelope is trusted."""
+    key_dns(monkeypatch)
+    for length, status in ((True, Status.FAIL), (False, Status.PASS)):
+        signed = dkim.sign(MSG, b"sel", b"example.com", PRIV, length=length) + MSG
+        e, _ = env(etc_dir, fake_clock, pool, tmp_path,
+                   signed + (b"Buy now\r\n" if length else b""))
+        e.txn.mail_from = Address("a", "example.com")
+        await run(e)
+        assert [s.result for s in e.txn.auth.dkim or []] == ["pass"]
+        ids = identities(e.txn)
+        start_lookups(e.ctx, ids)
+        found = await gather(e.ctx, ids, asyncio.get_running_loop().time() + 5)
+        assert (found.envelope, found.author) == (status, status)

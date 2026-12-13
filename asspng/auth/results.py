@@ -20,6 +20,9 @@ class DkimSignature:
     domain: str
     selector: str
     result: str  # pass fail neutral temperror permerror
+    # the signature covers only a part of the body (``l=``), so anyone may have appended to
+    # the message; not compared
+    partial: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)

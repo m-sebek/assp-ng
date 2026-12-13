@@ -7,6 +7,7 @@ MAX_VALUE_BYTES = 998
 
 # RFC 5322 field name: printable US-ASCII except colon.
 _FIELD_NAME = re.compile(r"[!-9;-~]+")
+_FOLD = re.compile(r"\r?\n[ \t]+")
 
 
 def split_header(data: bytes) -> tuple[bytes, int]:
@@ -21,6 +22,19 @@ def split_header(data: bytes) -> tuple[bytes, int]:
     if end < 0:
         return data, len(data)
     return data[:end + 2], end + 4
+
+
+def field_values(header: bytes, name: str) -> list[str]:
+    """The values of every field called ``name`` (any case), in order.
+
+    Blanks before the colon are allowed (RFC 5322 4.5.3, as Postfix and mail programs read
+    them). The values are unfolded and stripped, and decoded as UTF-8 with the undecodable
+    bytes kept as surrogates. Linear in the header.
+    """
+    pattern = re.compile(rb"\n" + re.escape(name.encode("ascii"))
+                         + rb"[ \t]*:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
+    return [_FOLD.sub(" ", match.group(1).decode("utf-8", "surrogateescape")).strip()
+            for match in pattern.finditer(b"\n" + header)]
 
 
 def strip_fields(header: bytes, prefix: str) -> bytes:

@@ -344,8 +344,8 @@ _TOO_LONG = "a domain too long for DMARC"
 _DMARC_DOMAIN_MAX = 253 - len("_dmarc.")
 
 
-def _usable(name: str) -> str:
-    """``name`` normalised when it is a usable author domain (LDH labels, every ``xn--``
+def usable_domain(name: str) -> str:
+    """``name`` normalised when it is a usable sender domain (LDH labels, every ``xn--``
     label a valid A-label: review R37 C2), else ""."""
     try:
         domain = normalize_domain(name)
@@ -408,7 +408,7 @@ def read_author_domains(addresses: Sequence[str]) -> AuthorDomains:
     if non_ascii and count <= MAX_AUTHOR_DOMAINS:  # else malformed anyway: no IDNA work
         for raw, domain in raws.items():
             if domain is None:
-                domain = _usable(raw)
+                domain = usable_domain(raw)
                 if not domain:
                     problem = problem or _INVALID
                 elif len(domain) > _DMARC_DOMAIN_MAX:

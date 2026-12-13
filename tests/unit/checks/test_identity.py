@@ -1,0 +1,601 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Who a message comes from (spec 4.1) and what proves it (spec 4.2)."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import time
+from collections import Counter
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+from typing import NamedTuple
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from asspng.auth.psl import PublicSuffixList
+from asspng.auth.results import DkimSignature, SpfResult
+from asspng.checks.authchecks import DmarcCheck
+from asspng.checks.base import Phase
+from asspng.checks.identity import (
+    Evidence,
+    Identities,
+    Status,
+    decode_sender,
+    envelope_identity,
+    gather,
+    identities,
+    owns_list,
+    start_lookups,
+)
+from asspng.checks.lookups import Lookups
+from asspng.net.lookup import Answer
+from asspng.smtp.address import Address, parse_path
+from tests.conftest import FakeClock
+from tests.support.timing import scaled
+from tests.unit.checks.test_dnsbl import DnsblEnv, Records, make
+
+PSL = PublicSuffixList.parse("sk\nexample\ncom\n")
+PASS, NONE, FAIL = Status.PASS, Status.NONE, Status.FAIL
+LIMIT = 255 * 1024  # a header just under the session's limit
+SPF_ALL = "v=spf1 -all"
+REJECT = "v=DMARC1; p=reject"
+
+MakeMail = Callable[..., DnsblEnv]
+
+
+@pytest.fixture
+async def mail(etc_dir: Path, fake_clock: FakeClock) -> AsyncIterator[MakeMail]:
+    """A transaction after its SPF and DKIM checks: ``mail(sender, header, records, spf=…,
+    dkim=…)``. By default SPF found no record and the message has no signature."""
+    started: list[Lookups] = []
+
+    def factory(sender: str, header: str | bytes, records: Records | None = None, *,
+                spf: SpfResult | None = SpfResult("none", "", "mailfrom"),
+                dkim: list[DkimSignature] | None = []) -> DnsblEnv:
+        env = make(etc_dir, fake_clock, records)
+        assert env.ctx.services is not None
+        env.ctx.services = dataclasses.replace(env.ctx.services, psl=PSL)
+        env.txn.mail_from = parse_path(f"<{sender}>")
+        env.txn.header = header if isinstance(header, bytes) else header.encode()
+        env.txn.auth.spf = spf
+        env.txn.auth.dkim = dkim
+        assert env.ctx.lookups is not None
+        started.append(env.ctx.lookups)
+        return env
+    yield factory
+    for lookups in started:
+        lookups.cancel_all()
+    await asyncio.sleep(0)  # the cancelled queries end
+
+
+def sig(domain: str, result: str = "pass", partial: bool = False) -> DkimSignature:
+    return DkimSignature(domain, "s", result, partial=partial)
+
+
+def spf_for(domain: str, result: str = "pass", identity: str = "mailfrom") -> SpfResult:
+    return SpfResult(result, domain, identity)
+
+
+async def evidence(env: DnsblEnv, wait_s: float = 5.0) -> Evidence:
+    ids = identities(env.txn)
+    start_lookups(env.ctx, ids)
+    return await gather(env.ctx, ids, asyncio.get_running_loop().time() + wait_s)
+
+
+# --- the envelope address ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("address, decoded", [
+    ("prvs=1234abcdef=jano@firma.sk", "jano@firma.sk"),
+    ("PRVS=1234ABCDEF=jano@firma.sk", "jano@firma.sk"),
+    ("SRS0=hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+    ("srs0=hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+    ("SRS0+hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+    ("SRS0-hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+    ("SRS1=hash=first.example==hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+    ("srs1-hash=first.example=+hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+    ("SRS0=hash=tt=firma.sk=list+jano=x.sk@fwd.example", "list+jano=x.sk@firma.sk"),
+    # both, in either order: a BATV sender behind a forwarder, a forwarder that uses BATV
+    ("SRS0=hash=tt=firma.sk=prvs=1234abcdef=jano@fwd.example", "jano@firma.sk"),
+    ("prvs=1234abcdef=SRS0=hash=tt=firma.sk=jano@fwd.example", "jano@firma.sk"),
+])
+def test_decode_sender(address: str, decoded: str) -> None:
+    assert decode_sender(address) == decoded
+
+
+@pytest.mark.parametrize("address", [
+    "jano@firma.sk",
+    "srs0=x@y.sk",
+    "SRS0=hash=tt=[192.0.2.1]=jano@fwd.example",
+    "SRS0=hash=tt=-firma-.sk=jano@fwd.example",
+    "SRS0=hash=tt=xn--bank-676a.sk=jano@fwd.example",  # "ba" ZWJ "nk": no valid A-label
+    "SRS0=hash=tt=firma.sk=@fwd.example",
+    "SRS0=hash=tt==jano@fwd.example",
+    "SRS1=hash=first.example=hash=tt=firma.sk=jano@fwd.example",  # no second separator
+    "prvs=jano@firma.sk",
+    "prvs=1234abcdef=@firma.sk",
+    "xprvs=1234abcdef=jano@firma.sk",
+    "ſrs0=hash=tt=firma.sk=jano@fwd.example",  # a long s is no "s"
+    '"SRS0=hash=tt=firma.sk=jano"@fwd.example',
+    "postmaster", "postmaster@", "@firma.sk", "",
+])
+def test_decode_sender_leaves_the_rest_alone(address: str) -> None:
+    assert decode_sender(address) == address
+
+
+@given(st.text(alphabet="prvsSRS01=+-@.[]x ü", max_size=40))
+def test_decoding_is_total(address: str) -> None:
+    decoded = decode_sender(address)
+    assert decoded == address or (len(decoded) < len(address) and "@" in decoded)
+
+
+def test_envelope_identity() -> None:
+    assert envelope_identity(None) == ("", "")
+    assert envelope_identity(Address("Jano", "BÜCHER.example")) == (
+        "jano@xn--bcher-kva.example",) * 2
+    assert envelope_identity(Address("SRS0=H=T=Firma.SK=Jano", "Fwd.Example")) == (
+        "srs0=h=t=firma.sk=jano@fwd.example", "jano@firma.sk")
+    assert envelope_identity(Address("SRS0=H=T=bücher.sk=Jano", "fwd.example"))[1] == (
+        "jano@xn--bcher-kva.sk")
+
+
+@pytest.mark.parametrize("domain", ["[192.0.2.1]", "a_b.sk", "-x.sk", "xn--bank-676a.sk", ""])
+def test_an_unusable_envelope_domain_is_no_identity(domain: str) -> None:
+    """The address as sent stays known (the blacklist matches it, too)."""
+    assert envelope_identity(Address("jano", domain)) == (f"jano@{domain}", "")
+
+
+def test_envelope_identity_does_not_read_the_authors(mail: MakeMail) -> None:
+    """At RCPT there is no header yet, and ``message.authors`` keeps its first answer."""
+    env = mail("jano@firma.sk", b"")
+    assert envelope_identity(env.txn.mail_from) == ("jano@firma.sk", "jano@firma.sk")
+    assert env.txn.authors is None and env.txn.author_domains is None
+
+
+def test_identities_are_refused_before_the_header_is_known(mail: MakeMail) -> None:
+    """Asked at RCPT, they would leave "no author" behind, and every message fail DMARC."""
+    env = mail("jano@firma.sk", b"")
+    with pytest.raises(AssertionError):
+        identities(env.txn)
+    assert env.txn.authors is None
+
+
+# --- the author -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("header, author", [
+    ("From: Partner <Partner@Firma.SK>\r\n", "partner@firma.sk"),
+    ("From : partner@firma.sk.\r\n", "partner@firma.sk"),
+    ("From: Firma,\r\n Partner <partner@bücher.sk>\r\n", "partner@xn--bcher-kva.sk"),
+    ('From: "ceo@bank.sk" <partner@firma.sk>\r\n', "partner@firma.sk"),
+    ("From: José@firma.sk\r\n", "josé@firma.sk"),
+    # not one usable address
+    ("From: partner@firma.sk, ceo@firma.sk\r\n", ""),
+    ("From: partner@firma.sk, partner@firma.sk\r\n", ""),
+    ("From: partner@firma.sk\r\nFrom: partner@firma.sk\r\n", ""),
+    ("Subject: x\r\n", ""),
+    ("From: undisclosed-recipients:;\r\n", ""),
+    ("From: partner@[192.0.2.1]\r\n", ""),
+    ("From: partner@a_b.sk\r\n", ""),
+    ("From: partner@xn--bank-676a.sk\r\n", ""),
+    ("From: @firma.sk\r\n", ""),
+    ("From: " + "x" * 400 + "@firma.sk\r\n", ""),  # longer than any list entry
+])
+def test_author_needs_exactly_one_address(mail: MakeMail, header: str, author: str) -> None:
+    assert identities(mail("jano@firma.sk", header).txn).author == author
+
+
+def test_a_second_from_field_without_an_address_leaves_no_author(mail: MakeMail) -> None:
+    """The attacker adds a second From: that the recipient's mail program shows instead of
+    the partner's address."""
+    for header in ("From: partner@firma.sk\r\nFrom: Your Bank\r\n",
+                   "From: Your Bank\r\nfrom\t: partner@firma.sk\r\n"):
+        env = mail("jano@firma.sk", header)
+        assert identities(env.txn).author == ""
+
+
+# --- the list address -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("envelope, owned", [
+    ("list-bounces@l.sk", True), ("list-bounce@l.sk", True), ("list-owner@l.sk", True),
+    ("owner-list@l.sk", True), ("list-bounces+jano=example.sk@l.sk", True),
+    ("list-bounces=jano@l.sk", True), ("owner-list+x@l.sk", True),
+    ("evil@l.sk", False), ("list@l.sk", False), ("list-bounces@x.l.sk", False),
+    ("list-bounces@xl.sk", False), ("otherlist-bounces@l.sk", False),
+    ("list-bouncesx@l.sk", False), ("list-bounces-x@l.sk", False), ("owner-listx@l.sk", False),
+    ("list+x-bounces@l.sk", False), ("-bounces@l.sk", False), ("", False), ("@l.sk", False),
+])
+def test_owns_list(envelope: str, owned: bool) -> None:
+    assert owns_list(envelope, "list@l.sk") is owned
+
+
+def test_owns_list_needs_a_list() -> None:
+    assert not owns_list("", "")
+    assert not owns_list("-bounces@l.sk", "@l.sk")
+    assert not owns_list("list-bounces@l.sk", "")
+
+
+@pytest.mark.parametrize("header, name", [
+    ("List-Post: <mailto:list@l.sk>\r\n", "list@l.sk"),
+    ("list-post : <MAILTO:List@L.SK?subject=x> (moderated)\r\n", "list@l.sk"),
+    ("List-Post: <https://l.sk/post>,\r\n\t<mailto:list@l.sk>\r\n", "list@l.sk"),
+    ("List-Post: <mailto:\r\n list@l.sk>\r\n", "list@l.sk"),
+    ("List-Post: <mailto:list%40l.sk>\r\n", "list@l.sk"),
+    ("List-Post: <mailto:list@l.sk>\r\nList-Post: <mailto:list@l.sk>\r\n", ""),
+    ("List-Post: <mailto:list@l.sk>\r\nList-Post: NO\r\n", ""),
+    ("List-Post: NO\r\n", ""),
+    ("List-Post: list@l.sk\r\n", ""),
+    ("List-Post: <mailto:list@l.sk>, <mailto:list@l.sk>\r\n", ""),
+    ("List-Post: <mailto:list@l.sk,x@l.sk>\r\n", ""),
+    ("List-Post: <mailto:>\r\n", ""),
+    ("X-List-Post: <mailto:list@l.sk>\r\n", ""),
+    ("Subject: x\r\n List-Post: <mailto:list@l.sk>\r\n", ""),
+])
+def test_list_post(mail: MakeMail, header: str, name: str) -> None:
+    env = mail("list-bounces@l.sk", "From: jano@firma.sk\r\n" + header)
+    assert identities(env.txn).list == name
+
+
+@pytest.mark.parametrize("sender, claimed", [
+    ("evil@gmail.com", "partner@gmail.com"),
+    ("evil-bounces@gmail.com", "partner@gmail.com"),
+    ("partner-bounces@evil.example", "partner@gmail.com"),
+    ("bounces+partner@esp.example", "partner@esp.example"),
+])
+async def test_a_claimed_list_is_no_identity(mail: MakeMail, sender: str, claimed: str) -> None:
+    """The attacker writes a whitelisted address into List-Post: of a message whose own
+    envelope passes SPF."""
+    env = mail(sender, f"From: {sender}\r\nList-Post: <mailto:{claimed}>\r\n",
+               spf=spf_for(sender.partition("@")[2]))
+    assert identities(env.txn).list == ""
+    found = await evidence(env)
+    assert found.envelope is PASS and not found.list
+
+
+def test_identities(mail: MakeMail) -> None:
+    env = mail("SRS0=H=T=L.sk=list-bounces@fwd.example",
+               "From: Jano <jano@firma.sk>\r\nList-Post: <mailto:list@l.sk>\r\n")
+    assert identities(env.txn) == Identities(
+        envelope="list-bounces@l.sk", raw_envelope="srs0=h=t=l.sk=list-bounces@fwd.example",
+        author="jano@firma.sk", list="list@l.sk")
+    env = mail("", "From: jano@firma.sk\r\nList-Post: <mailto:list@l.sk>\r\n")
+    assert identities(env.txn) == Identities(author="jano@firma.sk")
+
+
+# --- the evidence -----------------------------------------------------------------------------
+
+
+class Row(NamedTuple):
+    name: str
+    envelope: Status
+    author: Status
+    spf: SpfResult | None = SpfResult("none", "", "mailfrom")
+    dkim: list[DkimSignature] | None = []
+    records: Records = {}
+    sender: str = "jano@firma.sk"
+    author_address: str = "jano@firma.sk"
+
+
+def txt(**texts: str) -> Records:
+    """A TXT record of firma.sk (``spf``) or of ``_dmarc.firma.sk`` (``dmarc``)."""
+    names = {"spf": "firma.sk", "dmarc": "_dmarc.firma.sk"}
+    return {(names[kind], "TXT"): [text] for kind, text in texts.items()}
+
+
+OWN_SPF = txt(spf=SPF_ALL)
+PARENT = {**OWN_SPF, ("news.firma.sk", "TXT"): [SPF_ALL]}
+ROWS = [
+    Row("SPF pass for the exact domain", PASS, PASS, spf_for("firma.sk")),
+    # through a forwarder in the parent domain: its SPF pass is not the decoded domain's
+    Row("SPF pass for a parent domain", FAIL, PASS, spf_for("firma.sk"), records=PARENT,
+        sender="SRS0=h=t=news.firma.sk=jano@firma.sk", author_address="jano@news.firma.sk"),
+    Row("SPF pass for a subdomain", FAIL, PASS, spf_for("news.firma.sk"), records=OWN_SPF),
+    Row("SPF pass for the HELO name", FAIL, PASS, spf_for("firma.sk", identity="helo"),
+        records=OWN_SPF),
+    Row("SPF pass for another domain", FAIL, FAIL, spf_for("evil.example"), records=OWN_SPF),
+    Row("strong aligned signature", PASS, PASS, dkim=[sig("mail.firma.sk")], records=OWN_SPF),
+    Row("strong signature among others", PASS, PASS, records=OWN_SPF,
+        dkim=[sig("esp.example"), sig("firma.sk", "fail"), sig("firma.sk")]),
+    Row("strong signature of another domain", FAIL, FAIL, dkim=[sig("esp.example")],
+        records=OWN_SPF),
+    Row("only an l= signature", FAIL, FAIL, dkim=[sig("firma.sk", partial=True)]),
+    Row("an l= signature and a strong one", PASS, PASS,
+        dkim=[sig("firma.sk", partial=True), sig("firma.sk")]),
+    Row("SPF softfail", FAIL, FAIL, spf_for("firma.sk", "softfail"),
+        records=txt(spf="v=spf1 ~all")),
+    Row("nothing to check against", NONE, NONE),
+    Row("TXT records without SPF", NONE, NONE,
+        records={("firma.sk", "TXT"): ["google-site-verification=x", "v=spf10 -all"]}),
+    Row("no TXT records", NONE, NONE, records={("firma.sk", "TXT"): Answer("nodata")}),
+    Row("a signature of another domain only", NONE, NONE, dkim=[sig("esp.example")]),
+    Row("an aligned signature that failed", FAIL, FAIL, dkim=[sig("news.firma.sk", "fail")]),
+    Row("an aligned signature with a DNS error", FAIL, FAIL,
+        dkim=[sig("firma.sk", "temperror")]),
+    Row("no SPF but a DMARC record", FAIL, FAIL, records=txt(dmarc=REJECT)),
+    Row("no SPF but a DMARC record of the parent", FAIL, FAIL,
+        records=txt(dmarc=REJECT),
+        sender="jano@news.firma.sk", author_address="jano@news.firma.sk"),
+    Row("an SPF record in capitals", FAIL, FAIL, records=txt(spf="V=SPF1")),
+    Row("TXT answer error", FAIL, FAIL, records={("firma.sk", "TXT"): Answer("error")}),
+    Row("TXT answer late", FAIL, FAIL, records={("firma.sk", "TXT"): Answer("late")}),
+    Row("DKIM not evaluated", FAIL, FAIL, dkim=None),
+    Row("DKIM not evaluated, SPF pass", PASS, PASS, spf_for("firma.sk"), dkim=None),
+    Row("SPF off, the domain publishes SPF", FAIL, FAIL, spf=None, records=OWN_SPF),
+    Row("SPF off, nothing published", NONE, NONE, spf=None),
+    Row("DMARC pass by SPF", PASS, PASS, spf_for("firma.sk"),
+        records=txt(dmarc=REJECT)),
+    Row("DMARC pass by DKIM", PASS, PASS, dkim=[sig("firma.sk")],
+        records=txt(dmarc=REJECT)),
+    Row("strict DMARC, relaxed SPF", FAIL, FAIL, spf_for("news.firma.sk"),
+        records=txt(dmarc=REJECT + "; aspf=s")),
+    Row("null sender", FAIL, NONE, sender=""),
+    Row("no usable author", NONE, FAIL, author_address="jano@[192.0.2.1]"),
+]
+
+
+@pytest.mark.parametrize("row", ROWS, ids=lambda row: row.name)
+async def test_evidence(mail: MakeMail, row: Row) -> None:
+    env = mail(row.sender, f"From: {row.author_address}\r\n", row.records, spf=row.spf,
+               dkim=row.dkim)
+    found = await evidence(env)
+    assert (found.envelope, found.author) == (row.envelope, row.author)
+
+
+async def test_spf_of_another_domain_says_nothing(mail: MakeMail) -> None:
+    """The attacker sends from a domain of his that publishes no SPF, so SPF says ``none``,
+    and names a partner whose domain forbids it as the author."""
+    env = mail("x@nospf.example", "From: partner@firma.sk\r\n", OWN_SPF,
+               spf=spf_for("nospf.example", "none"))
+    assert (await evidence(env)).author is FAIL
+
+
+async def test_a_forged_srs_address_says_nothing(mail: MakeMail) -> None:
+    """The attacker writes the partner's address into an SRS address of his own domain,
+    which passes SPF or publishes none."""
+    for result in ("none", "pass"):
+        env = mail("SRS0=h=t=firma.sk=partner@nospf.example", "From: x@nospf.example\r\n",
+                   OWN_SPF, spf=spf_for("nospf.example", result))
+        assert identities(env.txn).envelope == "partner@firma.sk"
+        assert (await evidence(env)).envelope is FAIL
+
+
+async def test_a_failed_signature_counts_against_the_author(mail: MakeMail) -> None:
+    """The attacker changes a genuine signed message of a domain that publishes neither SPF
+    nor DMARC: its broken signature shows that the domain does sign."""
+    env = mail("partner@firma.sk", "From: partner@firma.sk\r\n",
+               dkim=[sig("firma.sk", "fail"), sig("evil.example")])
+    found = await evidence(env)
+    assert (found.envelope, found.author) == (FAIL, FAIL)
+
+
+async def test_a_customer_of_a_trusted_provider_is_not_the_bank(mail: MakeMail) -> None:
+    """The attacker sends through a whitelisted bulk-mail provider, whose envelope and
+    signature pass, with the bank as the author."""
+    env = mail("bounce@esp.example", "From: info@bank.sk\r\n",
+               {("_dmarc.bank.sk", "TXT"): [REJECT]}, spf=spf_for("esp.example"),
+               dkim=[sig("esp.example")])
+    assert await evidence(env) == Evidence(PASS, FAIL, list=False, dmarc_failed=True)
+
+
+async def test_an_empty_signature_domain_aligns_with_nothing(mail: MakeMail) -> None:
+    """The attacker's own passing signature has so many tags that its d= is not read."""
+    env = mail("partner@firma.sk", "From: partner@firma.sk\r\n", OWN_SPF, dkim=[sig("")])
+    found = await evidence(env)
+    assert (found.envelope, found.author) == (FAIL, FAIL)
+    env = mail("", "From: partner@[192.0.2.1]\r\n", spf=spf_for("", identity="helo"),
+               dkim=[sig("")])
+    found = await evidence(env)
+    assert (found.envelope, found.author) == (FAIL, FAIL)
+
+
+async def test_the_list_counts_with_an_authenticated_envelope(mail: MakeMail) -> None:
+    """Mailing lists break the author's DMARC routinely: the list counts all the same."""
+    header = "From: jano@firma.sk\r\nList-Post: <mailto:list@l.sk>\r\n"
+    records = {("_dmarc.firma.sk", "TXT"): [REJECT], ("l.sk", "TXT"): [SPF_ALL]}
+    env = mail("list-bounces@l.sk", header, records, spf=spf_for("l.sk"))
+    assert await evidence(env) == Evidence(PASS, FAIL, list=True, dmarc_failed=True)
+
+
+async def test_a_forged_list_envelope_gives_no_list(mail: MakeMail) -> None:
+    """The attacker uses the list's own bounce address, which SPF refuses or which cannot
+    be checked because the list's domain publishes nothing."""
+    header = "From: evil@evil.example\r\nList-Post: <mailto:list@l.sk>\r\n"
+    for records, status in (({("l.sk", "TXT"): [SPF_ALL]}, FAIL), ({}, NONE)):
+        env = mail("list-bounces@l.sk", header, records, spf=spf_for("l.sk", "softfail"))
+        assert identities(env.txn).list == "list@l.sk"
+        found = await evidence(env)
+        assert found.envelope is status and not found.list
+
+
+# --- DMARC of every author --------------------------------------------------------------------
+
+
+async def dmarc_failed(mail: MakeMail, author: str, records: Records | None = None,
+                       dkim: list[DkimSignature] | None = []) -> bool:
+    env = mail("jano@firma.sk", f"From: {author}\r\n", records, spf=spf_for("firma.sk"),
+               dkim=dkim)
+    return (await evidence(env)).dmarc_failed
+
+
+async def test_dmarc_failed(mail: MakeMail) -> None:
+    bank = "info@bank.sk"
+    reject: Records = {("_dmarc.bank.sk", "TXT"): [REJECT]}
+    assert await dmarc_failed(mail, f"jano@firma.sk, {bank}", reject)
+    assert await dmarc_failed(mail, bank, {("_dmarc.bank.sk", "TXT"): ["v=DMARC1; p=none"]})
+    assert await dmarc_failed(mail, bank, {("_dmarc.bank.sk", "TXT"): Answer("error")})
+    assert await dmarc_failed(mail, bank, {("_dmarc.bank.sk", "TXT"): Answer("late")})
+    assert await dmarc_failed(mail, bank, reject, dkim=None)
+    assert await dmarc_failed(mail, bank, reject, dkim=[sig("bank.sk", partial=True)])
+    assert await dmarc_failed(mail, "jano@[192.0.2.1]")
+    assert await dmarc_failed(mail, "jano")
+    assert not await dmarc_failed(mail, bank)  # no record
+    assert not await dmarc_failed(mail, bank, reject, dkim=[sig("bank.sk")])
+    assert not await dmarc_failed(mail, "jano@firma.sk", {("_dmarc.firma.sk", "TXT"): [REJECT]})
+
+
+async def test_a_co_author_spoils_the_envelope_too(mail: MakeMail) -> None:
+    """The attacker names his own domain, which passes, next to the bank as authors."""
+    env = mail("x@evil.example", "From: x@evil.example, info@bank.sk\r\n",
+               {("_dmarc.bank.sk", "TXT"): [REJECT]}, spf=spf_for("evil.example"))
+    assert await evidence(env) == Evidence(PASS, FAIL, list=False, dmarc_failed=True)
+
+
+async def test_an_author_domain_too_long_for_dmarc_fails(mail: MakeMail) -> None:
+    """The attacker's author domain is so long that no DMARC record can exist for it."""
+    domain = ".".join(["a" * 61] * 4) + ".sk"
+    assert len(domain) == 250
+    env = mail(f"x@{domain}", f"From: x@{domain}\r\n", spf=spf_for(domain))
+    found = await evidence(env)
+    assert found.dmarc_failed and found.author is FAIL
+
+
+# --- lookups ----------------------------------------------------------------------------------
+
+
+async def test_each_name_is_asked_once(mail: MakeMail) -> None:
+    env = mail("SRS0=h=t=news.firma.sk=x@fwd.example", "From: info@mail.bank.sk\r\n")
+    ids = identities(env.txn)
+    DmarcCheck().prefetch(env.ctx, Phase.HEADER)
+    start_lookups(env.ctx, ids)
+    start_lookups(env.ctx, ids)
+    await asyncio.sleep(0)
+    started = set(env.dns.calls)
+    await gather(env.ctx, ids, asyncio.get_running_loop().time() + 5)
+    assert started == {(name, "TXT") for name in (
+        "news.firma.sk", "mail.bank.sk", "_dmarc.news.firma.sk", "_dmarc.firma.sk",
+        "_dmarc.mail.bank.sk", "_dmarc.bank.sk")}
+    assert Counter(env.dns.calls) == dict.fromkeys(started, 1)
+
+
+async def test_ten_thousand_authors_cost_no_queries_and_no_time(mail: MakeMail) -> None:
+    """The attacker names as many authors as the header holds."""
+    many = ", ".join(f"a@d{n}.sk" for n in range(10000))
+    env = mail("jano@firma.sk", f"From: {many}\r\n", spf=spf_for("firma.sk"))
+    started = time.perf_counter()
+    found = await evidence(env)
+    took = time.perf_counter() - started
+    assert found == Evidence(PASS, FAIL, list=False, dmarc_failed=True)
+    await asyncio.sleep(0)  # the queries started for the envelope run
+    assert {name for name, _ in env.dns.calls} == {"firma.sk", "_dmarc.firma.sk"}
+    assert took < scaled(0.25)
+
+
+@pytest.mark.parametrize("header", [
+    b"From: a@b.sk\r\nList-Post: " + b"<mailto:" * (LIMIT // 8) + b"\r\n",
+    b"From: a@b.sk\r\nList-Post: " + b"<mailto:a@b.sk>" * (LIMIT // 15) + b"\r\n",
+    b"From: a@b.sk\r\nList-Post: " + b"< " * (LIMIT // 2) + b"\r\n",
+    b"From: a@b.sk\r\nList-Post: <" + b" " * LIMIT + b"\r\n",
+    b"From: a@b.sk\r\nList-Post: <mailto:a@" + "é.".encode() * (LIMIT // 3) + b">\r\n",
+    b"From: a@b.sk\r\nList-Post: <mailto:" + b"%40" * (LIMIT // 3) + b">\r\n",
+    b"From: a@b.sk\r\nList-Post:" + b"\r\n x" * (LIMIT // 4) + b"\r\n",
+    b"From: a@b.sk\r\n" + b"List-Post: <mailto:a@b.sk>\r\n" * (LIMIT // 28),
+    b"List-Post" * 1000 + b"\r\nList-Post" + b" " * LIMIT + b"\r\nFrom: a@b.sk\r\n",
+], ids=range(9))
+def test_a_crafted_list_post_costs_little(mail: MakeMail, header: bytes) -> None:
+    """The attacker fills the header limit with a List-Post: made to be slow to read."""
+    best = float("inf")
+    for _ in range(3):
+        env = mail("a-bounces@b.sk", header)
+        started = time.perf_counter()
+        assert identities(env.txn).list == ""
+        best = min(best, time.perf_counter() - started)
+    assert best < scaled(0.05)
+
+
+async def test_slow_dns_ends_at_the_deadline(mail: MakeMail) -> None:
+    """The attacker's name servers never answer."""
+    env = mail("jano@firma.sk", "From: jano@firma.sk, info@bank.sk\r\n")
+    env.dns.delay_s = 5.0
+    started = time.perf_counter()
+    found = await evidence(env, wait_s=0.2)
+    assert time.perf_counter() - started < 1.0
+    assert found == Evidence(FAIL, FAIL, list=False, dmarc_failed=True)
+
+
+@pytest.mark.parametrize("slow", ["firma.sk", "_dmarc.firma.sk"])
+async def test_one_missing_answer_is_a_failure(mail: MakeMail, slow: str) -> None:
+    """The attacker's name server holds back just the answer that would show a record."""
+    env = mail("jano@firma.sk", "From: jano@firma.sk\r\n")
+    env.dns.delays[slow] = 5.0
+    started = time.perf_counter()
+    found = await evidence(env, wait_s=0.1)
+    assert time.perf_counter() - started < 1.0
+    assert (found.envelope, found.author) == (FAIL, FAIL)
+
+
+async def test_answers_already_in_count_after_the_deadline(mail: MakeMail) -> None:
+    env = mail("jano@firma.sk", "From: info@bank.sk\r\n",
+               {("_dmarc.bank.sk", "TXT"): [REJECT]}, dkim=[sig("bank.sk")])
+    ids = identities(env.txn)
+    start_lookups(env.ctx, ids)
+    await asyncio.sleep(0.01)
+    asked = len(env.dns.calls)
+    found = await gather(env.ctx, ids, asyncio.get_running_loop().time() - 1)
+    assert found == Evidence(NONE, PASS, list=False, dmarc_failed=False)
+    assert len(env.dns.calls) == asked
+
+
+async def test_after_the_deadline_only_the_missing_answers_fail(mail: MakeMail) -> None:
+    env = mail("jano@firma.sk", "From: info@bank.sk\r\n", dkim=[sig("bank.sk")])
+    env.dns.delays["_dmarc.bank.sk"] = 5.0
+    ids = identities(env.txn)
+    start_lookups(env.ctx, ids)
+    await asyncio.sleep(0.01)
+    found = await gather(env.ctx, ids, asyncio.get_running_loop().time() - 1)
+    assert found == Evidence(NONE, FAIL, list=False, dmarc_failed=True)
+
+
+@pytest.mark.parametrize("broken, dmarc_failed", [("firma.sk", False), ("_dmarc.firma.sk", True)])
+async def test_a_lookup_that_raises_is_a_failure(
+        mail: MakeMail, monkeypatch: pytest.MonkeyPatch, broken: str, dmarc_failed: bool) -> None:
+    env = mail("jano@firma.sk", "From: jano@firma.sk\r\n")
+    real = env.dns.query
+
+    async def query(name: str, rdtype: str) -> Answer:
+        if name == broken:
+            raise OSError("no resolver")
+        return await real(name, rdtype)
+    monkeypatch.setattr(env.dns, "query", query)
+    assert await evidence(env) == Evidence(FAIL, FAIL, list=False, dmarc_failed=dmarc_failed)
+
+
+async def test_cancelled_lookups_are_a_failure(mail: MakeMail) -> None:
+    env = mail("jano@firma.sk", "From: jano@firma.sk\r\n")
+    env.dns.delay_s = 5.0
+    running = asyncio.create_task(evidence(env, wait_s=0.3))
+    await asyncio.sleep(0.05)
+    assert env.ctx.lookups is not None
+    env.ctx.lookups.cancel("t1:")
+    assert await running == Evidence(FAIL, FAIL, list=False, dmarc_failed=True)
+
+
+async def test_the_session_can_still_cancel_the_wait(mail: MakeMail) -> None:
+    env = mail("jano@firma.sk", "From: jano@firma.sk\r\n")
+    env.dns.delay_s = 5.0
+    running = asyncio.create_task(evidence(env))
+    await asyncio.sleep(0.05)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+
+async def test_without_services_there_is_no_evidence(mail: MakeMail) -> None:
+    for missing in ("services", "lookups"):
+        env = mail("jano@firma.sk", "From: jano@firma.sk\r\n", spf=spf_for("firma.sk"))
+        setattr(env.ctx, missing, None)
+        assert await evidence(env) == Evidence(FAIL, FAIL, list=False, dmarc_failed=True)
+
+
+async def test_gather_changes_nothing_on_the_transaction(mail: MakeMail) -> None:
+    env = mail("jano@firma.sk", "From: info@bank.sk\r\n",
+               {("_dmarc.bank.sk", "TXT"): Answer("late"), ("firma.sk", "TXT"): Answer("late")},
+               dkim=[sig("bank.sk", partial=True), sig("bank.sk", "temperror")])
+    ids = identities(env.txn)
+    start_lookups(env.ctx, ids)
+    before = repr(vars(env.txn))
+    await gather(env.ctx, ids, asyncio.get_running_loop().time() + 5)
+    assert repr(vars(env.txn)) == before
+    assert env.health == [] and env.alerts == []

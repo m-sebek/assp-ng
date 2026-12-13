@@ -1,7 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import pytest
 
-from asspng.smtp.headers import format_field, split_header, strip_auth_results, strip_fields
+from asspng.smtp.headers import (
+    field_values,
+    format_field,
+    split_header,
+    strip_auth_results,
+    strip_fields,
+)
 
 # --- split_header -------------------------------------------------------------------------
 
@@ -194,3 +200,27 @@ def test_strip_auth_results_honours_escapes(field):
 def test_strip_auth_results_keeps_a_foreign_field_with_a_stray_paren_after_the_semicolon():
     header = b"Authentication-Results: other.example; x=( mx.example.sk\r\n"
     assert strip_auth_results(header, "mx.example.sk") == header
+
+
+# --- field_values -------------------------------------------------------------------------
+
+
+def test_field_values_reads_every_field_of_the_name():
+    header = (b"List-Post: <mailto:a@l.sk>\r\nX-List-Post: no\r\nLIST-POST\t : b\r\n"
+              b"List-Posts: no\r\nSubject: x\r\n List-Post: no\r\nlist-post:\r\n")
+    assert field_values(header, "List-Post") == ["<mailto:a@l.sk>", "b", ""]
+    assert field_values(header, "list-POST") == ["<mailto:a@l.sk>", "b", ""]
+    assert field_values(b"", "List-Post") == []
+
+
+def test_field_values_are_unfolded():
+    header = b"A: one\r\n\t two\r\n three  \r\nB: x\r\n"
+    assert field_values(header, "A") == ["one two three"]
+
+
+def test_field_values_take_the_name_literally():
+    assert field_values(b"Axb: 1\r\nA.b: 2\r\n", "A.b") == ["2"]
+
+
+def test_field_values_keep_undecodable_bytes():
+    assert field_values(b"A: \xc3\xa9\xff\r\n", "A") == ["\u00e9\udcff"]
