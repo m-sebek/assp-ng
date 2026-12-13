@@ -30,6 +30,7 @@ from asspng.cli.ops_cmd import (
 from asspng.cli.scope import ScopeError, parse_scope
 from asspng.db.lists import ListRepository, ListRow
 from asspng.domains.index import DomainIndex
+from asspng.proxy.session_util import sanitized_text
 from asspng.lists.model import (
     SERVER,
     ListError,
@@ -180,9 +181,12 @@ def cmd_del(args: argparse.Namespace, deps: Deps) -> int:
 
 
 def _print_rows(rows: Sequence[ListRow]) -> None:
-    _table(_HEADERS, [(r.entry.list.value, r.entry.pattern, r.entry.scope, r.source,
-                       _date(r.entry.expires_at, "never"), str(r.hits),
-                       _date(r.last_hit, "-")) for r in rows])
+    """The table; a NOTE column only when a row has a note."""
+    with_notes = any(r.note for r in rows)
+    _table(_HEADERS + (("NOTE",) if with_notes else ()),
+           [(r.entry.list.value, r.entry.pattern, r.entry.scope, r.source,
+             _date(r.entry.expires_at, "never"), str(r.hits), _date(r.last_hit, "-"),
+             *((sanitized_text(r.note),) if with_notes else ())) for r in rows])
 
 
 def cmd_list(args: argparse.Namespace, deps: Deps) -> int:

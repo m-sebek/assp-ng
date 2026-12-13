@@ -142,7 +142,7 @@ def test_show_lists_covering_entries_in_the_order_of_the_design(
     assert run("whitelist", "show", "Partner@firma.sk") == 0
     lines = out_of(capsys)[0].splitlines()
     assert lines[0].split() == [
-        "LIST", "ENTRY", "SCOPE", "SOURCE", "EXPIRES", "HITS", "LAST", "HIT"]
+        "LIST", "ENTRY", "SCOPE", "SOURCE", "EXPIRES", "HITS", "LAST", "HIT", "NOTE"]
     rows = [line.split() for line in lines[1:]]
     assert [(r[0], r[1], r[2]) for r in rows] == [
         ("noprocessing", "partner@firma.sk", "domain:example.sk"),
@@ -309,3 +309,29 @@ def test_show_a_domain_pattern_finds_what_covers_it(
         "@firma.sk", "@.firma.sk"]
     assert run("whitelist", "show", "@.mail.firma.sk") == 0
     assert [ln.split()[1] for ln in out_of(capsys)[0].splitlines()[1:]] == ["@.firma.sk"]
+
+
+def test_list_and_show_print_a_note_column_only_when_a_note_exists(
+        run: Callable[..., int], capsys: pytest.CaptureFixture[str]) -> None:
+    run("whitelist", "add", "plain@firma.sk")
+    capsys.readouterr()
+    run("whitelist", "list")
+    assert out_of(capsys)[0].splitlines()[0].endswith("LAST HIT")
+    run("whitelist", "add", "@firma.sk", "--note", "supplier")
+    capsys.readouterr()
+    for argv in (("list",), ("show", "plain@firma.sk")):
+        assert run("whitelist", *argv) == 0
+        lines = out_of(capsys)[0].splitlines()
+        assert lines[0].endswith("LAST HIT  NOTE")
+        cells = {ln.split()[1]: ln.split()[7:] for ln in lines[1:]}
+        assert cells["@firma.sk"] == ["supplier"] and cells["plain@firma.sk"] == []
+
+
+def test_a_note_cannot_carry_control_characters_to_the_terminal(
+        run: Callable[..., int], capsys: pytest.CaptureFixture[str]) -> None:
+    run("whitelist", "add", "a@firma.sk", "--note", "x\x1b[31mred\nnext")
+    capsys.readouterr()
+    run("whitelist", "list")
+    out = out_of(capsys)[0]
+    assert "\x1b" not in out and len(out.splitlines()) == 2
+    assert out.splitlines()[1].endswith("x [31mred next")
