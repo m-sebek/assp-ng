@@ -176,14 +176,18 @@ Every change is written to the audit log.
 
 | Identity | Taken from | Authenticated by |
 |---|---|---|
-| envelope | `MAIL FROM`, with a BATV `prvs=` tag removed and SRS decoded | SPF pass for exactly the domain of the resulting address, or DKIM pass aligned with it |
+| envelope | `MAIL FROM`, with a BATV `prvs=` tag removed and SRS decoded | SPF pass for exactly the domain of the resulting address |
 | author | the `From:` header, only when it names exactly one usable address | DMARC pass; without a DMARC record an aligned SPF or DKIM pass |
 | list | the `List-Post: <mailto:…>` address | an authenticated envelope that visibly belongs to the list (below) |
 | network | the client's address; in a relay session the originating address | nothing else needed: it cannot be forged |
 
 - "Aligned" is DMARC's relaxed alignment (the same organisational domain).
-- For an address decoded from SRS the SPF result belongs to the forwarder, so only DKIM can
-  authenticate it.
+- **DKIM never authenticates the envelope** (changed on 2026-12-13, found while building it). A
+  signature does not cover `MAIL FROM`, so it proves the domain but not the mailbox: any user of a
+  shared provider could replay an own signed message with a whitelisted colleague's address in
+  `MAIL FROM`. The author is different, because every signature covers `From:`.
+- For an address decoded from SRS the SPF result belongs to the forwarder. Forwarded mail is
+  therefore trusted through its author; the decoded address still counts for the blacklist.
 - A DKIM signature with a body length limit (`l=`) authenticates nothing here: anyone could
   append text to a genuine message. DMARC itself is unchanged.
 - **The list identity is narrow on purpose.** Providers check who may use `From:`, but nobody

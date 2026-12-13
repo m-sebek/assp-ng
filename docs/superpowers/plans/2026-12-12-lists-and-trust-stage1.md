@@ -491,7 +491,7 @@ Rules, all from §4.1 and 4.2:
 - `owns_list`: same domain, and the envelope's local part is `name-bounces`, `name-bounce`, `name-owner` or `owner-name`, alone or followed by `+` or `=`. The list address comes from exactly one `List-Post:` field with exactly one `<mailto:…>`.
 - `identities` reads the authors through `message.authors`, which keeps its first answer on the transaction. Before DATA there is no header, so it would keep "no author" and DMARC would fail the message. Checks that run at RCPT use `envelope_identity` only.
 - Strong signatures are those with result `pass` and `partial` False.
-- Envelope PASS: SPF `pass` with identity `mailfrom` for exactly the domain of `ids.envelope`, or a strong signature aligned with it (same `psl.org_domain`).
+- Envelope PASS: SPF `pass` with identity `mailfrom` for exactly the domain of `ids.envelope`. DKIM never proves the envelope (§4.1): it does not cover `MAIL FROM`.
 - DMARC is evaluated with `evaluate_dmarc` over `LookupsDns` for every author domain (`transaction_author_domains`) with the non-partial signatures. `dmarc_failed` is True when the author set is malformed or any result is neither `pass` nor `none`. Author PASS: result `pass`, or `none` with SPF `pass` or a strong signature aligned with it.
 - `Evidence.list` is True when `ids.list` is set and the envelope is PASS, whatever DMARC says.
 - NONE, for envelope and author alike: not PASS; the domain's TXT answer has status `ok`, `nodata` or `nxdomain` and no value starting with `v=spf1` (then a space or the end, any case); `evaluate_dmarc` says `none` for it; DKIM was evaluated (`txn.auth.dkim is not None`) and no signature, whatever its result, is aligned with it.
