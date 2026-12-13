@@ -196,6 +196,15 @@ Every change is written to the audit log.
   `name-bounce`, `name-owner`, `owner-name`, each also with a `+` or `=` suffix), and only against
   entries for the exact address. So neither another customer of a shared domain nor a customer of
   a trusted bulk-mail provider can claim it.
+- **SPF counts for the author only when it passed for the envelope's own domain**, not for a
+  forwarder's (SRS) and not for a HELO name. Otherwise a provider that forwards outside mail would
+  vouch for a forged author at its own domain.
+- The author must be written plainly: one `From:` field, in the form `name <address>` or
+  `address (comment)`, and no header line that starts with `From ` (mail programs and DKIM
+  verifiers read such headers differently).
+- Known limits: whoever can send as any user of a domain with the provider's consent, or controls a
+  subdomain of it (relaxed alignment), can claim its addresses. A provider that signs the outside
+  mail it forwards vouches for it.
 - `Reply-To:`, `Sender:` and `Errors-To:` are not identities.
 
 ### 4.2 Status
