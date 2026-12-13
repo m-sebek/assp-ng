@@ -341,11 +341,18 @@ OWN_SPF = txt(spf=SPF_ALL)
 PARENT = {**OWN_SPF, ("news.firma.sk", "TXT"): [SPF_ALL]}
 ROWS = [
     Row("SPF pass for the exact domain", PASS, PASS, spf_for("firma.sk")),
+    Row("SPF pass for an envelope in a subdomain", PASS, PASS, spf_for("news.firma.sk"),
+        records=OWN_SPF, sender="jano@news.firma.sk"),
+    Row("SPF pass for an envelope in the parent domain", PASS, PASS, spf_for("firma.sk"),
+        records=PARENT, author_address="jano@news.firma.sk"),
     # through a forwarder in the parent domain: its SPF pass is not the decoded domain's
-    Row("SPF pass for a parent domain", FAIL, PASS, spf_for("firma.sk"), records=PARENT,
+    Row("SPF pass for a forwarder", FAIL, FAIL, spf_for("firma.sk"), records=PARENT,
         sender="SRS0=h=t=news.firma.sk=jano@firma.sk", author_address="jano@news.firma.sk"),
-    Row("SPF pass for a subdomain", FAIL, PASS, spf_for("news.firma.sk"), records=OWN_SPF),
-    Row("SPF pass for the HELO name", FAIL, PASS, spf_for("firma.sk", identity="helo"),
+    Row("SPF pass for a forwarder in a subdomain", FAIL, FAIL, spf_for("news.firma.sk"),
+        records=OWN_SPF, sender="SRS0=h=t=firma.sk=jano@news.firma.sk"),
+    Row("SPF pass for the HELO name", FAIL, FAIL, spf_for("firma.sk", identity="helo"),
+        records=OWN_SPF, sender=""),
+    Row("SPF pass for the HELO name only", FAIL, FAIL, spf_for("firma.sk", identity="helo"),
         records=OWN_SPF),
     Row("SPF pass for another domain", FAIL, FAIL, spf_for("evil.example"), records=OWN_SPF),
     Row("strong aligned signature", FAIL, PASS, dkim=[sig("mail.firma.sk")], records=OWN_SPF),
@@ -381,8 +388,10 @@ ROWS = [
         records=txt(dmarc=REJECT)),
     Row("DMARC pass by DKIM", FAIL, PASS, dkim=[sig("firma.sk")],
         records=txt(dmarc=REJECT)),
-    Row("strict DMARC, relaxed SPF", FAIL, FAIL, spf_for("news.firma.sk"),
-        records=txt(dmarc=REJECT + "; aspf=s")),
+    Row("strict DMARC, relaxed SPF", PASS, FAIL, spf_for("news.firma.sk"),
+        records=txt(dmarc=REJECT + "; aspf=s"), sender="jano@news.firma.sk"),
+    Row("BATV, DMARC pass by SPF", PASS, PASS, spf_for("firma.sk"),
+        records=txt(dmarc=REJECT), sender="prvs=1234abcdef=jano@firma.sk"),
     Row("null sender", FAIL, NONE, sender=""),
     Row("no usable author", NONE, FAIL, author_address="jano@[192.0.2.1]"),
 ]
@@ -412,6 +421,35 @@ async def test_a_forged_srs_address_says_nothing(mail: MakeMail) -> None:
                    OWN_SPF, spf=spf_for("nospf.example", result))
         assert identities(env.txn).envelope == "partner@firma.sk"
         assert (await evidence(env)).envelope is FAIL
+
+
+@pytest.mark.parametrize("policy", [None, "none", "reject"])
+@pytest.mark.parametrize("sender, spf", [
+    ("SRS0=h=t=evil.example=x@p.sk", spf_for("p.sk")), ("", spf_for("mail.p.sk", identity="helo")),
+], ids=["forwarder", "helo"])
+async def test_spf_of_another_sender_proves_no_author(
+        mail: MakeMail, sender: str, spf: SpfResult, policy: str | None) -> None:
+    """Ruling P24. The attacker writes as the partner to his own mailbox at the partner's
+    provider, which forwards the mail with its own SPF pass; or he sends a bounce from a host
+    whose HELO name at the provider passes SPF. The DMARC check passes such a message, as the
+    standard says; for trust it has failed."""
+    records: dict[tuple[str, str], list[str]] = {("p.sk", "TXT"): [SPF_ALL]}
+    if policy is not None:
+        records["_dmarc.p.sk", "TXT"] = [f"v=DMARC1; p={policy}"]
+    env = mail(sender, "From: partner@p.sk\r\n", records, spf=spf)
+    await DmarcCheck().run(env.ctx, Phase.HEADER)
+    assert env.txn.auth.dmarc is not None
+    assert env.txn.auth.dmarc.result == ("none" if policy is None else "pass")
+    found = await evidence(env)
+    assert (found.author, found.dmarc_failed) == (FAIL, policy is not None)
+    assert found.envelope is not PASS and env.txn.auth.spf == spf
+
+
+async def test_forwarded_mail_is_proved_by_its_authors_signature(mail: MakeMail) -> None:
+    """What ruling P24 leaves to genuine forwarded mail: DKIM."""
+    env = mail("SRS0=h=t=firma.sk=jano@p.sk", "From: jano@firma.sk\r\n",
+               {**OWN_SPF, **txt(dmarc=REJECT)}, spf=spf_for("p.sk"), dkim=[sig("firma.sk")])
+    assert await evidence(env) == Evidence(FAIL, PASS, list=False, dmarc_failed=False)
 
 
 @pytest.mark.parametrize("result", ["fail", "softfail", "none", "temperror"])

@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from urllib.parse import unquote
 
 from asspng.auth.dmarc import evaluate_dmarc
+from asspng.auth.results import SpfResult
 from asspng.checks.authchecks import LookupsDns
 from asspng.checks.base import CheckContext, TransactionInfo
 from asspng.checks.message import (
@@ -160,7 +161,8 @@ class Status(Enum):
 class Evidence:
     """How far the identities are proved. ``dmarc_failed``: an author is malformed or did not
     get a DMARC ``pass`` or ``none``; the envelope and the author then deserve no trust,
-    whatever their status."""
+    whatever their status. It can be True where the DMARC check passed: for trust, signatures
+    with ``l=`` and the SPF pass of a forwarder or a HELO name do not count."""
 
     envelope: Status
     author: Status
@@ -200,27 +202,39 @@ async def gather(ctx: CheckContext, ids: Identities, deadline: float) -> Evidenc
     (but can be cancelled) and changes nothing on the transaction."""
     if ctx.txn is None or ctx.services is None or ctx.lookups is None:
         return _NOTHING_PROVED
-    proofs = _Proofs(ctx, deadline)
+    proofs = _Proofs(ctx, _domain(ids.envelope), deadline)
     found = transaction_author_domains(ctx.txn)
     failed = bool(found.malformed)
     if not failed:
         results = [await proofs.dmarc(domain) for domain in found.domains]
         failed = any(result not in ("pass", "none") for result in results)
-    envelope = await proofs.envelope(_domain(ids.envelope))
+    envelope = await proofs.envelope()
     author = Status.FAIL if found.malformed else await proofs.author(_domain(ids.author))
     return Evidence(envelope, author, bool(ids.list) and envelope is Status.PASS, failed)
 
 
-class _Proofs:
-    """What SPF, DKIM and DNS say about single domains of one transaction. A signature with
-    ``l=`` proves nothing: anyone can append text to a genuine message that has one."""
+def _own_spf(spf: SpfResult | None, envelope: str) -> SpfResult | None:
+    """The SPF result as trust reads it (ruling P24): a pass counts only for the domain of the
+    decoded envelope address, else it is ``none``. A pass of a forwarder (SRS) or of a HELO
+    name would vouch for a forged author at the domain of whoever passed the mail on."""
+    if spf is None or spf.result != "pass" or (spf.identity == "mailfrom"
+                                               and spf.domain == envelope):
+        return spf
+    return replace(spf, result="none")
 
-    def __init__(self, ctx: CheckContext, deadline: float) -> None:
+
+class _Proofs:
+    """What SPF, DKIM and DNS say about the domains a transaction names; ``envelope`` is the
+    domain of its decoded envelope address. A signature with ``l=`` proves nothing: anyone can
+    append text to a genuine message that has one."""
+
+    def __init__(self, ctx: CheckContext, envelope: str, deadline: float) -> None:
         assert ctx.txn is not None and ctx.services is not None and ctx.lookups is not None
         self._psl = ctx.services.psl
         self._dns = LookupsDns(ctx.lookups, ctx.services.dns, ctx.txn.number)
         self._deadline = deadline
-        self._spf = ctx.txn.auth.spf
+        self._envelope = envelope
+        self._spf = _own_spf(ctx.txn.auth.spf, envelope)
         signatures = ctx.txn.auth.dkim
         self._strong = (None if signatures is None
                         else [sig for sig in signatures if not sig.partial])
@@ -231,18 +245,15 @@ class _Proofs:
                         if sig.result == "pass"}
         self._dmarc: dict[str, str] = {}
 
-    async def envelope(self, domain: str) -> Status:
-        """Only SPF for exactly this domain proves the envelope. DKIM does not cover MAIL
-        FROM: a user of a shared provider can replay an own signed message with a colleague's
-        address there (ruling P22). SPF describes the address as sent, so for one decoded
-        from SRS it speaks of the forwarder."""
-        if not domain:
+    async def envelope(self) -> Status:
+        """Only SPF for its own domain proves the envelope (ruling P22). DKIM does not cover
+        MAIL FROM: a user of a shared provider can replay an own signed message with a
+        colleague's address there."""
+        if not self._envelope:
             return Status.FAIL
-        spf = self._spf
-        if (spf is not None and spf.result == "pass" and spf.identity == "mailfrom"
-                and spf.domain == domain):
+        if self._spf is not None and self._spf.result == "pass":
             return Status.PASS
-        return await self._unproved(domain)
+        return await self._unproved(self._envelope)
 
     async def author(self, domain: str) -> Status:
         if not domain:
@@ -253,7 +264,8 @@ class _Proofs:
         return await self._unproved(domain)
 
     def _aligned(self, domain: str) -> bool:
-        """Whether SPF or a strong signature passed for the domain's organisation."""
+        """Whether the envelope's SPF or a strong signature passed for the domain's
+        organisation."""
         org, spf = self._psl.org_domain(domain), self._spf
         return org in self._passed or (
             spf is not None and spf.result == "pass"
