@@ -8,7 +8,8 @@ import time
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import NamedTuple
+from types import SimpleNamespace
+from typing import NamedTuple, cast
 
 import pytest
 from hypothesis import given
@@ -17,7 +18,7 @@ from hypothesis import strategies as st
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, SpfResult
 from asspng.checks.authchecks import DmarcCheck
-from asspng.checks.base import Phase
+from asspng.checks.base import Phase, TransactionInfo
 from asspng.checks.identity import (
     Evidence,
     Identities,
@@ -167,7 +168,11 @@ def test_identities_are_refused_before_the_header_is_known(mail: MakeMail) -> No
 
 @pytest.mark.parametrize("header, author", [
     ("From: Partner <Partner@Firma.SK>\r\n", "partner@firma.sk"),
-    ("From : partner@firma.sk.\r\n", "partner@firma.sk"),
+    ("FROM: partner@firma.sk.\r\n", "partner@firma.sk"),
+    ("From:partner@firma.sk (Partner, Firma)\r\n", "partner@firma.sk"),
+    ('From: "partner@firma.sk" <partner@firma.sk>\r\n', "partner@firma.sk"),
+    ('From: "Partner \\"P\\" @ Firma" (sales) < partner@firma.sk >\r\n', "partner@firma.sk"),
+    ("From: =?utf-8?q?Partner=40x?= <partner@firma.sk>\r\n", "partner@firma.sk"),
     ("From: Firma,\r\n Partner <partner@bücher.sk>\r\n", "partner@xn--bcher-kva.sk"),
     ('From: "ceo@bank.sk" <partner@firma.sk>\r\n', "partner@firma.sk"),
     ("From: José@firma.sk\r\n", "josé@firma.sk"),
@@ -185,6 +190,53 @@ def test_identities_are_refused_before_the_header_is_known(mail: MakeMail) -> No
 ])
 def test_author_needs_exactly_one_address(mail: MakeMail, header: str, author: str) -> None:
     assert identities(mail("jano@firma.sk", header).txn).author == author
+
+
+@pytest.mark.parametrize("value", [
+    '"partner@firma.sk" <evil@ firma.sk>',
+    '"partner@firma.sk" <evil@ firma.sk>' + "\r\n " * 1400 + "(x)",
+    '"partner@firma.sk" <evil@(x)firma.sk> <>',
+    "evil@firma.sk <partner@firma.sk>",
+    "evil@ firma.sk <partner@firma.sk>",
+    "(x\\) <partner@firma.sk>",  # a comment that does not end
+    "=?utf-8?q?partner=40firma.sk?=",
+    '"partner@firma.sk"',
+    "par(x)tner@firma.sk",
+    "partner@firma.sk <",
+    "x" * 70 + "@firma.sk (" + "y" * 4096 + ")",  # message.authors cuts this local part
+], ids=range(11))
+def test_a_field_that_reads_two_ways_names_no_author(mail: MakeMail, value: str) -> None:
+    """The attacker writes From: so that his provider, which checks it, reads his own address
+    or none, and we read the partner's."""
+    assert identities(mail("", f"From: {value}\r\n").txn).author == ""
+
+
+def test_a_line_that_dkim_skips_leaves_no_author(mail: MakeMail) -> None:
+    """dkimpy skips lines that start with "From ": the attacker cuts his own signed From: in
+    two with one, or adds a ``From :`` field that no signature covers."""
+    for header in ('From: "partner@firma.sk"\r\nFrom x\r\n <evil@firma.sk>\r\n',
+                   "From: partner@firma.sk\r\nFrom x\r\n <evil@firma.sk>\r\n",
+                   "From : partner@firma.sk\r\n"):
+        assert identities(mail("", header).txn).author == ""
+
+
+BLANKS = st.sampled_from([" ", "  ", "\t", "\r\n ", " \r\n\t", "\r\nFrom x\r\n ",
+                          " \r\nFrom : a@b.sk\r\n\t"])
+WORDS = st.sampled_from(["partner@p.sk", '"partner@p.sk"', "<partner@p.sk>", "<evil@p.sk>",
+                         "evil@p.sk", "(partner@p.sk)", '"x', 'y"', "(", ")", ",", "<", ">",
+                         "x", "@p.sk", "evil@"])
+
+
+@given(st.lists(st.tuples(BLANKS, WORDS), min_size=1, max_size=6))
+def test_other_blanks_name_no_other_author(words: list[tuple[str, str]]) -> None:
+    """A relaxed signature allows any change of blanks and folds, and dkimpy skips lines that
+    start with "From ": no such change of a signed From: leads to another author."""
+    def author(header: str) -> str:
+        return identities(cast(TransactionInfo, SimpleNamespace(
+            mail_from=None, header=header.encode(), message=None, authors=None))).author
+    signed = author("From:" + "".join(f" {word}" for _, word in words) + "\r\n")
+    changed = author("From:" + "".join(blank + word for blank, word in words) + "\r\n")
+    assert changed in ("", signed)
 
 
 def test_a_second_from_field_without_an_address_leaves_no_author(mail: MakeMail) -> None:
@@ -296,13 +348,13 @@ ROWS = [
     Row("SPF pass for the HELO name", FAIL, PASS, spf_for("firma.sk", identity="helo"),
         records=OWN_SPF),
     Row("SPF pass for another domain", FAIL, FAIL, spf_for("evil.example"), records=OWN_SPF),
-    Row("strong aligned signature", PASS, PASS, dkim=[sig("mail.firma.sk")], records=OWN_SPF),
-    Row("strong signature among others", PASS, PASS, records=OWN_SPF,
+    Row("strong aligned signature", FAIL, PASS, dkim=[sig("mail.firma.sk")], records=OWN_SPF),
+    Row("strong signature among others", FAIL, PASS, records=OWN_SPF,
         dkim=[sig("esp.example"), sig("firma.sk", "fail"), sig("firma.sk")]),
     Row("strong signature of another domain", FAIL, FAIL, dkim=[sig("esp.example")],
         records=OWN_SPF),
     Row("only an l= signature", FAIL, FAIL, dkim=[sig("firma.sk", partial=True)]),
-    Row("an l= signature and a strong one", PASS, PASS,
+    Row("an l= signature and a strong one", FAIL, PASS,
         dkim=[sig("firma.sk", partial=True), sig("firma.sk")]),
     Row("SPF softfail", FAIL, FAIL, spf_for("firma.sk", "softfail"),
         records=txt(spf="v=spf1 ~all")),
@@ -327,7 +379,7 @@ ROWS = [
     Row("SPF off, nothing published", NONE, NONE, spf=None),
     Row("DMARC pass by SPF", PASS, PASS, spf_for("firma.sk"),
         records=txt(dmarc=REJECT)),
-    Row("DMARC pass by DKIM", PASS, PASS, dkim=[sig("firma.sk")],
+    Row("DMARC pass by DKIM", FAIL, PASS, dkim=[sig("firma.sk")],
         records=txt(dmarc=REJECT)),
     Row("strict DMARC, relaxed SPF", FAIL, FAIL, spf_for("news.firma.sk"),
         records=txt(dmarc=REJECT + "; aspf=s")),
@@ -354,12 +406,41 @@ async def test_spf_of_another_domain_says_nothing(mail: MakeMail) -> None:
 
 async def test_a_forged_srs_address_says_nothing(mail: MakeMail) -> None:
     """The attacker writes the partner's address into an SRS address of his own domain,
-    which passes SPF or publishes none."""
+    which passes SPF or publishes none. Forwarded mail is trusted through its author only."""
     for result in ("none", "pass"):
         env = mail("SRS0=h=t=firma.sk=partner@nospf.example", "From: x@nospf.example\r\n",
                    OWN_SPF, spf=spf_for("nospf.example", result))
         assert identities(env.txn).envelope == "partner@firma.sk"
         assert (await evidence(env)).envelope is FAIL
+
+
+@pytest.mark.parametrize("result", ["fail", "softfail", "none", "temperror"])
+async def test_a_replayed_signature_does_not_prove_the_envelope(
+        mail: MakeMail, result: str) -> None:
+    """The attacker, a user of the partner's provider, sends himself a message, which the
+    provider signs, and replays it from his own server with the partner's address in MAIL
+    FROM. The signature covers From:, so it proves the attacker as the author."""
+    records: Records = {("gmail.com", "TXT"): ["v=spf1 ~all"],
+                        ("_dmarc.gmail.com", "TXT"): ["v=DMARC1; p=none"]}
+    env = mail("partner@gmail.com", "From: evil@gmail.com\r\n", records,
+               spf=spf_for("gmail.com", result), dkim=[sig("gmail.com")])
+    ids = identities(env.txn)
+    assert (ids.envelope, ids.author) == ("partner@gmail.com", "evil@gmail.com")
+    assert await evidence(env) == Evidence(FAIL, PASS, list=False, dmarc_failed=False)
+
+
+@pytest.mark.parametrize("published", [True, False])
+async def test_a_replayed_signature_does_not_prove_the_list(
+        mail: MakeMail, published: bool) -> None:
+    """The attacker has a mailing list of his own at the provider of the whitelisted one. He
+    replays one of its signed messages with the other list's bounce address in MAIL FROM and
+    its List-Post:, which the provider's signature does not cover."""
+    header = "From: evil@l.sk\r\nList-Post: <mailto:list@l.sk>\r\n"
+    records: Records = {("l.sk", "TXT"): [SPF_ALL]} if published else {}
+    env = mail("list-bounces@l.sk", header, records,
+               spf=spf_for("l.sk", "fail" if published else "none"), dkim=[sig("l.sk")])
+    assert identities(env.txn).list == "list@l.sk"
+    assert await evidence(env) == Evidence(FAIL, PASS, list=False, dmarc_failed=False)
 
 
 async def test_a_failed_signature_counts_against_the_author(mail: MakeMail) -> None:
@@ -493,9 +574,13 @@ async def test_ten_thousand_authors_cost_no_queries_and_no_time(mail: MakeMail) 
     b"From: a@b.sk\r\nList-Post:" + b"\r\n x" * (LIMIT // 4) + b"\r\n",
     b"From: a@b.sk\r\n" + b"List-Post: <mailto:a@b.sk>\r\n" * (LIMIT // 28),
     b"List-Post" * 1000 + b"\r\nList-Post" + b" " * LIMIT + b"\r\nFrom: a@b.sk\r\n",
-], ids=range(9))
-def test_a_crafted_list_post_costs_little(mail: MakeMail, header: bytes) -> None:
-    """The attacker fills the header limit with a List-Post: made to be slow to read."""
+    b"From: " + b"n " * (LIMIT // 2) + b"<a@b.sk\r\n",
+    b'From: "' + b"\\x" * (LIMIT // 2) + b" <a@b.sk>\r\n",
+    b"From: " + b"()" * (LIMIT // 2) + b"a@b.sk\r\n",
+    b"From: a@" + b"b" * LIMIT + b"\r\n",
+], ids=range(13))
+def test_a_crafted_header_costs_little(mail: MakeMail, header: bytes) -> None:
+    """The attacker fills the header limit with a field made to be slow to read."""
     best = float("inf")
     for _ in range(3):
         env = mail("a-bounces@b.sk", header)

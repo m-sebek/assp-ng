@@ -36,6 +36,12 @@ _BATV = re.compile(r"prvs=[^=]+=(.+)", re.IGNORECASE | re.ASCII | re.DOTALL)
 _SRS = re.compile(r"srs(?:0|1[=+-][^=]+=[^=]+=)[=+-][^=]+=[^=]+=([^=]+)=(.+)",
                   re.IGNORECASE | re.ASCII | re.DOTALL)
 _MAILTO = re.compile(r"<[ \t]*mailto:([^<>]*)>", re.IGNORECASE)
+# The plain forms of a From: value with one address: "name <address>", where the name may
+# hold quoted strings and comments, and "address (comment)". Possessive: linear.
+_ADDRESS = r"""[ \t]*([^\s<>()\[\]",;:@\\]++@[^\s<>()\[\]",;:@\\]++)[ \t]*"""
+_COMMENT = r"\([^()\\]*+\)"
+_AUTHOR = re.compile(rf"""(?:"(?:[^"\\]|\\.)*+"|{_COMMENT}|[^"()<>@\\])*+<{_ADDRESS}>"""
+                     rf"|{_ADDRESS}(?:{_COMMENT})?")
 
 
 @dataclass(frozen=True)
@@ -45,7 +51,7 @@ class Identities:
 
     envelope: str = ""  # decoded (BATV, SRS); "" for the null sender
     raw_envelope: str = ""  # as sent
-    author: str = ""  # "" unless From: names exactly one address
+    author: str = ""  # "" unless From: plainly names exactly one address
     list: str = ""  # "" unless the envelope belongs to the list (``owns_list``)
 
 
@@ -112,10 +118,22 @@ def identities(txn: TransactionInfo) -> Identities:
 
 
 def _author(txn: TransactionInfo, header: bytes) -> str:
+    """The author's address when ``From:`` is plain enough that everybody reads the same one:
+    the author's provider, which checks or signs the field, dkimpy and we. A user of the
+    provider could otherwise write as a colleague of his.
+
+    dkimpy skips every line that starts with "From " (an mbox separator): one put into a
+    signed ``From:`` hides the rest of the field from us, and a ``From :`` is in no signature.
+    Both pass, so a header with such a line names no author."""
     named = authors(txn)
-    if len(named) != 1 or len(field_values(header, "From")) != 1:
+    fields = field_values(header, "From")
+    if len(named) != 1 or len(fields) != 1 or b"\nFrom " in b"\n" + header:
         return ""
-    return _normalised(named[0])
+    plain = _AUTHOR.fullmatch(fields[0])
+    if plain is None:
+        return ""
+    author = _normalised(plain[1] or plain[2])
+    return author if author == _normalised(named[0]) else ""
 
 
 def _list_address(header: bytes) -> str:
@@ -214,14 +232,15 @@ class _Proofs:
         self._dmarc: dict[str, str] = {}
 
     async def envelope(self, domain: str) -> Status:
+        """Only SPF for exactly this domain proves the envelope. DKIM does not cover MAIL
+        FROM: a user of a shared provider can replay an own signed message with a colleague's
+        address there (ruling P22). SPF describes the address as sent, so for one decoded
+        from SRS it speaks of the forwarder."""
         if not domain:
             return Status.FAIL
         spf = self._spf
-        # SPF describes the address as sent: for one decoded from SRS that is the forwarder
         if (spf is not None and spf.result == "pass" and spf.identity == "mailfrom"
                 and spf.domain == domain):
-            return Status.PASS
-        if self._psl.org_domain(domain) in self._passed:
             return Status.PASS
         return await self._unproved(domain)
 

@@ -507,7 +507,7 @@ async def test_text_appended_to_a_genuine_message_proves_nothing(
         etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch) -> None:
     """The attacker appends his text to a partner's genuine message signed with ``l=`` and
-    sends it on: DKIM passes, but neither the author nor the envelope is trusted."""
+    sends it on: DKIM passes, but the author is not proved."""
     key_dns(monkeypatch)
     for length, status in ((True, Status.FAIL), (False, Status.PASS)):
         signed = dkim.sign(MSG, b"sel", b"example.com", PRIV, length=length) + MSG
@@ -519,4 +519,66 @@ async def test_text_appended_to_a_genuine_message_proves_nothing(
         ids = identities(e.txn)
         start_lookups(e.ctx, ids)
         found = await gather(e.ctx, ids, asyncio.get_running_loop().time() + 5)
-        assert (found.envelope, found.author) == (status, status)
+        assert (found.envelope, found.author) == (Status.FAIL, status)
+
+
+GENUINE = sign_with(b"q=dns/txt")  # h=from, once: the signer does not guard against a second
+ADDED = [name + b" " + address for name in (b"From:", b"From :", b"fRoM\t:")
+         for address in (b"evil@evil.example", b"partner@example.com")]
+
+
+async def author_evidence(e: DnsblEnv) -> tuple[str, Status]:
+    """The author of a message sent with an envelope of evil.example, and its status."""
+    e.txn.mail_from = Address("x", "evil.example")
+    await run(e)
+    ids = identities(e.txn)
+    start_lookups(e.ctx, ids)
+    found = await gather(e.ctx, ids, asyncio.get_running_loop().time() + 5)
+    return ids.author, found.author
+
+
+async def test_a_genuine_signed_message_proves_its_author(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control for the attacks below."""
+    key_dns(monkeypatch)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, GENUINE)
+    assert await author_evidence(e) == ("a@example.com", Status.PASS)
+
+
+@pytest.mark.parametrize("place", ["before", "after"])
+@pytest.mark.parametrize("field", ADDED, ids=lambda field: field.decode())
+async def test_a_second_from_field_proves_no_author(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, place: str, field: bytes) -> None:
+    """The attacker adds a From: field, of his own or of the partner, to a genuine signed
+    message. dkimpy notices an added ``From:`` but skips a ``From :``, whose message still
+    passes: that one is refused because the message then has two fields."""
+    key_dns(monkeypatch)
+    if place == "before":
+        message = field + b"\r\n" + GENUINE
+    else:
+        head, _, body = GENUINE.partition(b"\r\n\r\n")
+        message = head + b"\r\n" + field + b"\r\n\r\n" + body
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, message)
+    assert await author_evidence(e) == ("", Status.FAIL)
+    passes = any(s.result == "pass" for s in e.txn.auth.dkim or [])
+    assert passes is field.startswith(b"From :")
+
+
+@pytest.mark.parametrize("shown", [b'"partner@example.com"', b"partner@example.com",
+                                   b"(partner@example.com)"])
+async def test_a_signed_from_field_cut_in_two_proves_no_author(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, shown: bytes) -> None:
+    """The attacker, a user of the partner's provider, sends himself a message with the
+    partner's address as his display name. He puts a line "From x" between the name and his
+    address, which dkimpy skips, so the signature still passes, and replays the message."""
+    key_dns(monkeypatch)
+    own = MSG.replace(b"a@example.com", shown + b" <evil@example.com>")
+    signed = sign_with(b"q=dns/txt", message=own)
+    cut = signed.replace(b" <evil@", b"\r\nFrom x\r\n <evil@")
+    assert cut != signed
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, cut)
+    assert await author_evidence(e) == ("", Status.FAIL)
+    assert [s.result for s in e.txn.auth.dkim or []] == ["pass"]
