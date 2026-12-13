@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import dataclasses
-import hashlib
 import io
-import re
 import threading
 import time
 from collections.abc import Iterator
@@ -16,13 +13,11 @@ from typing import Any
 
 import dkim  # type: ignore[import-untyped]
 import pytest
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from asspng.auth.dkim_pool import DkimPool
 from asspng.auth.psl import PublicSuffixList
-from asspng.auth.results import DkimSignature
-from asspng.checks.authchecks import DkimCheck, _signature_priority
+from asspng.auth.results import DkimSignature, SpfResult
+from asspng.checks.authchecks import DkimCheck, DmarcCheck, _signature_priority
 from asspng.checks.base import NEUTRAL, WAIT_MARGIN_S, CheckResult, Phase, Unevaluated
 from asspng.checks.identity import Status, gather, identities, start_lookups
 from asspng.checks.pool import CheckPool
@@ -32,7 +27,7 @@ from asspng.net.lookup import Answer
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
 from asspng.smtp.address import Address
 from tests.conftest import FakeClock
-from tests.support.dkim_keys import rsa_key, sign
+from tests.support.dkim_keys import rsa_key, sign, sign_by_hand
 from tests.support.dkim_workers import slow_verification, thread_pool, verify_message
 from tests.support.fake_dns import FakeDns
 from tests.unit.checks.test_dnsbl import DnsblEnv, make
@@ -404,22 +399,8 @@ async def test_the_key_lookups_never_wait_for_the_parse(
 
 
 def sign_with(tag: bytes, length: int | None = None, message: bytes = MSG) -> bytes:
-    """``message`` signed by example.com with ``tag`` as written among the signature's tags
-    and the body hash over its first ``length`` bytes. Signed by hand: dkimpy writes ``l=``
-    in one spelling only."""
-    head, _, body = message.partition(b"\r\n\r\n")
-    bh = base64.b64encode(hashlib.sha256(body[:length]).digest())
-    field = (b" v=1; a=rsa-sha256; c=relaxed/simple; d=example.com; s=sel; h=from; bh=" + bh
-             + b";" + tag + b"; b=")
-
-    def relaxed(name: bytes, value: bytes) -> bytes:
-        return name + b":" + re.sub(rb"[ \t]+", b" ", value.replace(b"\r\n", b"")).strip()
-    author = head.partition(b"\r\n")[0].partition(b":")[2]
-    signed = relaxed(b"from", author) + b"\r\n" + relaxed(b"dkim-signature", field)
-    key = serialization.load_pem_private_key(PRIV, None)
-    assert isinstance(key, rsa.RSAPrivateKey)
-    b = base64.b64encode(key.sign(signed, padding.PKCS1v15(), hashes.SHA256()))
-    return b"DKIM-Signature:" + field + b + b"\r\n" + message
+    """``message`` signed by example.com with one more ``tag``, as written."""
+    return sign_by_hand(message, "example.com", "sel", PRIV, tag=tag, length=length)
 
 
 async def partial_results(e: DnsblEnv) -> list[tuple[str, bool]]:
@@ -582,3 +563,21 @@ async def test_a_signed_from_field_cut_in_two_proves_no_author(
     e, _ = env(etc_dir, fake_clock, pool, tmp_path, cut)
     assert await author_evidence(e) == ("", Status.FAIL)
     assert [s.result for s in e.txn.auth.dkim or []] == ["pass"]
+
+
+@pytest.mark.parametrize("names, result", [(b"from:subject", "pass"), (b"subject", "fail")])
+async def test_dmarc_needs_a_signature_that_covers_from(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, names: bytes, result: str) -> None:
+    """Ruling P23. The attacker has a genuine message of example.com whose signature does not
+    name From in h=, and writes another author on it."""
+    key_dns(monkeypatch)
+    message = sign_by_hand(MSG, "example.com", "sel", PRIV, names=names)
+    if result == "fail":
+        message = message.replace(b"From: a@", b"From: ceo@")
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, message)
+    e.dns.set("_dmarc.example.com", "TXT", ["v=DMARC1; p=reject"])
+    e.txn.auth.spf = SpfResult("none", "evil.example", "mailfrom")
+    await run(e)
+    await DmarcCheck().run(e.ctx, Phase.HEADER)
+    assert e.txn.auth.dmarc is not None and e.txn.auth.dmarc.result == result

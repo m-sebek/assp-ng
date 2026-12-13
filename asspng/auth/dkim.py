@@ -16,8 +16,8 @@ function is wrapped to learn what happened):
 - ``permerror``: no key record (NXDOMAIN or no TXT record), a key name that is not a valid
   domain name, a malformed key record (``KeyFormatError``), a key shorter than the minimum
   (``KeyFormatError``), a malformed signature (``ValidationError``, ``MessageFormatError``,
-  ``ParameterError``), an unknown key type, a body variant over the limit (below), or any
-  other ``DKIMException``.
+  ``ParameterError``), an h= that does not name From (ruling P23), an unknown key type, a
+  body variant over the limit (below), or any other ``DKIMException``.
 
 The workers never do DNS (ruling R33): the proxy looks the keys up asynchronously and hands
 the job a ``KeyTable`` (a record, None for no record; a name missing from it was not answered
@@ -495,7 +495,8 @@ class _Verifier(dkim.DKIM):  # type: ignore[misc]
         minimum (dkimpy's KeyFormatError after the check), gets the body hash: a mismatch is
         dkimpy's ``fail``. Any other error of the header step happens before b= is verified:
         it is raised without a body hash, where dkimpy would have said ``fail`` on a
-        mismatching bh= (both are definitive, neither is a pass)."""
+        mismatching bh= (both are definitive, neither is a pass). One result is stricter than
+        dkimpy's: a b= that verifies but does not cover From is ``permerror`` (ruling P23)."""
         if b"bh" not in sig:  # dkimpy's validation requires it; nothing to precompute
             return super().verify_sig_process(sig, include_headers, sig_header, dnsfunc)
         if self.tlsrpt == "strict" and not self.seqtlsrpt:
@@ -522,6 +523,10 @@ class _Verifier(dkim.DKIM):  # type: ignore[misc]
             raise
         if not verified:
             return verified
+        # Ruling P23, RFC 6376 6.1.1: dkimpy checks this only when it signs. Anybody could put
+        # any author on such a message, and DMARC, local_spoof and trust rely on the author.
+        if b"from" not in include_headers:
+            raise dkim.ValidationError("From field not signed")
         self._compare_body(policy, hasher, length, bh, sig)
         return verified
 

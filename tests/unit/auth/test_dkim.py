@@ -11,7 +11,7 @@ import pytest
 
 from asspng.auth.dkim import verify_dkim
 from asspng.auth.results import DkimSignature
-from tests.support.dkim_keys import ed25519_key, rsa_key, sign
+from tests.support.dkim_keys import ed25519_key, rsa_key, sign, sign_by_hand
 
 MSG = (b"From: a@example.com\r\nTo: b@example.net\r\nSubject: hi\r\n"
        b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\r\nHello world\r\n")
@@ -126,3 +126,23 @@ def test_dkimpy_logs_nothing(caplog: pytest.LogCaptureFixture) -> None:
     assert verify(signed, dns_for(b"v=DKIM1; k=rsa; p=@@@"))[0].result == "permerror"
     assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
     assert "SENDER-TEXT" not in caplog.text
+
+
+@pytest.mark.parametrize("names, result", [
+    (b"from:subject", "pass"), (b"Subject : From", "pass"), (b"subject", "permerror"),
+    (b"subject:xfrom", "permerror"), (b"subject:from x", "permerror")])
+def test_a_signature_must_cover_the_from_field(names: bytes, result: str) -> None:
+    """Ruling P23, RFC 6376 6.1.1: dkimpy checks only when it signs that h= names From."""
+    priv, txt = rsa2048()
+    signed = sign_by_hand(MSG, "example.com", "sel", priv, names=names)
+    assert verify(signed, dns_for(txt)) == [DkimSignature("example.com", "sel", result)]
+
+
+def test_without_a_signed_from_field_anybody_could_be_the_author() -> None:
+    """The attacker writes another author on a message whose signature leaves From out."""
+    priv, txt = rsa2048()
+    for names, result in ((b"subject", "permerror"), (b"subject:from", "fail")):
+        signed = sign_by_hand(MSG, "example.com", "sel", priv, names=names)
+        forged = signed.replace(b"From: a@example.com", b"From: ceo@example.com")
+        assert forged != signed
+        assert verify(forged, dns_for(txt))[0].result == result
