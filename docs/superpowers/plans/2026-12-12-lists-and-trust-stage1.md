@@ -491,8 +491,10 @@ Rules, all from §4.1 and 4.2:
 - `owns_list`: same domain, and the envelope's local part is `name-bounces`, `name-bounce`, `name-owner` or `owner-name`, alone or followed by `+` or `=`. The list address comes from exactly one `List-Post:` field with exactly one `<mailto:…>`.
 - `identities` reads the authors through `message.authors`, which keeps its first answer on the transaction. Before DATA there is no header, so it would keep "no author" and DMARC would fail the message. Checks that run at RCPT use `envelope_identity` only.
 - Strong signatures are those with result `pass` and `partial` False.
-- Envelope PASS: SPF `pass` with identity `mailfrom` for exactly the domain of `ids.envelope`. DKIM never proves the envelope (§4.1): it does not cover `MAIL FROM`.
-- DMARC is evaluated with `evaluate_dmarc` over `LookupsDns` for every author domain (`transaction_author_domains`) with the non-partial signatures. `dmarc_failed` is True when the author set is malformed or any result is neither `pass` nor `none`. Author PASS: result `pass`, or `none` with SPF `pass` or a strong signature aligned with it. In all of this an SPF `pass` counts only with identity `mailfrom` and for exactly the domain of `ids.envelope`; any other SPF `pass` is read as `none`.
+- Envelope PASS: SPF `pass` with identity `mailfrom` for exactly the domain of `ids.envelope`, and the address as sent, after BATV removal, does not start with `SRS0` or `SRS1` and a separator (whether or not it can be decoded). DKIM never proves the envelope (§4.1): it does not cover `MAIL FROM`.
+- `partial` is True for a signature with an `l=` tag and for one whose `h=` does not name `Subject` or `Reply-To` although the header has that field.
+- `ids.author` is "" also when the header has one of `Subject`, `Reply-To`, `To`, `Cc`, `Date`, `Sender`, `Content-Type` twice.
+- DMARC is evaluated with `evaluate_dmarc` over `LookupsDns` for every author domain (`transaction_author_domains`) with the non-partial signatures. `dmarc_failed` is True when the author set is malformed or any result is neither `pass` nor `none`. In this evaluation an SPF `pass` counts only when it makes the envelope PASS; any other SPF `pass` is read as `none`. Author PASS: the author's DMARC result is `pass` or `none`, and either the envelope is PASS and `ids.envelope == ids.author`, or a strong signature proves the author: DMARC gives `pass` with SPF read as `none`, or there is no record and a strong signature is aligned.
 - `Evidence.list` is True when `ids.list` is set and the envelope is PASS, whatever DMARC says.
 - NONE, for envelope and author alike: not PASS; the domain's TXT answer has status `ok`, `nodata` or `nxdomain` and no value starting with `v=spf1` (then a space or the end, any case); `evaluate_dmarc` says `none` for it; DKIM was evaluated (`txn.auth.dkim is not None`) and no signature, whatever its result, is aligned with it.
 - Everything else is FAIL, including an answer missing at `deadline`. Answers already in count even when `deadline` has passed.
@@ -531,7 +533,7 @@ Rules of `grade` (§4.3), per mailbox, then the lowest level over all mailboxes:
 - a blacklist entry in effect for the envelope or the author → NONE, label `none(blacklist)`;
 - network: `noprocessingip` → NETWORK, `whitelistip` → WHITELIST;
 - envelope and author: FAIL for both when `dmarc_failed`; PASS → the entry's level, NONE → BONUS, FAIL → nothing;
-- list: only with `evidence.list`, only against an entry for the exact address; not affected by `dmarc_failed`;
+- list: only with `evidence.list`, only against a manual entry (`auto` False) for the exact address; not affected by `dmarc_failed`;
 - `protects` is True when some mailbox reaches WHITELIST or more through envelope, author or list;
 - label `<level>(<identity>,<scope kind>)` of the mailbox with the lowest level, with level `bonus`, `whitelist` or `noprocessing` and identity `envelope`, `author`, `list` or `network`; for NONE `none(<identity>:fail)`.
 

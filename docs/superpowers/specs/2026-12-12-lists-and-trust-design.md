@@ -176,35 +176,41 @@ Every change is written to the audit log.
 
 | Identity | Taken from | Authenticated by |
 |---|---|---|
-| envelope | `MAIL FROM`, with a BATV `prvs=` tag removed and SRS decoded | SPF pass for exactly the domain of the resulting address |
-| author | the `From:` header, only when it names exactly one usable address | DMARC pass; without a DMARC record an aligned SPF or DKIM pass |
+| envelope | `MAIL FROM`, with a BATV `prvs=` tag removed and SRS decoded | SPF pass for exactly the domain of the address, unless it is an SRS address |
+| author | the `From:` header, only when it names exactly one usable address | a DKIM signature aligned with it, or an authenticated envelope with the same address; DMARC must not fail |
 | list | the `List-Post: <mailto:…>` address | an authenticated envelope that visibly belongs to the list (below) |
 | network | the client's address; in a relay session the originating address | nothing else needed: it cannot be forged |
 
-- "Aligned" is DMARC's relaxed alignment (the same organisational domain).
-- **DKIM never authenticates the envelope** (changed on 2026-12-13, found while building it). A
-  signature does not cover `MAIL FROM`, so it proves the domain but not the mailbox: any user of a
-  shared provider could replay an own signed message with a whitelisted colleague's address in
-  `MAIL FROM`. The author is different, because every signature covers `From:`.
-- For an address decoded from SRS the SPF result belongs to the forwarder. Forwarded mail is
-  therefore trusted through its author; the decoded address still counts for the blacklist.
-- A DKIM signature with a body length limit (`l=`) authenticates nothing here: anyone could
-  append text to a genuine message. DMARC itself is unchanged.
-- **The list identity is narrow on purpose.** Providers check who may use `From:`, but nobody
-  checks `List-Post:`. It counts only when the envelope is in exactly the same domain, has status
-  pass, and its local part is one of the usual bounce forms of the list's name (`name-bounces`,
-  `name-bounce`, `name-owner`, `owner-name`, each also with a `+` or `=` suffix), and only against
-  entries for the exact address. So neither another customer of a shared domain nor a customer of
-  a trusted bulk-mail provider can claim it.
-- **SPF counts for the author only when it passed for the envelope's own domain**, not for a
-  forwarder's (SRS) and not for a HELO name. Otherwise a provider that forwards outside mail would
-  vouch for a forged author at its own domain.
-- The author must be written plainly: one `From:` field, in the form `name <address>` or
-  `address (comment)`, and no header line that starts with `From ` (mail programs and DKIM
-  verifiers read such headers differently).
+"Aligned" is DMARC's relaxed alignment (the same organisational domain). The rules below were
+tightened on 2026-12-13, after attacks found while building them.
+
+- **SPF proves the envelope address and nothing else.** It says that the domain's own servers sent
+  the mail, and they control `MAIL FROM`. It proves the author only when both addresses are equal:
+  a provider that forwards outside mail under an own address would otherwise vouch for a forged
+  author at its domain.
+- **In an SRS address (`SRS0`, `SRS1`) SPF speaks for the forwarder**, so it proves nothing here.
+  The decoded address still counts for the blacklist and for status none.
+- **DKIM proves the author and never the envelope**, because a signature covers `From:` but not
+  `MAIL FROM`: any user of a shared provider could replay an own signed message with a whitelisted
+  colleague's address in `MAIL FROM`.
+- **A signature counts only when it covers what the reader sees:** not with a body length limit
+  (`l=`), and not when the message has a `Subject:` or `Reply-To:` that it does not name in `h=`.
+  Anyone could add text, a subject or a reply address to a genuine message. (DMARC itself is
+  unchanged; that a signature must cover `From:` at all now holds for DMARC too.)
+- **The author must be written plainly:** one `From:` field, in the form `name <address>` or
+  `address (comment)`, no header line that starts with `From `, and none of `Subject:`,
+  `Reply-To:`, `To:`, `Cc:`, `Date:`, `Sender:` and `Content-Type:` twice. Mail programs and
+  verifiers read such headers differently.
+- **The list identity is narrow on purpose**, because nobody checks `List-Post:`. The envelope must
+  be in exactly the same domain, have status pass, and its local part must be one of the usual
+  bounce forms of the list's name (`name-bounces`, `name-bounce`, `name-owner`, `owner-name`, each
+  also with a `+` or `=` suffix). It counts only against **manual entries for the exact address**:
+  at a provider that allows hyphens, anyone can register `partner-bounces` and claim a colleague's
+  address that was learned automatically.
 - Known limits: whoever can send as any user of a domain with the provider's consent, or controls a
-  subdomain of it (relaxed alignment), can claim its addresses. A provider that signs the outside
-  mail it forwards vouches for it.
+  subdomain of it, can claim its addresses. A provider that signs the outside mail it forwards
+  vouches for it. An old genuine message can be sent again unchanged. A person's address that the
+  admin whitelists at a provider with hyphenated names can be claimed as a list.
 - `Reply-To:`, `Sender:` and `Errors-To:` are not identities.
 
 ### 4.2 Status
