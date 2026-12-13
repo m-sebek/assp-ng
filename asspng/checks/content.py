@@ -45,7 +45,10 @@ class SameSubjectCheck:
     ``same_subject.interval`` mark the subject for ``same_subject.expiry``; every message
     with a marked subject is a hit. Its IP score goes to ``net_for``: for relayed mail the
     originating network, and none when that is unknown (the message still counts). A
-    transaction that an earlier check already makes a 451 (ruling R34) is not counted.
+    transaction that an earlier check already makes a 451 (ruling R34) is not counted, nor
+    one that an earlier check refuses unless trust takes that back (ruling P20): without the
+    lists it never gets here, and counting it would let listed hosts that forge a trusted
+    sender mark the subjects of others.
 
     The state calls end a margin before the engine's budget (review N5): a slow or failed
     state store is neutral, logged and counted (``same_subject_state``), never "not
@@ -60,9 +63,9 @@ class SameSubjectCheck:
     maillog_field = "content"
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
-        if ctx.txn is not None and ctx.txn.affected:
-            # the message is answered 451 and retried: counting it would count it once per
-            # attempt (review N6); it runs after SPF, DKIM and DMARC in HEADER
+        if ctx.txn is not None and (ctx.txn.affected or ctx.txn.refusal_waits):
+            # affected: the message is answered 451 and retried: counting it would count it
+            # once per attempt (review N6); it runs after SPF, DKIM and DMARC in HEADER
             return NEUTRAL
         budget_s = check_budget(ctx, self.name)
         started = time.monotonic()

@@ -33,11 +33,21 @@ unevaluated results) waits. Then the gate settles the level, what the level cove
 back from the earlier phases, and the waiting results are applied in their order by the same
 method that applies a result at once: the first rejection that remains is the answer. An
 unevaluated result marks the transaction at once all the same, because later checks read
-``affected``; the settlement removes the checks that the level takes back. In BODY the level
-is known, so each result is covered as it arrives. With level NONE all of this gives exactly
-what a message that is no candidate gets. The trust bonus is part of the score once and is
-computed anew at the end of HEADER and of BODY, so it is never spent before the points it
-should offset exist.
+``affected``; the settlement removes the checks that the level takes back. A hit that would
+have ended the phase sets ``refusal_waits`` at once, so that SameSubject does not count a
+message that is refused today before it gets there (ruling P20). In BODY the level is known,
+so each result is covered as it arrives.
+
+With level NONE a candidate gets the reply, the score and the header fields of a message that
+is no candidate. Its maillog fields, log lines and health counters can differ: the checks
+after the one that refuses it ran as well.
+
+The trust bonus is part of the score once and is computed anew at the end of HEADER and of
+BODY, so it is never spent before the points it should offset exist. A warning for the score
+is given when the highest score at the end of a phase reached ``scoring.warn``, as without
+trust, but less the points that trust took back from before DATA and less the trust bonus. So
+it is today's warning whenever trust took nothing back and gave no bonus, also when a check's
+own bonus lowered the score later. A mark always warns.
 
 A protected network (spec 5.5) gets no IP score from the checks of messages, whoever sent the
 message; the gate is asked right before such a score would be sent, once per transaction and
@@ -160,6 +170,8 @@ class CheckEngine:
                 self._unevaluated(ran, ctx, phase, testmode)
             if gate is not None and (result.hit or result.bonus or result.unevaluated):
                 waiting.append(ran)
+                if ctx.txn is not None and _refuses(ran, testmode):
+                    ctx.txn.refusal_waits = True
                 continue
             ended = await self._apply_result(ran, ctx, phase, testmode, notes)
             if ended is not None:
@@ -260,7 +272,7 @@ class CheckEngine:
 
     def _sum_up_trust(self, ctx: CheckContext) -> None:
         """Bring the trust bonus of a settled message up to date (spec 5.3: it never takes the
-        score below the floor) and write its maillog fields (spec 5.6)."""
+        score below the floor), and with it the warning; write its maillog fields (5.6)."""
         txn = ctx.txn
         if txn is None or txn.trust is None:
             return
@@ -276,6 +288,8 @@ class CheckEngine:
             txn.trust_bonus = -min(_as_int(self._read(ctx, "trust.bonus")), spare)
             if txn.trust_bonus:
                 _add_score(ctx, note, txn.trust_bonus)
+            # The phases before this one; ``_score_limit`` adds the warning of this one.
+            txn.warn = bool(txn.marks) or txn.warn_margin + txn.trust_bonus >= 0
         txn.log["trust"] = txn.trust.label
         txn.log["untrusted"] = str(score + sum(txn.covered.values()))
         if txn.covered or txn.softened:
@@ -468,6 +482,7 @@ class CheckEngine:
         warn = _as_int(self._read(ctx, "scoring.warn"))
         if score >= warn:
             txn.warn = True
+        txn.warn_margin = max(txn.warn_margin, score - txn.trust_bonus - warn)
         if score < limit:
             return None
         testmode = bool(self._read(ctx, "testmode"))
@@ -519,6 +534,12 @@ def _blocks(mode: Mode, result: CheckResult) -> bool:
         mode is Mode.SCORE and result.enforce)
 
 
+def _refuses(ran: _Ran, testmode: bool) -> bool:
+    """Whether a result ends the phase when trust does not cover it."""
+    return (ran.result.hit and not ran.result.unevaluated and not testmode
+            and _blocks(ran.settings.mode, ran.result))
+
+
 def _tempfails(ran: _Ran, ctx: CheckContext, phase: Phase) -> bool:
     """Whether a result that was not evaluated makes the message a 451 (ruling R34). Before
     DATA it is only recorded: the 451 is the end of DATA's answer."""
@@ -541,11 +562,14 @@ def _take_back(txn: TransactionInfo, level: Level) -> None:
     """Take back what the checks that ``level`` covers left on the message before the
     settlement: points and notes of the earlier phases, and the 451 of unevaluated ones. A
     negative score is a check's bonus, which always stays. There is no mark to take back: the
-    covered checks that run before DATA run before there is a transaction to mark."""
+    covered checks that run before DATA run before there is a transaction to mark. A hit that
+    test mode or the mode ``test`` only noted left no points, so ``covered`` and ``untrusted``
+    count 0 for it, also in block mode (a HEADER or BODY hit in block mode counts its points)."""
     reasons, txn.reasons = txn.reasons, []
     for note, points in reasons:
         if points > 0 and effect(check_of(note), level) is Effect.TAKEN:
             txn.score -= points
+            txn.warn_margin -= points
             _cover(txn, check_of(note), points)
         else:
             txn.reasons.append((note, points))
@@ -556,9 +580,6 @@ def _take_back(txn: TransactionInfo, level: Level) -> None:
         else:
             txn.would_reject.append(note)
     txn.affected = [check for check in txn.affected if effect(check, level) is not Effect.TAKEN]
-    # An earlier phase may have reached the warning level with points that are gone now or that
-    # the bonus offsets; the end of this phase decides again (a mark stays).
-    txn.warn = bool(txn.marks)
 
 
 def _hit_outcome(mode: Mode, testmode: bool, result: CheckResult) -> str:

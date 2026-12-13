@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import hashlib
 import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from asspng.checks.base import (
     TransactionInfo,
     TrustOutcome,
 )
+from asspng.checks.content import SameSubjectCheck
 from asspng.checks.coverage import Level
 from asspng.checks.engine import R_UNCHECKED, CheckEngine, Decision, Outcome
 from asspng.config.loader import load_config
@@ -36,7 +38,9 @@ from asspng.proxy.connections import ConnectionTracker
 from asspng.smtp.address import Address
 from asspng.smtp.replies import R_SCORE, Reply
 from asspng.state.memory_store import MemoryStore
-from tests.conftest import MINIMAL_SYSTEM_TOML
+from tests.conftest import MINIMAL_SYSTEM_TOML, FakeClock
+from tests.unit.checks.test_content import env as content_env
+from tests.unit.checks.test_content import message as subject_is
 from tests.unit.checks.test_engine import Env, Stub, mode
 
 NET = "8.8.8.8/32"  # the client network of ``Env``
@@ -269,6 +273,56 @@ async def test_the_warning_of_an_earlier_phase(etc_dir: Path, level: Level, late
 
 
 @pytest.mark.parametrize("level", list(Level))
+async def test_a_warning_that_trust_does_not_touch_stays(etc_dir: Path, level: Level) -> None:
+    """The review's example: a forged HELO reached the band at MAIL and the TLS bonus came
+    later. Trust takes nothing back and gives no bonus, so the warning is today's."""
+    env = TrustEnv(etc_dir, Gate(level), policy(helo_forged="score 40", tls_bonus="score"))
+    await env.run(Stub("helo_forged", hit()), phase=Phase.MAIL)
+    await env.end_of_data(header("tls_bonus", CheckResult(False, bonus=-10, reason="TLS")))
+    assert (env.message.score, env.message.trust_bonus) == (30, 0)
+    assert env.message.warn is True
+
+
+@pytest.mark.parametrize("level,forged,ptr,header_bonus,body_bonus,score,warned", [
+    # the trust bonus of 10 offsets ptr: 40 - 10 = 30 at RCPT
+    (Level.WHITELIST, 30, 10, 0, 0, 30, False),
+    # in BODY the trust bonus is gone again, and with it the reason to drop the warning
+    (Level.WHITELIST, 30, 10, 0, -10, 30, True),
+    # ptr is taken back; the forged HELO alone reached the band
+    (Level.NOPROCESSING, 37, 8, -10, 0, 27, True),
+    (Level.NOPROCESSING, 30, 10, -5, 0, 25, False),
+    # a bonus that only offsets what is above the band
+    (Level.WHITELIST, 30, 12, -5, 0, 30, True),
+])
+async def test_the_warning_is_today_s_less_what_trust_took(
+        etc_dir: Path, level: Level, forged: int, ptr: int, header_bonus: int, body_bonus: int,
+        score: int, warned: bool) -> None:
+    env = TrustEnv(etc_dir, Gate(level), policy(
+        helo_forged=f"score {forged}", ptr=f"score {ptr}", tls_bonus="score",
+        regex_black="score"))
+    for name in ("helo_forged", "ptr"):
+        await env.run(Stub(name, hit()), phase=Phase.RCPT)
+    assert env.message.warn is True
+    await env.end_of_data(
+        header("tls_bonus", CheckResult(False, bonus=header_bonus, reason="TLS")),
+        body("regex_black", CheckResult(False, bonus=body_bonus, reason="good words")))
+    assert (env.message.score, env.message.warn) == (score, warned)
+
+
+async def test_a_trust_bonus_that_is_gone_again_changes_no_warning(etc_dir: Path) -> None:
+    """Today 40 points at the end of HEADER warn. The trust bonus of 10 hides them until a
+    check's bonus in BODY leaves only the 30 points it may not touch."""
+    env = TrustEnv(etc_dir, Gate(Level.WHITELIST), policy(
+        spf="score 30", ptr="score 10", regex_black="score"))
+    engine = env.engine(header("spf", hit()), header("ptr", hit()), body(
+        "regex_black", CheckResult(False, bonus=-10, reason="good words")))
+    await engine.run_phase(Phase.HEADER, env.ctx)
+    assert (env.message.trust_bonus, env.message.warn) == (-10, False)
+    await engine.run_phase(Phase.BODY, env.ctx)
+    assert (env.message.score, env.message.trust_bonus, env.message.warn) == (30, 0, True)
+
+
+@pytest.mark.parametrize("level", list(Level))
 async def test_a_mark_that_is_not_covered_keeps_the_warning(etc_dir: Path, level: Level) -> None:
     env = TrustEnv(etc_dir, Gate(level), policy(spamtrap="score 0"))
     await env.run(Stub("spamtrap", hit(mark="early")), phase=Phase.RCPT)
@@ -322,6 +376,14 @@ async def test_a_softened_check_is_named_once_and_only_for_a_rejection(etc_dir: 
     assert env.message.log["untrusted"] == "30"
 
 
+async def test_a_softened_rejection_scores_under_test_mode_too(etc_dir: Path) -> None:
+    """Trusted mail would not be refused for it, so there is nothing to note."""
+    env = TrustEnv(etc_dir, Gate(Level.WHITELIST), policy(testmode=True, regex_black="block 40"))
+    await env.end_of_data(body("regex_black", hit()))
+    assert env.message.would_reject == [] and env.message.softened == ["regex_black"]
+    assert env.message.reasons == [("regex_black: bad", 40), ("trust: whitelist", -30)]
+
+
 @pytest.mark.parametrize("level", TRUSTED)
 async def test_the_bonus_of_a_check_is_never_taken_back(etc_dir: Path, level: Level) -> None:
     env = TrustEnv(etc_dir, Gate(level), policy(regex_black="score", spf="score"))
@@ -357,12 +419,24 @@ async def test_the_bonus_is_recomputed_after_body(etc_dir: Path) -> None:
     assert env.message.score == 0 and env.message.log["untrusted"] == "25"
 
 
-async def test_the_score_limit_decides_after_the_bonus(etc_dir: Path) -> None:
-    text = policy(ptr="score 45", regex_black="score 35")
-    env = TrustEnv(etc_dir, Gate(Level.BONUS), text)
-    checks = (header("ptr", hit()), body("regex_black", hit()))
-    assert await env.end_of_data(*checks) == (Outcome.REJECT, R_SCORE)  # 80 - 30 = 50
-    assert env.message.score == 50
+@pytest.mark.parametrize("level,spf,ptr,black,bonus,refused", [
+    (Level.NONE, 0, 45, 34, 0, True),  # 79 points
+    (Level.BONUS, 0, 45, 34, -30, False),  # the bonus saves it: 49
+    (Level.BONUS, 0, 45, 35, -30, True),  # and here not: 50
+    (Level.BONUS, 49, 5, 25, -30, False),  # 79 - 30 = 49, exactly the floor
+    (Level.BONUS, 50, 0, 25, -25, True),  # only 25 of 30: the floor of 50 is the limit
+    (Level.NETWORK, 50, 45, 34, 0, False),  # everything is taken back, nothing to offset
+])
+async def test_the_score_limit_decides_after_the_bonus(
+        etc_dir: Path, level: Level, spf: int, ptr: int, black: int, bonus: int,
+        refused: bool) -> None:
+    """All points come in BODY, where the limit decides on the final score."""
+    env = TrustEnv(etc_dir, Gate(level), policy(
+        spf=f"score {spf}", ptr=f"score {ptr}", regex_black=f"score {black}"))
+    decided = await env.end_of_data(body("spf", hit()), body("ptr", hit()),
+                                    body("regex_black", hit()))
+    assert decided == ((Outcome.REJECT, R_SCORE) if refused else (Outcome.CONTINUE, None))
+    assert env.message.trust_bonus == bonus
 
 
 async def test_the_bonus_does_not_pay_for_a_failed_authentication(etc_dir: Path) -> None:
@@ -485,6 +559,48 @@ async def test_cancellation_propagates_from_the_gate(etc_dir: Path, where: str) 
     with pytest.raises(asyncio.CancelledError):
         await env.end_of_data(header("ptr", hit(ip_score=1)))
     assert env.errors == []
+
+
+# --- SameSubject does not count what is refused (ruling P20) ----------------------------------
+
+GATES = [None, Gate(Level.NETWORK, candidate=False), Gate(Level.NONE), Gate(Level.WHITELIST)]
+
+
+@pytest.mark.parametrize("gate", GATES, ids=["no gate", "no candidate", "none", "whitelist"])
+@pytest.mark.parametrize("dnsbl,found,testmode,counted", [
+    ("block", hit(), False, False),
+    ("block", hit(temporary=True), False, False),
+    ("score", hit(enforce=True), False, False),
+    ("score", hit(), False, True),
+    ("block", hit(score_only=True), False, True),
+    ("monitor", hit(enforce=True), False, True),
+    ("block", hit(), True, True),
+    ("block", NEUTRAL, False, True),
+], ids=["block", "tempfail", "enforce", "score", "score only", "monitor", "test mode", "no hit"])
+async def test_a_refused_message_is_not_counted_by_same_subject(
+        etc_dir: Path, fake_clock: FakeClock, gate: Gate | None, dnsbl: str, found: CheckResult,
+        testmode: bool, counted: bool) -> None:
+    """Today a listed host's message ends before SameSubject. Were a candidate's counted, such
+    hosts could mark other people's subjects by forging a whitelisted author. Trusted mail in
+    that state is not counted either: the check runs before the settlement."""
+    env = content_env(etc_dir, fake_clock, policy={
+        "checks.dnsbl.mode": dnsbl, "checks.dnsbl.msg_score": 5, "testmode": testmode})
+    subject_is(env, "Invoice")
+    assert isinstance(env.store, MemoryStore)
+
+    async def sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
+        return None
+
+    def fail(name: str, exc: BaseException) -> None:
+        raise AssertionError(f"{name} failed") from exc
+
+    engine = CheckEngine([header("dnsbl", found), SameSubjectCheck()], sink, fail, fail,
+                         trust=gate)
+    decision = await engine.run_phase(Phase.HEADER, env.ctx)
+    refused = not counted and (gate is None or gate.outcome.level is not Level.WHITELIST)
+    assert (decision.outcome is not Outcome.CONTINUE) is refused
+    digest = hashlib.sha256(b"invoice").hexdigest()
+    assert await env.store.get(f"ss:{digest}") == ("1" if counted else None)
 
 
 # --- debug tap --------------------------------------------------------------------------------
@@ -627,12 +743,14 @@ def messages(draw: st.DrawFn, early: bool = True, min_size: int = 1) -> list[Cas
 @st.composite
 def cases(draw: st.DrawFn, name: str, early: bool) -> Case:
     phases = draw(st.sampled_from([{Phase.HEADER}] * 3 + [{Phase.BODY}] * 3
-                                  + [{Phase.HEADER, Phase.BODY}, {Phase.RCPT}]))
+                                  + [{Phase.HEADER, Phase.BODY}]
+                                  + [{Phase.RCPT}] * (1 if early else 3)))
     calm = not early and Phase.RCPT in phases
     check_mode = draw(st.sampled_from(["score"] * 5 + ["test", "monitor"]
                                       + ([] if calm else ["block"] * 2)))
     points = draw(st.sampled_from([8, 15, 0] if calm else [15, 8, 30, 0]))
-    kind = draw(st.sampled_from(["hit"] * 8 + ["bonus", "neutral"] + ([] if calm else ["held"])))
+    kind = draw(st.sampled_from(["hit"] * 8 + ["bonus", "bonus", "neutral"]
+                                + ([] if calm else ["held"])))
     if kind != "hit":
         return Case(name, frozenset(phases), check_mode, points, {
             "bonus": CheckResult(False, reason=f"{name} good", bonus=draw(
@@ -640,7 +758,7 @@ def cases(draw: st.DrawFn, name: str, early: bool) -> Case:
             "held": HELD, "neutral": NEUTRAL}[kind])
     found = CheckResult(
         True, reason=f"{name} hit", bonus=draw(st.sampled_from([0, 0, 0, 0, -5])),
-        msg_score=draw(st.sampled_from([0, 3] if calm else [0, 0, 12, 5, 20, 45])),
+        msg_score=draw(st.sampled_from([0, 40, 3] if calm else [0, 0, 12, 5, 20, 45])),
         skip_ip_score=calm)
     if not calm:
         sometimes = st.sampled_from([False] * 4 + [True])
@@ -707,6 +825,11 @@ async def test_level_none_equals_no_trust(base: Base, message: list[Case],
     assert len(stranger.calls) == len(set(stranger.calls))
     settled = await base.play(message, testmode, Gate(Level.NONE))
     assert settled.seen == today.seen
+    # A recorded result says at once that today's engine would have ended the phase on it.
+    last = today.decisions[-1]
+    assert settled.txn.refusal_waits == (
+        len(today.decisions) == 2 and last.outcome is not Outcome.CONTINUE
+        and last.reply != R_SCORE)
     if len(today.decisions) == 3:  # else checks after the one that refused it ran as well
         assert settled.txn.affected == today.txn.affected
         assert settled.txn.unevaluated == today.txn.unevaluated
@@ -743,6 +866,14 @@ async def test_floor(base: Base, message: list[Case], testmode: bool, level: Lev
     assert added == ([-expected] if expected else [])
     event("bonus: " + ("none" if not expected else "all" if expected == bonus
                        else "cut at the floor" if floor > 0 else "cut at 0"))
+    warning_level = 35  # the default of ``scoring.warn``
+    assert txn.warn or txn.score < warning_level or not played.passed
+    if not txn.covered and not txn.softened and not expected:
+        today = await base.play(message, testmode, None)
+        if [d.outcome for d in today.decisions] == [d.outcome for d in played.decisions]:
+            # else a trust bonus at the end of HEADER, gone again in BODY, saved the message
+            assert txn.warn == today.txn.warn
+            event(f"trust changed nothing, warned: {txn.warn}")
 
 
 def taken(name: str, level: Level) -> bool:
@@ -771,7 +902,8 @@ async def test_a_level_equals_today_without_what_it_covers(
         base: Base, message: list[Case], testmode: bool, level: Level) -> None:
     """Trusted mail is treated as today's engine treats a message for which the covered checks
     found nothing, or only a score (spec 5.3); the bonus is tested on its own."""
-    assume(sum(Phase.RCPT in case.phases for case in message) <= 3)  # 45 points: no limit there
+    assume(sum(case.result.msg_score or case.msg_score for case in message
+               if Phase.RCPT in case.phases and case.result.hit) < 50)  # no score limit there
     played = await base.play(message, testmode, Gate(level), bonus=0)
     plain = [without_the_covered(case, level) for case in message]
     model = await base.play(plain, testmode, None)
@@ -784,7 +916,9 @@ async def test_a_level_equals_today_without_what_it_covers(
     assert played.sink == model.sink
     if len(model.decisions) == 3:
         assert txn.affected == expected.affected
-    assert not txn.warn or expected.warn
+    assert txn.warn == expected.warn
+    if Phase.RCPT in {phase for check in played.checks for phase in check.ran}:
+        event(f"points at RCPT, warned: {txn.warn}")
     if not played.passed:
         return
     event("passed at " + level.name)

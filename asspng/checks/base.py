@@ -214,6 +214,12 @@ class TransactionInfo:
     softened: list[str] = field(default_factory=list)
     trust_bonus: int = 0
     protected_nets: dict[str, bool] = field(default_factory=dict)
+    # A recorded result of a candidate refuses the message unless trust takes it back; without
+    # the lists the phase would have ended there (ruling P20).
+    refusal_waits: bool = False
+    # How far the highest score at the end of a phase, without the trust bonus, was above
+    # ``scoring.warn``, less what trust took back of it; negative: not reached.
+    warn_margin: int = -1
 
 
 @dataclass
