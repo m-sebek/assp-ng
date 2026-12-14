@@ -254,9 +254,10 @@ For one recipient, over all identities:
 
 ### 5.1 When
 
-1. At the start of the HEADER phase the proxy looks for a **candidate**: the level the message
-   would get if every identity passed. This needs only the in-memory index, and Redis when the
-   message refers to another one.
+1. At the start of the HEADER phase the proxy looks whether the message is a **candidate**: whether
+   it would have trust for at least one recipient if every identity passed. This needs only the
+   in-memory index, and Redis when the message refers to another one. (The message's own level is
+   still the lowest of its recipients, 4.3; but one recipient's trust protects the network, 5.5.)
 2. Without a candidate the message takes today's path. The only thing lists can still change for
    it is the IP score of a protected network (5.5).
 3. With a candidate the checks run as today, but their results are only recorded: nothing is
@@ -340,7 +341,7 @@ header:   X-ASSP-NG-Score: 10 (regex_black=40; trust=-30)
 `untrusted` is the score the message would have had without the lists. `trust` names the level, the
 identity and the scope of the entry, never the address. The fields are absent without a candidate.
 A candidate that failed shows `trust=none(author:fail)`, which explains why a whitelisted sender
-got no help.
+got no help; `trust=none(recipients)` means that another recipient does not trust the sender.
 
 ---
 
