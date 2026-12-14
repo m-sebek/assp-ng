@@ -210,7 +210,7 @@ tightened on 2026-12-13, after attacks found while building them.
 - Known limits: whoever can send as any user of a domain with the provider's consent, or controls a
   subdomain of it, can claim its addresses. A provider that signs the outside mail it forwards
   vouches for it. An old genuine message can be sent again unchanged, or with another
-  `Content-Type:`, which large providers do not sign: somebody whose own text the correspondent
+  `Content-Type:` or `Content-Transfer-Encoding:`, which large providers do not sign: somebody whose own text the correspondent
   once quoted in full could make only that text visible. A person's address that the admin
   whitelists at a provider with hyphenated names can be claimed as a list.
 - `Reply-To:`, `Sender:` and `Errors-To:` are not identities.
