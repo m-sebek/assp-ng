@@ -131,7 +131,9 @@ class TrustOutcome:
 
     level: TrustLevel = TrustLevel.NONE
     label: str = ""  # maillog: "whitelist(author,user)", "none(author:fail)"; no address
-    protects: bool = False  # spec 5.5: protect this message's network from now on
+    # Spec 5.5: protect this message's network from now on. Also at level NONE, when only some
+    # recipients trust the sender (ruling P30).
+    protects: bool = False
     entries: tuple[ListEntry, ...] = ()  # the entries used, for the hit counters
 
 
@@ -216,8 +218,8 @@ class TransactionInfo:
     trust_bonus: int = 0
     protected_nets: dict[str, bool] = field(default_factory=dict)
     # What the trust gate keeps of a candidate until it is settled: its identities, and the
-    # event loop's time at which the wait for the evidence ends.
-    trust_waits: tuple[Identities, float] | None = None
+    # event loop's time at which the wait for the evidence ends (None: it needs none).
+    trust_waits: tuple[Identities, float | None] | None = None
     # A recorded result of a candidate refuses the message unless trust takes it back; without
     # the lists the phase would have ended there (ruling P20).
     refusal_waits: bool = False
@@ -263,7 +265,8 @@ class TrustGate(Protocol):
     """Who is trusted: the engine asks, and treats an error as no trust (spec 10)."""
 
     def candidate(self, ctx: CheckContext) -> bool:
-        """Whether the message could be trusted at all (start of HEADER; no I/O wait)."""
+        """Whether at least one recipient could trust the message at all (start of HEADER; no
+        I/O wait)."""
         ...
 
     async def settle(self, ctx: CheckContext) -> TrustOutcome:

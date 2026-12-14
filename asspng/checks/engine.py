@@ -27,7 +27,7 @@ are held until the message's outcome is known and dropped with that 451: the ret
 checked again.
 
 Trust (spec 5 of the lists design): the ``TrustGate`` says at the start of HEADER whether the
-message is a *candidate*, one that could be trusted at all. Any other message is handled as
+message is a *candidate*, one that at least one recipient could trust. Any other is handled as
 above. For a candidate all HEADER checks run, but what they found (hits, bonuses, notes of
 unevaluated results) waits. Then the gate settles the level, what the level covers is taken
 back from the earlier phases, and the waiting results are applied in their order by the same
@@ -40,7 +40,8 @@ so each result is covered as it arrives.
 
 With level NONE a candidate gets the reply, the score and the header fields of a message that
 is no candidate. Its maillog fields, log lines and health counters can differ: the checks
-after the one that refuses it ran as well.
+after the one that refuses it ran as well. It can still protect its network (below), when
+only some of its recipients trust the sender (ruling P30).
 
 The trust bonus is part of the score once and is computed anew at the end of HEADER and of
 BODY, so it is never spent before the points it should offset exist. A warning for the score

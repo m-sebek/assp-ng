@@ -180,10 +180,30 @@ ROWS = {
     "blacklisted list": Row([f"blacklist {LIST} server"], proof(PASS, FAIL, True), Level.NONE,
                             "none", ids=LISTED),
     # several recipients: the lowest level
-    "one of two has no entry": Row([WHITE], proof(PASS, PASS), Level.NONE, "none", True,
-                                   mailboxes=(JANO, EVA)),
-    "the first of two has no entry": Row([WHITE], proof(PASS, PASS), Level.NONE, "none", True,
-                                         mailboxes=(EVA, JANO)),
+    "one of two has no entry": Row([WHITE], proof(PASS, PASS), Level.NONE, "none(recipients)",
+                                   True, mailboxes=(JANO, EVA)),
+    "the first of two has no entry": Row(
+        [WHITE], proof(PASS, PASS), Level.NONE, "none(recipients)", True, mailboxes=(EVA, JANO)),
+    "one of two has no entry, trust through the network": Row(
+        [f"whitelistip {NET} {USER}"], proof(PASS, PASS), Level.NONE, "none(recipients)",
+        mailboxes=(JANO, EVA)),
+    "neither of two has an entry": Row([f"whitelist {PARTNER} user:{OUT}"], proof(PASS, PASS),
+                                       Level.NONE, "none", mailboxes=(JANO, EVA)),
+    # what no evidence could change is named before a failure
+    "no entry and a failure": Row([WHITE], proof(), Level.NONE, "none(recipients)",
+                                  mailboxes=(JANO, EVA)),
+    "a blacklist and a failure": Row(
+        [WHITE, f"blacklist {PARTNER} user:{EVA}"], proof(), Level.NONE, "none(blacklist)",
+        mailboxes=(JANO, EVA)),
+    "no entry and a blacklist": Row(
+        [WHITE, f"blacklist {PARTNER} user:{EVA}"], proof(PASS, PASS), Level.NONE,
+        "none(blacklist)", True, mailboxes=(JANO, OUT, EVA)),
+    "one of two fails": Row(
+        [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(FAIL, PASS), Level.NONE,
+        "none(envelope:fail)", True, mailboxes=(JANO, EVA)),
+    "both fail": Row(
+        [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(), Level.NONE,
+        "none(envelope:fail)", mailboxes=(EVA, JANO)),
     "whitelist and noprocessing": Row(
         [WHITE, f"noprocessing {PARTNER} user:{EVA}"], proof(PASS, PASS), Level.WHITELIST,
         "whitelist(author,user)", True, mailboxes=(EVA, JANO)),
@@ -263,7 +283,7 @@ def test_nothing_forged_reaches_whitelist(
 
 LABEL = re.compile(r"(bonus|whitelist|noprocessing)\((author|envelope|list|network),"
                    r"(user|domain|server)\)|none(\((author|envelope|list):fail\)"
-                   r"|\(blacklist\))?")
+                   r"|\((blacklist|recipients)\))?")
 
 
 @given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES,
@@ -275,6 +295,19 @@ def test_a_label_never_holds_an_address(entries: list[ListEntry], ids: Identitie
     assert found.label.startswith("none") is (found.level is Level.NONE)
     assert all(graded(entries, evidence, ids=ids, mailboxes=[mailbox]).level >= found.level
                for mailbox in mailboxes)
+
+
+@given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES)
+def test_only_addresses_need_evidence(entries: list[ListEntry], ids: Identities,
+                                      mailboxes: list[str]) -> None:
+    """The gate waits for evidence only when that could change the level or the protection: with
+    everything proved the message then protects its network."""
+    proved = graded(entries, proof(PASS, PASS, bool(ids.list)), ids=ids, mailboxes=mailboxes)
+    failed = graded(entries, proof(dmarc_failed=True), ids=ids, mailboxes=mailboxes)
+    same = (proved.level, proved.protects) == (failed.level, failed.protects)
+    assert same is not proved.protects
+    if same:
+        assert proved == failed
 
 
 # --- the gate ---------------------------------------------------------------------------------
@@ -342,10 +375,10 @@ async def test_a_message_with_an_entry_is_a_candidate(etc_dir: Path) -> None:
     lambda env: setattr(env.ctx, "txn", None),
     lambda env: env.lists.index.drop(entry(WHITE).key),
     lambda env: env.lists.index.put(entry(f"blacklist {PARTNER} {USER}")),
-    lambda env: env.txn.recipients.append(Address("eva", "example.com")),
+    lambda env: setattr(env.txn, "recipients", [Address("eva", "example.com")] * 2),
     lambda env: env.clock.advance(200),
 ], ids=["trusted", "authenticated", "no services", "no transaction", "no entries", "blacklisted",
-        "a recipient without an entry", "expired"])
+        "only recipients without an entry", "expired"])
 async def test_no_candidate(etc_dir: Path, change: Callable[[GateEnv], None]) -> None:
     env = GateEnv(etc_dir, entry(WHITE, expires_at=NOW + 100))
     change(env)
@@ -399,12 +432,48 @@ async def test_a_message_counts_each_entry_once(etc_dir: Path) -> None:
     assert env.hits() == {f"whitelist {PARTNER} server": 1}
 
 
+@pytest.mark.parametrize("entries", [(WHITE,), (WHITE, f"blacklist {PARTNER} user:{EVA}")])
+@pytest.mark.parametrize("spf", ["pass", "fail"])
+async def test_one_trusting_recipient_protects_the_network(
+        etc_dir: Path, entries: tuple[str, ...], spf: str) -> None:
+    """Ruling P30. The level stays the lowest of all recipients, and no hit is counted."""
+    for recipients in (("jano", "eva"), ("eva", "jano")):
+        env = GateEnv(etc_dir, *entries, records=SPF, spf=spf)
+        env.txn.recipients = [Address(name, "example.com") for name in recipients]
+        label = "none(recipients)" if len(entries) == 1 else "none(blacklist)"
+        assert await env.settled() == TrustOutcome(Level.NONE, label, spf == "pass")
+        assert await env.gate.protected(env.ctx, NET) is (spf == "pass")
+        assert env.hits() == {}
+
+
 async def test_settle_uses_the_lists_as_they_are_then(etc_dir: Path) -> None:
     """An entry removed while the checks ran gives nothing any more."""
     env = GateEnv(etc_dir, WHITE, records=SPF)
     assert env.gate.candidate(env.ctx)
     env.lists.replace(ListIndex([entry("redlist x@y.sk server")]), "db")
     assert await env.gate.settle(env.ctx) == TrustOutcome(Level.NONE, "none")
+
+
+@pytest.mark.parametrize("seconds, label", [(99, "whitelist(author,user)"), (100, "none")])
+async def test_an_entry_can_expire_before_the_settlement(etc_dir: Path, seconds: int,
+                                                         label: str) -> None:
+    env = GateEnv(etc_dir, entry(WHITE, expires_at=NOW + 100), records=SPF)
+    assert env.gate.candidate(env.ctx)
+    env.clock.advance(seconds)
+    assert (await env.gate.settle(env.ctx)).label == label
+
+
+async def test_evidence_that_nobody_asked_for_is_no_proof(etc_dir: Path) -> None:
+    """Only the network was listed at first, so nothing was looked up. An entry for the sender
+    that appears then finds no evidence, although SPF passed."""
+    env = GateEnv(etc_dir, f"noprocessingip {NET} server", records=SPF)
+    assert env.gate.candidate(env.ctx)
+    env.lists.index.put(entry(WHITE))
+    found = await env.gate.settle(env.ctx)
+    assert (found.level, found.protects) == (Level.NETWORK, False)
+    env.lists.replace(ListIndex([entry(WHITE)]), "db")
+    assert await env.gate.settle(env.ctx) == TrustOutcome(Level.NONE, "none(author:fail)")
+    assert await env.marked() == {}
 
 
 async def test_one_message_is_graded_at_one_time(etc_dir: Path) -> None:
@@ -438,6 +507,34 @@ async def test_settle_ends_at_its_own_deadline(etc_dir: Path) -> None:
     started = time.monotonic()
     await env.gate.settle(env.ctx)  # the same deadline, not a new one
     assert time.monotonic() - started < scaled(0.1)
+
+
+@pytest.mark.parametrize("entries, found", [
+    ((f"noprocessingip {NET} server",),
+     TrustOutcome(Level.NETWORK, "noprocessing(network,server)", False,
+                  (entry(f"noprocessingip {NET} server"),))),
+    ((f"whitelistip {NET} {USER}", "noprocessing x@y.sk server"),
+     TrustOutcome(Level.WHITELIST, "whitelist(network,user)", False,
+                  (entry(f"whitelistip {NET} {USER}"),)))])
+async def test_evidence_that_changes_nothing_is_not_waited_for(
+        etc_dir: Path, entries: tuple[str, ...], found: TrustOutcome) -> None:
+    env = GateEnv(etc_dir, *entries)
+    env.dns.delay_s = 30.0
+    started = time.monotonic()
+    assert await env.settled() == found
+    assert time.monotonic() - started < scaled(0.1)
+    await asyncio.sleep(0)
+    assert env.dns.calls == []
+
+
+async def test_a_network_entry_next_to_an_address_entry_needs_the_evidence(
+        etc_dir: Path) -> None:
+    """The level is the network's whatever the evidence says, but a proved author protects."""
+    for spf, protects in (("pass", True), ("fail", False)):
+        env = GateEnv(etc_dir, WHITE, f"noprocessingip {NET} server", records=SPF, spf=spf)
+        found = await env.settled()
+        assert (found.level, found.protects) == (Level.NETWORK, protects)
+        assert ("_dmarc.firma.sk", "TXT") in env.dns.calls
 
 
 class BrokenStore:

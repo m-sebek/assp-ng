@@ -147,7 +147,9 @@ async def test_the_lowest_level_of_the_recipients_counts(proxy_with: StartProxy)
     reply, record = await send(proxy, PARTNER, message, [EVA])
     assert (reply, shown(record)["trust"]) == (QUEUED, "noprocessing(author,user)")
     reply, record = await send(proxy, PARTNER, message, [EVA, JANO, "bob@example.com"])
-    assert (reply, shown(record)) == (REJECTED, {})  # bob trusts nobody
+    assert (reply, shown(record)) == (REJECTED, {"trust": "none(recipients)"})  # not bob
+    reply, record = await send(proxy, PARTNER, message, ["bob@example.com"])
+    assert (reply, shown(record)) == (REJECTED, {})
 
 
 # --- attacks, each with the genuine message it imitates ----------------------------------------
@@ -343,6 +345,20 @@ async def test_without_a_matching_entry_nothing_changes(proxy_with: StartProxy) 
     assert seen[0][0] == REJECTED and "trust" not in seen[0][1]
 
 
+async def test_a_trusted_network_adds_no_query(proxy_with: StartProxy) -> None:
+    """The evidence about the sender cannot change anything, so nobody asks for it."""
+    seen = []
+    for with_trust in (False, True):
+        proxy = await start(proxy_with, "noprocessingip 1.2.3.0/24 server")
+        if not with_trust:
+            proxy.deps.engine._trust = None
+        reply, record = await send(proxy, "x@nospf.sk", mail("y@other.sk"))
+        seen.append(sorted(cast(FakeDns, proxy.deps.services.dns).calls))
+    assert seen[0] == seen[1]
+    assert (reply, shown(record)) == (
+        QUEUED, {"trust": "noprocessing(network,server)", "covered": "dnsbl:100"})
+
+
 async def test_an_unprovable_sender_gets_the_bonus_only(proxy_with: StartProxy) -> None:
     """nospf.sk publishes nothing to check against: 60 points pass with the bonus of 30."""
     for entries, outcome in (
@@ -399,6 +415,30 @@ async def test_without_trusted_mail_the_spam_blocks_the_network(proxy_with: Star
     proxy = await start(proxy_with, WHITE)
     assert (await send(proxy, "x@nospf.sk", mail(PARTNER)))[0] == REJECTED
     assert (await proxy.box.status(PUBLIC_NET)).blocked_until is not None
+
+
+@pytest.mark.parametrize("sender, protected", [(PARTNER, True), ("x@nospf.sk", False)],
+                         ids=["genuine", "forged"])
+async def test_one_trusting_recipient_protects_the_network(
+        proxy_with: StartProxy, sender: str, protected: bool) -> None:
+    """Ruling P30: jano lists the partner, fero does not. The message to both is refused as
+    without the lists, but the partner can still reach jano."""
+    proxy = await start(proxy_with, WHITE)
+    reply, record = await send(proxy, sender, mail(PARTNER), [JANO, "fero@example.com"])
+    assert (reply, shown(record)) == (REJECTED, {"trust": "none(recipients)"})
+    assert proxy.deps.services.lists.take() is None
+    status = await proxy.box.status(PUBLIC_NET)
+    assert await proxy.deps.state.keys("trust:*") == (
+        [f"trust:net:{PUBLIC_NET}"] if protected else [])
+    if protected:
+        assert (status.score, status.hits, status.blocked_until) == (0, 0, None)
+        reply, record = await send(proxy, PARTNER, mail(PARTNER))
+        assert (reply, shown(record)["trust"]) == (QUEUED, TRUSTED)
+    else:
+        assert status.blocked_until is not None
+        async with proxy.dialog() as c:
+            assert (await c.reply()).code == 421  # refused at connect, also the partner
+    assert proxy.check_errors == []
 
 
 async def test_protection_can_be_switched_off(proxy_with: StartProxy) -> None:

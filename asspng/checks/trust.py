@@ -3,8 +3,8 @@
 
 ``grade`` is the rule: the list entries in effect for the message's identities and the evidence
 for these identities give its trust level. ``Trust`` applies it as the check engine's gate:
-first as if every identity were proved (could the message be trusted at all?), then, after the
-last HEADER check, with the evidence.
+first as if every identity were proved (could any recipient trust the message at all?), then,
+after the last HEADER check, with the evidence.
 
 The engine sets no time limit (ruling P21), so everything here that waits has its own: the
 evidence the budget of the DMARC check, counted from the start of the HEADER phase, and the
@@ -18,7 +18,13 @@ from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TypeVar, cast
 
-from asspng.checks.base import CheckContext, TrustOutcome, check_budget, wait_budget
+from asspng.checks.base import (
+    CheckContext,
+    TransactionInfo,
+    TrustOutcome,
+    check_budget,
+    wait_budget,
+)
 from asspng.checks.coverage import Level
 from asspng.checks.identity import (
     Evidence,
@@ -45,6 +51,8 @@ _LEVELS: Mapping[ListName, Level] = {
 _LEVEL_NAMES: Mapping[Level, str] = {
     Level.BONUS: "bonus", Level.WHITELIST: "whitelist", Level.NOPROCESSING: "noprocessing",
     Level.NETWORK: "noprocessing"}
+_NO_ENTRY = TrustOutcome(label="none")
+_BLACKLISTED = TrustOutcome(label="none(blacklist)")
 
 
 @dataclass(frozen=True)
@@ -60,15 +68,28 @@ def grade(index: ListIndex, ids: Identities, ip: IPAddress | None, mailboxes: Se
           evidence: Evidence, now: float) -> TrustOutcome:
     """The trust of a message from ``ids`` and the address ``ip`` (None: unknown) to
     ``mailboxes``: the lowest level that one of them gives it, with the label of the first
-    such mailbox."""
+    such mailbox. One mailbox that trusts a proved sender is enough for ``protects``, also when
+    the level is NONE (ruling P30).
+
+    The label of level NONE gives the reason. When several apply, what no evidence could change
+    comes first, whatever the order of the mailboxes: ``none(blacklist)`` (a mailbox has a
+    blacklist entry in effect), then ``none(recipients)`` (a mailbox has no entry for the
+    sender, but another one has), then ``none(<identity>:fail)``. Plain ``none``: no mailbox has
+    an entry."""
     graded = [_for_mailbox(index, ids, ip, mailbox, evidence, now) for mailbox in mailboxes]
     if not graded:
-        return TrustOutcome(label="none")
+        return _NO_ENTRY
     lowest = min(graded, key=lambda outcome: outcome.level)
-    used: tuple[ListEntry, ...] = ()
-    if lowest.level is not Level.NONE:  # each entry once, in the order of the mailboxes
-        used = tuple(dict.fromkeys(entry for outcome in graded for entry in outcome.entries))
-    return replace(lowest, entries=used, protects=any(outcome.protects for outcome in graded))
+    protects = any(outcome.protects for outcome in graded)
+    if lowest.level is Level.NONE:
+        if _BLACKLISTED in graded:
+            lowest = _BLACKLISTED
+        elif _NO_ENTRY in graded and any(outcome != _NO_ENTRY for outcome in graded):
+            lowest = TrustOutcome(label="none(recipients)")
+        return replace(lowest, protects=protects)
+    # each entry once, in the order of the mailboxes
+    used = dict.fromkeys(entry for outcome in graded for entry in outcome.entries)
+    return replace(lowest, protects=protects, entries=tuple(used))
 
 
 def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbox: str,
@@ -81,7 +102,7 @@ def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbo
     sent = envelope if ids.raw_envelope == ids.envelope else in_effect(ids.raw_envelope)
     if any(entry is not None and entry.list is ListName.BLACKLIST
            for entry in (author, envelope, sent)):
-        return TrustOutcome(label="none(blacklist)")
+        return _BLACKLISTED
     posted = in_effect(ids.list)
     if posted is not None and (posted.auto or posted.pattern != ids.list):
         # Anyone can register partner-bounces at a provider that allows hyphens (ruling P25).
@@ -98,7 +119,7 @@ def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbo
             ("network", network, Status.PASS))
         if entry is not None and entry.list in _LEVELS]
     if not matches:
-        return TrustOutcome(label="none")
+        return _NO_ENTRY
     best = max(matches, key=lambda match: match.level)  # the first of equal ones
     if best.level is Level.NONE:
         return TrustOutcome(label=f"none({best.identity}:fail)")
@@ -121,6 +142,7 @@ def _given(entry: ListEntry, status: Status) -> Level:
 STATE_WAIT_S = 1.0  # for one operation of the state store
 _PROTECTED = "trust:net:"
 _DAY_S = 86400
+_UNPROVED = Evidence(Status.FAIL, Status.FAIL, list=False, dmarc_failed=True)
 
 
 class Trust:
@@ -137,18 +159,27 @@ class Trust:
             return False
         ids = identities(txn)
         proved = Evidence(Status.PASS, Status.PASS, list=bool(ids.list), dmarc_failed=False)
-        if _graded(ctx, ids, proved).level is Level.NONE:
+        index, ip, now = services.lists.index, ip_for(ctx), ctx.clock()
+        best = [grade(index, ids, ip, [mailbox], proved, now) for mailbox in _mailboxes(txn)]
+        if all(outcome.level is Level.NONE for outcome in best):
             return False
-        budget_s = wait_budget(check_budget(ctx, "dmarc"))
-        txn.trust_waits = ids, asyncio.get_running_loop().time() + budget_s
-        start_lookups(ctx, ids)
+        # A network needs no proof, and a proved address always protects. So when nothing
+        # protects even now, no evidence can change the level or the protection.
+        deadline = None
+        if any(outcome.protects for outcome in best):
+            budget_s = wait_budget(check_budget(ctx, "dmarc"))
+            deadline = asyncio.get_running_loop().time() + budget_s
+            start_lookups(ctx, ids)
+        txn.trust_waits = ids, deadline
         return True
 
     async def settle(self, ctx: CheckContext) -> TrustOutcome:
         txn, services = ctx.txn, ctx.services
         assert txn is not None and services is not None and txn.trust_waits is not None
         ids, deadline = txn.trust_waits
-        outcome = _graded(ctx, ids, await gather(ctx, ids, deadline))
+        evidence = _UNPROVED if deadline is None else await gather(ctx, ids, deadline)
+        outcome = grade(services.lists.index, ids, ip_for(ctx), _mailboxes(txn), evidence,
+                        ctx.clock())
         for entry in outcome.entries:
             services.lists.note_hit(entry)
         if not outcome.protects:
@@ -169,11 +200,8 @@ class Trust:
         return bool(await _ask_state(ctx, ctx.state.get_hash(_PROTECTED + net)))
 
 
-def _graded(ctx: CheckContext, ids: Identities, evidence: Evidence) -> TrustOutcome:
-    """``grade`` for the message of ``ctx``, against the lists as they are now."""
-    assert ctx.txn is not None and ctx.services is not None
-    return grade(ctx.services.lists.index, ids, ip_for(ctx),
-                 [rcpt.key for rcpt in ctx.txn.recipients], evidence, ctx.clock())
+def _mailboxes(txn: TransactionInfo) -> list[str]:
+    return [rcpt.key for rcpt in txn.recipients]
 
 
 def _protect_days(ctx: CheckContext) -> int:
