@@ -31,6 +31,7 @@ from asspng.checks.regex_pool import RegexPool
 from asspng.checks.registry import default_checks
 from asspng.net import looplag
 from asspng.checks.services import CheckServices, listener_addresses
+from asspng.checks.trust import Trust
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ListenerConfig, ListenerKind
 from asspng.config.policy import PolicyResolver
@@ -296,8 +297,8 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
     (``tests.support.regex_workers``) that compiled the regex files at its start, as the
     service's workers do, the system's public suffix list, the
     ``domains`` and the session's PTR ``resolver``; alerts go to ``Proxy.alerts`` and health
-    events to ``Proxy.health``. A fresh loop-lag monitor runs on the test's loop, as the
-    service's does (ruling R36).
+    events to ``Proxy.health``. The engine asks the service's trust gate (``Trust``). A fresh
+    loop-lag monitor runs on the test's loop, as the service's does (ruling R36).
     """
     lag = looplag.LoopLag()
     monkeypatch.setattr(looplag, "LOOP_LAG", lag)
@@ -394,7 +395,7 @@ async def proxy_with(etc_dir: Path, tmp_path: Path,
         engine = CheckEngine(
             [*default_checks(box, services), *checks],  # the production list and order (R63)
             ip_score_sink, lambda name, exc: check_errors.append((name, exc)),
-            lambda name, exc: check_timeouts.append((name, exc)))
+            lambda name, exc: check_timeouts.append((name, exc)), trust=Trust())
         debug_dir = tmp_path / f"debug{len(logs)}"
         debug_dir.mkdir()
         debug_log = DebugLog(debug_dir / "debug.log", 10_000_000, lambda: None)

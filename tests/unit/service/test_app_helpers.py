@@ -25,6 +25,7 @@ from asspng.checks.dnsbl import DnsblAlerts
 from asspng.checks.pool import CheckPool
 from asspng.checks.regex_pool import RegexPool
 from asspng.checks.services import CheckServices
+from asspng.checks.trust import Trust
 from asspng.config.loader import load_config
 from asspng.config.model import CertificateConfig, ConfigSnapshot
 from asspng.config.policy import PolicyResolver
@@ -444,6 +445,16 @@ async def test_built_engine_scores_the_penalty_box(etc_dir: Path,
     assert status.score == 5  # checks.conn_limits.ip_score
     assert errors == []
     assert runtime.policies.default_policy().values["scoring.limit"] == 50
+
+
+def test_built_engine_has_the_trust_gate(etc_dir: Path, check_pool: CheckPool) -> None:
+    """The class the session tests run with; a reload builds it anew."""
+    config = load_config(etc_dir)
+    state = StateController(MemoryStore(100, time.time), MemoryStore(100, time.time),
+                            clock=time.time, on_change=lambda old, new, reason: None)
+    runtime = build_runtime(config, state, time.time, lambda name, exc: None,
+                            check_services(config, check_pool))
+    assert type(runtime.engine._trust) is Trust
 
 
 async def test_built_engine_reports_timeouts_apart_from_errors(

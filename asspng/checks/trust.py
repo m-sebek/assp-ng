@@ -1,0 +1,192 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""How far a message is trusted (lists and trust, spec 4.3, 5.1 and 5.5).
+
+``grade`` is the rule: the list entries in effect for the message's identities and the evidence
+for these identities give its trust level. ``Trust`` applies it as the check engine's gate:
+first as if every identity were proved (could the message be trusted at all?), then, after the
+last HEADER check, with the evidence.
+
+The engine sets no time limit (ruling P21), so everything here that waits has its own: the
+evidence the budget of the DMARC check, counted from the start of the HEADER phase, and the
+state store a second. Labels and log lines never hold an address or a domain.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import TypeVar, cast
+
+from asspng.checks.base import CheckContext, TrustOutcome, check_budget, wait_budget
+from asspng.checks.coverage import Level
+from asspng.checks.identity import (
+    Evidence,
+    Identities,
+    Status,
+    gather,
+    identities,
+    start_lookups,
+)
+from asspng.checks.relay import ip_for, net_for
+from asspng.lists.index import ListIndex
+from asspng.lists.model import ListEntry, ListName
+from asspng.net.ipnet import IPAddress
+
+_log = logging.getLogger(__name__)
+_T = TypeVar("_T")
+
+# --- the rule (spec 4.3) ----------------------------------------------------------------------
+
+# What an entry gives to an identity that is proved; the lists left out give no trust.
+_LEVELS: Mapping[ListName, Level] = {
+    ListName.WHITELIST: Level.WHITELIST, ListName.NOPROCESSING: Level.NOPROCESSING,
+    ListName.WHITELISTIP: Level.WHITELIST, ListName.NOPROCESSINGIP: Level.NETWORK}
+_LEVEL_NAMES: Mapping[Level, str] = {
+    Level.BONUS: "bonus", Level.WHITELIST: "whitelist", Level.NOPROCESSING: "noprocessing",
+    Level.NETWORK: "noprocessing"}
+
+
+@dataclass(frozen=True)
+class _Match:
+    """The entry in effect for one identity and one mailbox, and the level it gives."""
+
+    identity: str  # its name in the label
+    entry: ListEntry
+    level: Level
+
+
+def grade(index: ListIndex, ids: Identities, ip: IPAddress | None, mailboxes: Sequence[str],
+          evidence: Evidence, now: float) -> TrustOutcome:
+    """The trust of a message from ``ids`` and the address ``ip`` (None: unknown) to
+    ``mailboxes``: the lowest level that one of them gives it, with the label of the first
+    such mailbox."""
+    graded = [_for_mailbox(index, ids, ip, mailbox, evidence, now) for mailbox in mailboxes]
+    if not graded:
+        return TrustOutcome(label="none")
+    lowest = min(graded, key=lambda outcome: outcome.level)
+    used: tuple[ListEntry, ...] = ()
+    if lowest.level is not Level.NONE:  # each entry once, in the order of the mailboxes
+        used = tuple(dict.fromkeys(entry for outcome in graded for entry in outcome.entries))
+    return replace(lowest, entries=used, protects=any(outcome.protects for outcome in graded))
+
+
+def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbox: str,
+                 evidence: Evidence, now: float) -> TrustOutcome:
+    def in_effect(address: str) -> ListEntry | None:
+        return index.effective(address, mailbox, now) if address else None
+
+    author, envelope = in_effect(ids.author), in_effect(ids.envelope)
+    # A listed forwarder counts, too, and never helps (ruling P29).
+    sent = envelope if ids.raw_envelope == ids.envelope else in_effect(ids.raw_envelope)
+    if any(entry is not None and entry.list is ListName.BLACKLIST
+           for entry in (author, envelope, sent)):
+        return TrustOutcome(label="none(blacklist)")
+    posted = in_effect(ids.list)
+    if posted is not None and (posted.auto or posted.pattern != ids.list):
+        # Anyone can register partner-bounces at a provider that allows hyphens (ruling P25).
+        posted = None
+    network = index.effective_ip(ip, mailbox, now) if ip is not None else None
+
+    failed = evidence.dmarc_failed
+    matches = [
+        _Match(identity, entry, _given(entry, status))
+        for identity, entry, status in (  # in the order of the label (ruling P29)
+            ("author", author, Status.FAIL if failed else evidence.author),
+            ("envelope", envelope, Status.FAIL if failed else evidence.envelope),
+            ("list", posted, Status.PASS if evidence.list else Status.FAIL),
+            ("network", network, Status.PASS))
+        if entry is not None and entry.list in _LEVELS]
+    if not matches:
+        return TrustOutcome(label="none")
+    best = max(matches, key=lambda match: match.level)  # the first of equal ones
+    if best.level is Level.NONE:
+        return TrustOutcome(label=f"none({best.identity}:fail)")
+    scope = best.entry.scope.partition(":")[0]
+    return TrustOutcome(
+        best.level, f"{_LEVEL_NAMES[best.level]}({best.identity},{scope})",
+        protects=any(match.level >= Level.WHITELIST and match.identity != "network"
+                     for match in matches),
+        entries=(best.entry,))
+
+
+def _given(entry: ListEntry, status: Status) -> Level:
+    if status is Status.PASS:
+        return _LEVELS[entry.list]
+    return Level.BONUS if status is Status.NONE else Level.NONE
+
+
+# --- the gate (spec 5.1 and 5.5) --------------------------------------------------------------
+
+STATE_WAIT_S = 1.0  # for one operation of the state store
+_PROTECTED = "trust:net:"
+_DAY_S = 86400
+
+
+class Trust:
+    """The ``TrustGate`` of the running proxy. It keeps nothing itself: the lists are
+    ``ctx.services.lists``, what a candidate waits for stands on its transaction, and the state
+    store holds ``trust:net:<net>`` for each protected network."""
+
+    def candidate(self, ctx: CheckContext) -> bool:
+        """Runs for every message: without list entries it must cost nothing."""
+        txn, services, session = ctx.txn, ctx.services, ctx.session
+        if txn is None or services is None or not len(services.lists.index):
+            return False
+        if session.trusted or session.auth_user or not ctx.setting("trust.enabled"):
+            return False
+        ids = identities(txn)
+        proved = Evidence(Status.PASS, Status.PASS, list=bool(ids.list), dmarc_failed=False)
+        if _graded(ctx, ids, proved).level is Level.NONE:
+            return False
+        budget_s = wait_budget(check_budget(ctx, "dmarc"))
+        txn.trust_waits = ids, asyncio.get_running_loop().time() + budget_s
+        start_lookups(ctx, ids)
+        return True
+
+    async def settle(self, ctx: CheckContext) -> TrustOutcome:
+        txn, services = ctx.txn, ctx.services
+        assert txn is not None and services is not None and txn.trust_waits is not None
+        ids, deadline = txn.trust_waits
+        outcome = _graded(ctx, ids, await gather(ctx, ids, deadline))
+        for entry in outcome.entries:
+            services.lists.note_hit(entry)
+        if not outcome.protects:
+            return outcome
+        days = _protect_days(ctx)
+        if not days:
+            return replace(outcome, protects=False)
+        net = net_for(ctx)  # "" for relayed mail of unknown origin
+        if net:
+            # If this fails the message still protects itself: it is trusted all the same.
+            await _ask_state(ctx, ctx.state.set_hash(
+                _PROTECTED + net, {"since": repr(ctx.clock())}, days * _DAY_S))
+        return outcome
+
+    async def protected(self, ctx: CheckContext, net: str) -> bool:
+        if not _protect_days(ctx):
+            return False
+        return bool(await _ask_state(ctx, ctx.state.get_hash(_PROTECTED + net)))
+
+
+def _graded(ctx: CheckContext, ids: Identities, evidence: Evidence) -> TrustOutcome:
+    """``grade`` for the message of ``ctx``, against the lists as they are now."""
+    assert ctx.txn is not None and ctx.services is not None
+    return grade(ctx.services.lists.index, ids, ip_for(ctx),
+                 [rcpt.key for rcpt in ctx.txn.recipients], evidence, ctx.clock())
+
+
+def _protect_days(ctx: CheckContext) -> int:
+    return cast(int, ctx.config.get("trust.protect_days"))
+
+
+async def _ask_state(ctx: CheckContext, operation: Awaitable[_T]) -> _T | None:
+    """The answer of the state store, or None when it fails or takes too long: its trouble
+    says nothing about the message, so that is no error."""
+    try:
+        async with asyncio.timeout(STATE_WAIT_S):
+            return await operation
+    except Exception as exc:  # the type only: the message may carry the key
+        _log.info("s=%s trust: the state store failed: %s", ctx.session.session_id,
+                  type(exc).__name__)
+        return None

@@ -1,0 +1,458 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Trust in whole SMTP dialogues (spec 4 and 5). The client is on a DNS blocklist throughout: a
+message is delivered only when trust takes that result back, and refused with the blocklist's
+554 otherwise. Every attack stands next to the genuine message that it imitates."""
+from __future__ import annotations
+
+import asyncio
+import functools
+import logging
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from types import SimpleNamespace
+from typing import NamedTuple, cast
+
+import dkim  # type: ignore[import-untyped]
+import pytest
+
+from asspng.checks import trust as trust_module
+from asspng.checks.trust import Trust
+from asspng.domains.index import DomainEntry, DomainIndex
+from asspng.lists.live import Lists
+from asspng.lists.model import ListEntry, ListName
+from asspng.log.maillog import MaillogRecord, format_maillog
+from asspng.service.app import Application
+from asspng.smtp.replies import R_AUTH_TEMPFAIL, R_TLS_READY, Reply
+from asspng.tls.store import CertificateStore
+from tests.session.conftest import PUBLIC_NET, PUBLIC_PEER, FakeBackend, Proxy, StartProxy
+from tests.session.test_session_envelope import FAILED_535, AuthBackend, plain
+from tests.support.dkim_keys import rsa_key, sign_by_hand
+from tests.support.fake_dns import FakeDns
+from tests.support.smtp_client import client_tls_context
+
+QUEUED = Reply.of(250, "2.0.0 Ok: queued as FAKE1")
+REJECTED = Reply.of(554, "5.7.1 Rejected by policy")
+JANO, EVA = "jano@example.com", "eva@example.com"
+PARTNER = "partner@firma.sk"
+WHITE = f"whitelist {PARTNER} user:{JANO}"
+TRUSTED = "whitelist(author,user)"
+AUTH_CHECKS: dict[str, object] = {f"checks.{name}.mode": "score"
+                                  for name in ("spf", "dkim", "dmarc")}
+HERE = ["v=spf1 ip4:1.2.3.4 -all"]  # the client may send for the domain
+
+
+@functools.cache
+def key() -> tuple[bytes, str]:
+    """The private DKIM key of every domain here, and its DNS record."""
+    private, txt = rsa_key(1024)
+    return private, txt.decode("ascii")
+
+
+def records() -> dict[tuple[str, str], list[str]]:
+    found = {("4.3.2.1.bl.spamcop.net", "A"): ["127.0.0.2"],
+             ("bank.sk", "TXT"): ["v=spf1 -all"]}
+    for domain in ("firma.sk", "gmail.com", "esp.sk", "l.sk", "fwd.sk"):
+        found[domain, "TXT"] = HERE
+    for domain in ("firma.sk", "bank.sk", "gmail.com"):
+        found[f"_dmarc.{domain}", "TXT"] = ["v=DMARC1; p=reject"]
+    for domain in ("firma.sk", "gmail.com"):
+        found[f"sel._domainkey.{domain}", "TXT"] = [key()[1]]
+    return found
+
+
+def entry(text: str) -> ListEntry:
+    """``"[auto ]<list> <pattern> <scope>"``."""
+    auto = text.startswith("auto ")
+    name, pattern, scope = text.removeprefix("auto ").split()
+    return ListEntry(ListName(name), pattern, scope, auto, 4e9 if auto else None)
+
+
+def local() -> DomainIndex:
+    return DomainIndex([DomainEntry("example.com", False)])
+
+
+async def start(proxy_with: StartProxy, *entries: str, dns: FakeDns | None = None,
+                backend: FakeBackend | None = None, layer: dict[str, object] | None = None,
+                **kwargs: object) -> Proxy:
+    lists = Lists()
+    for text in entries:
+        lists.index.put(entry(text))
+    return await proxy_with(
+        backend or FakeBackend(), **{"peer": PUBLIC_PEER, **kwargs}, domains=local, lists=lists,
+        dns=dns or FakeDns(records()), default_layer={**AUTH_CHECKS, **(layer or {})})
+
+
+async def send(proxy: Proxy, sender: str, message: bytes, rcpts: Sequence[str] = (JANO,)
+               ) -> tuple[Reply, MaillogRecord]:
+    """One message in a session of its own: the reply to its data and its maillog record."""
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        assert (await c.send("EHLO mail.sender.example")).code == 250
+        assert (await c.send(f"MAIL FROM:<{sender}>")).code == 250
+        for rcpt in rcpts:
+            assert (await c.send(f"RCPT TO:<{rcpt}>")).code == 250
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(message + b".\r\n")
+        reply = await c.reply(timeout=10.0)
+    await proxy.wait_sessions()
+    return reply, proxy.maillog[-1]
+
+
+def mail(author: str, *fields: str, subject: str = "invoice") -> bytes:
+    head = [f"From: {author}", "To: jano@example.com", f"Subject: {subject}",
+            "Date: Mon, 14 Dec 2026 10:00:00 +0100", *fields]
+    return "\r\n".join([*head, "", "Hello Jano", ""]).encode()
+
+
+def signed(message: bytes, domain: str = "firma.sk", names: bytes = b"from:to:subject:date"
+           ) -> bytes:
+    return sign_by_hand(message, domain, "sel", key()[0], names=names)
+
+
+def shown(record: MaillogRecord) -> dict[str, str]:
+    """What the maillog says about trust (spec 5.6)."""
+    return {name: record.extra[name] for name in ("trust", "covered") if name in record.extra}
+
+
+# --- a partner on a listed server -------------------------------------------------------------
+
+
+async def test_a_listed_partner_is_delivered_and_a_forged_one_is_not(
+        proxy_with: StartProxy) -> None:
+    proxy = await start(proxy_with, WHITE)
+    assert isinstance(proxy.deps.engine._trust, Trust)
+    reply, record = await send(proxy, PARTNER, mail(PARTNER))
+    assert reply == QUEUED and record.result == "accepted"
+    assert shown(record) == {"trust": TRUSTED, "covered": "dnsbl:100"}
+    assert (record.extra["spf"], record.extra["dmarc"]) == ("pass", "pass(reject)")
+    assert f"trust={TRUSTED} covered=dnsbl:100 " in format_maillog(record)
+    [wire] = cast(FakeBackend, proxy.fake).messages
+    assert b"dnsbl" not in wire and b"trust=" not in wire  # -5 for SPF: no bonus is needed
+
+    reply, record = await send(proxy, "x@nospf.sk", mail(PARTNER))
+    assert reply == REJECTED and record.result == "rejected"
+    assert shown(record) == {"trust": "none(author:fail)"}
+    assert len(cast(FakeBackend, proxy.fake).messages) == 1
+    batch = proxy.deps.services.lists.take()
+    assert batch is not None
+    assert {key: count for key, (count, _) in batch.hits.items()} == {entry(WHITE).key: 1}
+    assert proxy.check_errors == []
+
+
+async def test_the_lowest_level_of_the_recipients_counts(proxy_with: StartProxy) -> None:
+    proxy = await start(proxy_with, WHITE, f"noprocessing {PARTNER} user:{EVA}")
+    message = mail(PARTNER)
+    reply, record = await send(proxy, PARTNER, message, [EVA, JANO])
+    assert (reply, shown(record)["trust"]) == (QUEUED, TRUSTED)
+    reply, record = await send(proxy, PARTNER, message, [EVA])
+    assert (reply, shown(record)["trust"]) == (QUEUED, "noprocessing(author,user)")
+    reply, record = await send(proxy, PARTNER, message, [EVA, JANO, "bob@example.com"])
+    assert (reply, shown(record)) == (REJECTED, {})  # bob trusts nobody
+
+
+# --- attacks, each with the genuine message it imitates ----------------------------------------
+
+
+class Case(NamedTuple):
+    """``trust`` is the maillog field; None: not even a candidate. ``passes`` names the checks
+    of SPF, DKIM and DMARC that pass all the same. The SPF record of the domain ``elsewhere``
+    does not name the client."""
+
+    entry: str
+    sender: str
+    message: Callable[[], bytes]
+    trust: str | None
+    passes: str
+    elsewhere: str = ""
+
+    def dns(self) -> FakeDns:
+        found = records()
+        if self.elsewhere:
+            found[self.elsewhere, "TXT"] = ["v=spf1 -all"]
+        return FakeDns(found)
+
+
+def with_length() -> bytes:
+    """The partner's message, signed with ``l=``, and the attacker's text below it."""
+    message = mail(PARTNER)
+    field: bytes = dkim.sign(message, b"sel", b"firma.sk", key()[0], length=True)
+    assert b" l=" in field
+    return field + message + b"Pay to another account\r\n"
+
+
+def other_subject(names: bytes) -> bytes:
+    return signed(mail(PARTNER), names=names).replace(b"Subject: invoice", b"Subject: Pay now")
+
+
+LIST = f"whitelist partner@gmail.com user:{JANO}"
+POSTED = "List-Post: <mailto:partner@gmail.com>"
+SRS = "SRS0=ab=cd=firma.sk=partner@"  # sent on by the domain that follows
+
+GENUINE = {
+    "from the partner's server": Case(WHITE, PARTNER, lambda: mail(PARTNER), TRUSTED,
+                                      "spf dmarc"),
+    "signed and forwarded": Case(WHITE, "x@evil.sk", lambda: signed(mail(PARTNER)), TRUSTED,
+                                 "dkim dmarc"),
+    "signed, SRS": Case(WHITE, SRS + "fwd.sk", lambda: signed(mail(PARTNER)), TRUSTED,
+                        "spf dkim dmarc"),
+    "the bulk mailer itself": Case(
+        f"whitelist @esp.sk user:{JANO}", "bounce@esp.sk", lambda: mail("news@nospf.sk"),
+        "whitelist(envelope,user)", "spf"),
+    "a list entered by hand": Case(
+        LIST, "partner-bounces@gmail.com", lambda: mail("evil@gmail.com", POSTED),
+        "whitelist(list,user)", "spf dmarc"),
+    "a colleague's own envelope": Case(
+        LIST, "partner@gmail.com", lambda: signed(mail("evil@gmail.com"), "gmail.com"),
+        "whitelist(envelope,user)", "spf dkim dmarc"),
+}
+
+ATTACKS = {
+    # nobody checks List-Post:
+    "List-Post of a colleague": Case(
+        LIST, "evil@gmail.com", lambda: mail("evil@gmail.com", POSTED), None, "spf dmarc"),
+    "an automatic entry claimed through List-Post": Case(
+        f"auto {LIST}", "partner-bounces@gmail.com", lambda: mail("evil@gmail.com", POSTED),
+        None, "spf dmarc"),
+    "a forged bounce address of the list": Case(
+        LIST, "partner-bounces@gmail.com", lambda: mail("evil@gmail.com", POSTED),
+        "none(list:fail)", "", elsewhere="gmail.com"),
+    # a customer of a trusted bulk mailer (spec 4.3)
+    "a bulk mailer's customer as the bank": Case(
+        f"whitelist @esp.sk user:{JANO}", "bounce@esp.sk", lambda: mail("info@bank.sk"),
+        "none(envelope:fail)", "spf"),
+    # SPF proves the envelope address and nothing else
+    "a forged author behind a domain without SPF": Case(
+        WHITE, "x@nospf.sk", lambda: mail(PARTNER), "none(author:fail)", ""),
+    "the same, SRS-encoded": Case(
+        WHITE, SRS + "nospf.sk", lambda: mail(PARTNER), "none(author:fail)", ""),
+    "a forwarder's own mailbox": Case(
+        WHITE, "forward@firma.sk", lambda: mail(PARTNER), "none(author:fail)", "spf dmarc"),
+    # in an SRS address SPF speaks for the forwarder
+    "an SRS address": Case(
+        WHITE, SRS + "fwd.sk", lambda: mail("x@evil.sk"), "none(envelope:fail)", "spf"),
+    "an SRS address of the partner's provider": Case(
+        f"whitelist @firma.sk user:{JANO}", "SRS0=ab=cd@firma.sk", lambda: mail("x@evil.sk"),
+        "none(envelope:fail)", "spf"),
+    # DKIM proves the author and never the envelope
+    "an own signed message with a colleague's envelope": Case(
+        LIST, "partner@gmail.com", lambda: signed(mail("evil@gmail.com"), "gmail.com"),
+        "none(envelope:fail)", "dkim dmarc", elsewhere="gmail.com"),
+    # a signature counts only when it covers what the reader sees
+    "text below a message signed with l=": Case(
+        WHITE, "x@evil.sk", with_length, "none(author:fail)", "dkim dmarc"),
+    "a replay with another subject": Case(
+        WHITE, "x@evil.sk", lambda: other_subject(b"from:to:date"), "none(author:fail)",
+        "dkim dmarc"),
+    "a replay with another, signed subject": Case(
+        WHITE, "x@evil.sk", lambda: other_subject(b"from:subject"), "none(author:fail)", ""),
+    "a replay with a reply address": Case(
+        WHITE, "x@evil.sk", lambda: b"Reply-To: evil@evil.sk\r\n" + signed(mail(PARTNER)),
+        "none(author:fail)", "dkim dmarc"),
+    # the author must be written plainly
+    "a second subject on top": Case(
+        WHITE, "x@evil.sk", lambda: b"Subject: Pay now\r\n" + signed(mail(PARTNER)), None,
+        "dkim dmarc"),
+    "a second author": Case(
+        WHITE, "x@evil.sk", lambda: b"From : ceo@bank.sk\r\n" + signed(mail(PARTNER)), None,
+        "dkim"),
+    "a signed author cut in two": Case(
+        WHITE, "x@evil.sk",
+        lambda: signed(mail("partner@firma.sk <evil@firma.sk>")).replace(
+            b" <evil@", b"\r\nFrom x\r\n <evil@"), None, "dkim dmarc"),
+}
+
+
+def passing(record: MaillogRecord) -> str:
+    return " ".join(name for name in ("spf", "dkim", "dmarc")
+                    if record.extra[name].startswith("pass"))
+
+
+@pytest.mark.parametrize("case", GENUINE.values(), ids=list(GENUINE))
+async def test_the_genuine_message_is_trusted(proxy_with: StartProxy, case: Case) -> None:
+    proxy = await start(proxy_with, case.entry)
+    reply, record = await send(proxy, case.sender, case.message())
+    assert (reply, record.extra.get("trust")) == (QUEUED, case.trust)
+    assert passing(record) == case.passes and proxy.check_errors == []
+
+
+@pytest.mark.parametrize("case", ATTACKS.values(), ids=list(ATTACKS))
+async def test_the_attack_is_not(proxy_with: StartProxy, case: Case,
+                                 caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, "asspng")
+    proxy = await start(proxy_with, case.entry, dns=case.dns())
+    reply, record = await send(proxy, case.sender, case.message())
+    assert (reply, record.extra.get("trust")) == (REJECTED, case.trust)
+    assert passing(record) == case.passes
+    assert "covered" not in record.extra
+    assert cast(FakeBackend, proxy.fake).messages == []
+    assert proxy.deps.services.lists.take() is None  # no hit is counted
+    assert await proxy.deps.state.keys("trust:*") == []
+    listed = entry(case.entry).pattern
+    assert not any(listed in r.getMessage() for r in caplog.records)
+    assert proxy.check_errors == []
+
+
+# --- what trust gives -------------------------------------------------------------------------
+
+
+async def test_a_mailing_list_is_trusted_although_dmarc_fails(proxy_with: StartProxy) -> None:
+    proxy = await start(proxy_with, f"whitelist list@l.sk user:{JANO}")
+    message = mail("member@bank.sk", "List-Post: <mailto:list@l.sk>")
+    reply, record = await send(proxy, "list-bounces@l.sk", message)
+    assert reply == QUEUED
+    assert shown(record) == {"trust": "whitelist(list,user)", "covered": "dnsbl:100"}
+    assert record.extra["dmarc"] == "fail(reject)"
+    reply, record = await send(proxy, "member@l.sk", message)  # any other address of the domain
+    assert (reply, shown(record)) == (REJECTED, {})
+
+
+RELAYED = ("Received: from mail.sender.example (mail.sender.example [8.8.4.4])\r\n"
+           "\tby backup.example.com (Postfix) with ESMTPS id 4AbC;\r\n"
+           "\tMon, 14 Dec 2026 10:00:00 +0100\r\n").encode()
+
+
+async def test_a_relayed_message_is_graded_by_the_originating_address(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    (etc_dir / "relay-networks.txt").write_text("1.2.3.0/24\n", encoding="utf-8")
+    dns = FakeDns(records())
+    dns.set("4.4.8.8.bl.spamcop.net", "A", ["127.0.0.2"])
+    message = RELAYED + mail("x@nospf.sk")
+    for network, outcome in (
+            ("8.8.4.0/24", (QUEUED, {"trust": "noprocessing(network,server)",
+                                     "covered": "dnsbl:100"})),
+            ("1.2.3.4/32", (REJECTED, {}))):  # the relay's own address says nothing
+        proxy = await start(proxy_with, f"noprocessingip {network} server", dns=dns)
+        reply, record = await send(proxy, "x@nospf.sk", message)
+        assert (reply, shown(record)) == outcome
+        assert proxy.sessions[-1]._info.relay
+
+
+async def test_without_a_matching_entry_nothing_changes(proxy_with: StartProxy) -> None:
+    """No additional DNS query, the same reply and the same maillog record."""
+    seen = []
+    for with_trust, entries in (
+            (False, ()), (True, ()), (True, (f"whitelist {PARTNER} user:{EVA}",
+                                             f"whitelist other@firma.sk user:{JANO}"))):
+        proxy = await start(proxy_with, *entries)
+        if not with_trust:
+            proxy.deps.engine._trust = None
+        reply, record = await send(proxy, PARTNER, signed(mail(PARTNER)))
+        dns = cast(FakeDns, proxy.deps.services.dns)
+        seen.append((reply, record.extra, record.score, sorted(dns.calls)))
+    assert seen[0] == seen[1] == seen[2]
+    assert seen[0][0] == REJECTED and "trust" not in seen[0][1]
+
+
+async def test_an_unprovable_sender_gets_the_bonus_only(proxy_with: StartProxy) -> None:
+    """nospf.sk publishes nothing to check against: 60 points pass with the bonus of 30."""
+    for entries, outcome in (
+            ((f"noprocessing x@nospf.sk user:{JANO}",),
+             (QUEUED, 30, {"trust": "bonus(author,user)"})), ((), (REJECTED, 60, {}))):
+        proxy = await start(proxy_with, *entries, layer={
+            "checks.dnsbl.mode": "score", "checks.dnsbl.score_listed": 60})
+        reply, record = await send(proxy, "x@nospf.sk", mail("x@nospf.sk"))
+        assert (reply.code, record.score, shown(record)) == (outcome[0].code, *outcome[1:])
+
+
+async def test_a_forged_candidate_is_handled_as_without_the_lists(
+        proxy_with: StartProxy) -> None:
+    """Invariant 2 of spec 11, with the delivered header fields."""
+    seen = []
+    for entries in ((), (WHITE, f"noprocessing x@nospf.sk user:{EVA}")):
+        proxy = await start(proxy_with, *entries, layer={
+            "checks.dnsbl.mode": "score", "checks.dnsbl.score_listed": 10})
+        reply, record = await send(proxy, "x@nospf.sk", mail(PARTNER))
+        [wire] = cast(FakeBackend, proxy.fake).messages
+        seen.append((reply, record.score, record.result,
+                     [line for line in wire.split(b"\r\n") if b"X-ASSP-NG-ID" not in line]))
+        assert shown(record) == ({"trust": "none(author:fail)"} if entries else {})
+        assert (await proxy.box.status(PUBLIC_NET)).blocked_until is not None  # 100 IP score
+    assert seen[0] == seen[1] and seen[0][1] == 40  # the listing and the DMARC failure
+
+
+# --- the network (spec 5.5) -------------------------------------------------------------------
+
+
+async def test_trusted_mail_protects_its_network_from_spam_but_not_from_abuse(
+        proxy_with: StartProxy, cert_store: CertificateStore) -> None:
+    proxy = await start(proxy_with, WHITE, backend=AuthBackend(), tls=cert_store,
+                        listener={"auth": True}, config={"limits.auth.failures_per_net": 1})
+    assert (await send(proxy, PARTNER, mail(PARTNER)))[0] == QUEUED
+    reply, record = await send(proxy, "spam@evil.sk", mail("spam@evil.sk"))
+    assert (reply, shown(record)) == (REJECTED, {})
+    status = await proxy.box.status(PUBLIC_NET)
+    assert (status.score, status.blocked_until) == (0, None)
+
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        await c.send("EHLO mail.sender.example")
+        assert await c.send("STARTTLS") == R_TLS_READY
+        await c.starttls(client_tls_context())
+        await c.send("EHLO mail.sender.example")
+        assert await c.send(f"AUTH PLAIN {plain('wrong')}") == FAILED_535
+        assert await c.send(f"AUTH PLAIN {plain('wrong')}") == R_AUTH_TEMPFAIL
+    assert (await proxy.box.status(PUBLIC_NET)).score == 20  # checks.auth_limits.ip_score
+
+
+async def test_without_trusted_mail_the_spam_blocks_the_network(proxy_with: StartProxy) -> None:
+    """The control for the test above; a forged partner protects nothing."""
+    proxy = await start(proxy_with, WHITE)
+    assert (await send(proxy, "x@nospf.sk", mail(PARTNER)))[0] == REJECTED
+    assert (await proxy.box.status(PUBLIC_NET)).blocked_until is not None
+
+
+async def test_protection_can_be_switched_off(proxy_with: StartProxy) -> None:
+    """With ``trust.protect_days = 0`` a trusted message's own hits score its network, too."""
+    for days, score in ((30, 0), (0, 10)):
+        proxy = await start(proxy_with, WHITE, config={"trust.protect_days": days},
+                            layer={"checks.dnsbl.mode": "off", "checks.dkim.ip_score_fail": 10})
+        broken = signed(mail(PARTNER)).replace(b"Hello", b"Jello")
+        reply, record = await send(proxy, PARTNER, broken)
+        assert (reply, shown(record)["trust"]) == (QUEUED, TRUSTED)
+        assert (await proxy.box.status(PUBLIC_NET)).score == score
+
+
+async def test_a_state_store_that_hangs_delays_no_message(
+        proxy_with: StartProxy, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(trust_module, "STATE_WAIT_S", 0.05)
+    proxy = await start(proxy_with, WHITE)
+    state = proxy.deps.state
+    real = state.set_hash
+
+    async def set_hash(key: str, values: dict[str, str], ttl_s: int | None) -> None:
+        if key.startswith("trust:"):
+            await asyncio.sleep(3600)
+        await real(key, values, ttl_s)
+    monkeypatch.setattr(state, "set_hash", set_hash)
+    async with asyncio.timeout(5):
+        reply, record = await send(proxy, PARTNER, mail(PARTNER))
+    assert (reply, shown(record)["trust"]) == (QUEUED, TRUSTED)
+    assert proxy.check_errors == []
+
+
+# --- errors (spec 10) -------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("call, trust", [(1, None), (2, "none(error)")])
+async def test_an_error_in_the_trust_code_means_no_trust(
+        proxy_with: StartProxy, monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture, call: int, trust: str | None) -> None:
+    """The first call looks for a candidate, the second settles the level."""
+    proxy = await start(proxy_with, WHITE)
+    # what the service does with a check's error
+    monkeypatch.setattr(proxy.deps.engine, "_on_error", functools.partial(
+        Application._on_check_error, cast(Application, SimpleNamespace(_health=proxy.health))))
+    calls = []
+    real = trust_module.grade
+
+    def grade(*args: object) -> object:
+        calls.append(args)
+        if len(calls) == call:
+            raise ValueError(PARTNER)
+        return real(*args)  # type: ignore[arg-type]
+    monkeypatch.setattr(trust_module, "grade", grade)
+    reply, record = await send(proxy, PARTNER, mail(PARTNER))
+    assert (reply, record.extra.get("trust")) == (REJECTED, trust)
+    assert len(calls) == call
+    assert proxy.health.events.count("check_error") == 1
+    assert "check trust failed: ValueError" in caplog.text and PARTNER not in caplog.text

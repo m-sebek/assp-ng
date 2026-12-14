@@ -25,6 +25,7 @@ from asspng.checks.pool import CheckPool
 from asspng.checks.regex_pool import RegexPool
 from asspng.checks.registry import default_checks
 from asspng.checks.services import CheckServices, listener_addresses
+from asspng.checks.trust import Trust
 from asspng.config.errors import ConfigError
 from asspng.config.model import ConfigSnapshot, ListenerConfig
 from asspng.config.policy import PolicyResolver
@@ -87,7 +88,7 @@ def build_runtime(config: ConfigSnapshot, state: StateController, clock: Callabl
 
     return Runtime(config, PolicyResolver(config), box,
                    CheckEngine(default_checks(box, services), add_ip_score, on_check_error,
-                               on_check_timeout),
+                               on_check_timeout, trust=Trust()),
                    services)
 
 

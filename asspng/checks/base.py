@@ -24,6 +24,7 @@ from asspng.smtp.replies import Reply
 from asspng.state.base import StateStore
 
 if TYPE_CHECKING:
+    from asspng.checks.identity import Identities
     from asspng.checks.lookups import Lookups
     from asspng.checks.message import AuthorDomains, ParsedMessage
     from asspng.checks.services import CheckServices
@@ -214,6 +215,9 @@ class TransactionInfo:
     softened: list[str] = field(default_factory=list)
     trust_bonus: int = 0
     protected_nets: dict[str, bool] = field(default_factory=dict)
+    # What the trust gate keeps of a candidate until it is settled: its identities, and the
+    # event loop's time at which the wait for the evidence ends.
+    trust_waits: tuple[Identities, float] | None = None
     # A recorded result of a candidate refuses the message unless trust takes it back; without
     # the lists the phase would have ended there (ruling P20).
     refusal_waits: bool = False
