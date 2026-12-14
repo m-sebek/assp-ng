@@ -5,6 +5,7 @@ and names the keys to look up; the worker gets the key records as data."""
 from __future__ import annotations
 
 import inspect
+import re
 import time
 
 import pytest
@@ -16,6 +17,7 @@ from asspng.auth.dkim import (
     MAX_SIGNATURE_FIELDS,
     header_signatures,
     signature_fields,
+    signed_names,
     split_message,
     table_lookup,
 )
@@ -178,3 +180,32 @@ def test_a_non_ascii_signer_is_read_as_its_idna_2008_a_labels() -> None:
     header = ("DKIM-Signature: v=1; a=rsa-sha256; d=gro\u00dfbank.example; s=s; h=from; "
               "bh=A; b=A\r\nFrom: a@example.com\r\n").encode()
     assert [s.domain for s in header_signatures(header)] == ["xn--grobank-2va.example"]
+
+
+# --- what a signature leaves out (spec 4.1, ruling P27) ----------------------------------------
+
+
+@pytest.mark.parametrize("names, others, partial", [
+    (b"from:subject", b"Subject: x\r\n", False),
+    (b"from:subject:reply-to", b"Subject: x\r\nReply-To: y\r\n", False),
+    (b"from \t:\r\n Subject", b"SUBJECT: x\r\n", False),
+    (b"from:subject", b"To: x\r\n Reply-To: folded\r\nX-Reply-To: y\r\n", False),
+    (b"from", b"To: x\r\n", False),
+    (b"from", b"Subject: x\r\n", True),
+    (b"from:subject", b"Subject: x\r\nreply-to: y\r\n", True),
+    (b"from:xsubject:subject x", b"Subject: x\r\n", True),
+    (b"from:reply-to", b"Subject: x\r\nReply-To: y\r\n", True),
+])
+def test_a_signature_that_leaves_out_what_the_reader_sees_is_partial(
+        names: bytes, others: bytes, partial: bool) -> None:
+    field = b"DKIM-Signature: v=1; d=a.example; s=s; h=" + names + b"; bh=A; b=A\r\n"
+    [sig] = header_signatures(field + b"From: a@a.example\r\n" + others)
+    assert sig.partial is partial
+
+
+@given(st.binary(max_size=40).map(lambda b: b.replace(b";", b":")))
+def test_the_signed_names_are_read_as_dkimpy_reads_them(names: bytes) -> None:
+    """dkimpy splits at blanks and colons with a regex that is quadratic in blanks; ours is
+    linear, because it runs on the event loop."""
+    names = names.strip()
+    assert signed_names(names) == [x.lower() for x in re.split(rb"\s*:\s*", names)]

@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass, replace
+import unicodedata
+from dataclasses import dataclass
 from enum import Enum
 from urllib.parse import unquote
+
+import idna
 
 from asspng.auth.dmarc import evaluate_dmarc
 from asspng.auth.results import SpfResult
@@ -26,7 +29,7 @@ from asspng.checks.message import (
 )
 from asspng.lists.model import MAX_PATTERN
 from asspng.smtp.address import Address
-from asspng.smtp.headers import field_values
+from asspng.smtp.headers import field_values, fields_named
 
 # --- identities (spec 4.1) -------------------------------------------------------------------
 
@@ -36,13 +39,20 @@ _BATV = re.compile(r"prvs=[^=]+=(.+)", re.IGNORECASE | re.ASCII | re.DOTALL)
 # <hash>=<host>= and a second such separator in front of the first forwarder's <hash>
 _SRS = re.compile(r"srs(?:0|1[=+-][^=]+=[^=]+=)[=+-][^=]+=[^=]+=([^=]+)=(.+)",
                   re.IGNORECASE | re.ASCII | re.DOTALL)
+# The start of an SRS address, decodable or not, also in a quoted local part
+_FORWARDED = re.compile(r'"?srs[01][=+-]', re.IGNORECASE | re.ASCII)
 _MAILTO = re.compile(r"<[ \t]*mailto:([^<>]*)>", re.IGNORECASE)
 # The plain forms of a From: value with one address: "name <address>", where the name may
-# hold quoted strings and comments, and "address (comment)". Possessive: linear.
+# hold quoted strings and comments, "address (comment)", and "address <address>", where both
+# must be the same. Possessive: linear.
 _ADDRESS = r"""[ \t]*([^\s<>()\[\]",;:@\\]++@[^\s<>()\[\]",;:@\\]++)[ \t]*"""
 _COMMENT = r"\([^()\\]*+\)"
 _AUTHOR = re.compile(rf"""(?:"(?:[^"\\]|\\.)*+"|{_COMMENT}|[^"()<>@\\])*+<{_ADDRESS}>"""
-                     rf"|{_ADDRESS}(?:{_COMMENT})?")
+                     rf"|{_ADDRESS}(?:{_COMMENT})?|{_ADDRESS}<{_ADDRESS}>")
+# The fields that a message has once (ruling P27); From: has a rule of its own
+_SINGLE_FIELDS = ("Subject", "Reply-To", "To", "Cc", "Date", "Sender", "Content-Type")
+# The only non-ASCII letters whose lower case is or begins with an ASCII one
+_ASCII_LOOKALIKE = re.compile("[\u0130\u212a]")
 
 
 @dataclass(frozen=True)
@@ -76,12 +86,30 @@ def decode_sender(address: str) -> str:
 
 def _normalised(address: str) -> str:
     """``address`` in the form of ``Address.key``, or "" when it has no local part or no
-    usable domain, or is longer than any list entry (so a crafted one costs nothing)."""
+    usable domain, or is longer than any list entry (so a crafted one costs nothing).
+
+    Also "" when only the normalisation makes it this address: the provider that checks its
+    users' addresses may have read another one. That is a letter whose lower case is ASCII (the
+    Kelvin sign), a final dot, and a domain in compatibility characters (fullwidth letters,
+    the ideographic full stop)."""
     local, _, domain = address.rpartition("@")
-    if not local or len(address) > MAX_PATTERN:
+    if (not local or len(address) > MAX_PATTERN or _ASCII_LOOKALIKE.search(address)
+            or domain.endswith(".")):
         return ""
-    domain = usable_domain(domain)
-    return Address(local, domain).key if domain else ""
+    name = usable_domain(domain)
+    if not name or not (domain.isascii() or _plainly_written(domain, name)):
+        return ""
+    return Address(local, name).key
+
+
+def _plainly_written(domain: str, name: str) -> bool:
+    """Whether the non-ASCII ``domain`` shows what its normalised ``name`` says: the same
+    labels, each as it is or decoded."""
+    written = unicodedata.normalize("NFC", domain).lower().split(".")
+    labels = name.split(".")
+    return len(written) == len(labels) and all(
+        shown == label or (label.startswith("xn--") and shown == idna.ulabel(label))
+        for shown, label in zip(written, labels))
 
 
 def envelope_identity(sender: Address | None) -> tuple[str, str]:
@@ -89,8 +117,14 @@ def envelope_identity(sender: Address | None) -> tuple[str, str]:
     checks at RCPT use this and never ``identities``."""
     if sender is None:
         return "", ""
-    raw = sender.key
-    return raw, _normalised(decode_sender(raw))
+    return sender.key, _normalised(decode_sender(f"{sender.local}@{sender.domain}"))
+
+
+def _forwarded(raw_envelope: str) -> bool:
+    """Whether the address as sent is an SRS address, so that SPF speaks for a forwarder and
+    not for the sender (ruling P26). The sender chooses what stands in it: it may be one that
+    we cannot decode, or that decodes to somebody else."""
+    return _FORWARDED.match(_without_batv(raw_envelope)) is not None
 
 
 def owns_list(envelope: str, list_address: str) -> bool:
@@ -125,16 +159,38 @@ def _author(txn: TransactionInfo, header: bytes) -> str:
 
     dkimpy skips every line that starts with "From " (an mbox separator): one put into a
     signed ``From:`` hides the rest of the field from us, and a ``From :`` is in no signature.
-    Both pass, so a header with such a line names no author."""
+    Both pass, so a header with such a line names no author. Neither does one with a doubled
+    field: anyone can put a second one on top of a genuine message."""
     named = authors(txn)
     fields = field_values(header, "From")
-    if len(named) != 1 or len(fields) != 1 or b"\nFrom " in b"\n" + header:
+    if len(fields) != 1 or b"\nFrom " in b"\n" + header or _doubled(header):
         return ""
     plain = _AUTHOR.fullmatch(fields[0])
     if plain is None:
         return ""
-    author = _normalised(plain[1] or plain[2])
-    return author if author == _normalised(named[0]) else ""
+    bracketed, bare, shown, beside = plain.groups()
+    author = _normalised(bracketed or bare or beside)
+    if shown is not None and _normalised(_unquoted(shown)) != author:
+        return ""
+    # the other checks must read the same author; they read the shown address, too
+    agreed = len(named) <= 2 and all(_normalised(name) in (author, f"'{author}")
+                                     for name in named)
+    return author if agreed else ""
+
+
+def _unquoted(text: str) -> str:
+    """``text`` without the apostrophes that some mail programs put around a name."""
+    return text[1:-1] if len(text) > 2 and text[0] == text[-1] == "'" else text
+
+
+def _doubled(header: bytes) -> bool:
+    """Whether a field that a message has once occurs twice."""
+    seen: set[str] = set()
+    for name in fields_named(header, _SINGLE_FIELDS):
+        if name in seen:
+            return True
+        seen.add(name)
+    return False
 
 
 def _list_address(header: bytes) -> str:
@@ -161,8 +217,8 @@ class Status(Enum):
 class Evidence:
     """How far the identities are proved. ``dmarc_failed``: an author is malformed or did not
     get a DMARC ``pass`` or ``none``; the envelope and the author then deserve no trust,
-    whatever their status. It can be True where the DMARC check passed: for trust, signatures
-    with ``l=`` and the SPF pass of a forwarder or a HELO name do not count."""
+    whatever their status. It can be True where the DMARC check passed: for trust, partial
+    signatures and the SPF pass of a forwarder or a HELO name do not count."""
 
     envelope: Status
     author: Status
@@ -202,39 +258,40 @@ async def gather(ctx: CheckContext, ids: Identities, deadline: float) -> Evidenc
     (but can be cancelled) and changes nothing on the transaction."""
     if ctx.txn is None or ctx.services is None or ctx.lookups is None:
         return _NOTHING_PROVED
-    proofs = _Proofs(ctx, _domain(ids.envelope), deadline)
+    proofs = _Proofs(ctx, ids, deadline)
     found = transaction_author_domains(ctx.txn)
     failed = bool(found.malformed)
     if not failed:
         results = [await proofs.dmarc(domain) for domain in found.domains]
         failed = any(result not in ("pass", "none") for result in results)
     envelope = await proofs.envelope()
-    author = Status.FAIL if found.malformed else await proofs.author(_domain(ids.author))
+    author = Status.FAIL if found.malformed else await proofs.author()
     return Evidence(envelope, author, bool(ids.list) and envelope is Status.PASS, failed)
 
 
-def _own_spf(spf: SpfResult | None, envelope: str) -> SpfResult | None:
-    """The SPF result as trust reads it (ruling P24): a pass counts only for the domain of the
-    decoded envelope address, else it is ``none``. A pass of a forwarder (SRS) or of a HELO
-    name would vouch for a forged author at the domain of whoever passed the mail on."""
-    if spf is None or spf.result != "pass" or (spf.identity == "mailfrom"
-                                               and spf.domain == envelope):
-        return spf
-    return replace(spf, result="none")
+_NO_SPF = SpfResult("none", "", "mailfrom")
 
 
 class _Proofs:
-    """What SPF, DKIM and DNS say about the domains a transaction names; ``envelope`` is the
-    domain of its decoded envelope address. A signature with ``l=`` proves nothing: anyone can
-    append text to a genuine message that has one."""
+    """What SPF, DKIM and DNS say about the identities of one transaction (spec 4.1). SPF
+    proves the envelope and nothing else, DKIM the author and nothing else. A signature that
+    leaves out something the reader sees (``partial``) proves nothing."""
 
-    def __init__(self, ctx: CheckContext, envelope: str, deadline: float) -> None:
+    def __init__(self, ctx: CheckContext, ids: Identities, deadline: float) -> None:
         assert ctx.txn is not None and ctx.services is not None and ctx.lookups is not None
+        self._ids = ids
         self._psl = ctx.services.psl
         self._dns = LookupsDns(ctx.lookups, ctx.services.dns, ctx.txn.number)
         self._deadline = deadline
-        self._envelope = envelope
-        self._spf = _own_spf(ctx.txn.auth.spf, envelope)
+        spf = ctx.txn.auth.spf
+        passed = spf is not None and spf.result == "pass"
+        # Rulings P22, P24 and P26: only SPF for the sender's own domain. A pass of a forwarder
+        # or of a HELO name would vouch for a forged sender, and DKIM does not cover MAIL FROM:
+        # a user of a shared provider can replay an own message with a colleague's address.
+        self._envelope_proved = (
+            spf is not None and passed and spf.identity == "mailfrom" and bool(ids.envelope)
+            and spf.domain == _domain(ids.envelope) and not _forwarded(ids.raw_envelope))
+        self._spf = _NO_SPF if passed and not self._envelope_proved else spf
         signatures = ctx.txn.auth.dkim
         self._strong = (None if signatures is None
                         else [sig for sig in signatures if not sig.partial])
@@ -243,33 +300,29 @@ class _Proofs:
         self._signed = {self._psl.org_domain(sig.domain) for sig in signatures or ()}
         self._passed = {self._psl.org_domain(sig.domain) for sig in self._strong or ()
                         if sig.result == "pass"}
-        self._dmarc: dict[str, str] = {}
+        self._dmarc: dict[tuple[str, bool], str] = {}
 
     async def envelope(self) -> Status:
-        """Only SPF for its own domain proves the envelope (ruling P22). DKIM does not cover
-        MAIL FROM: a user of a shared provider can replay an own signed message with a
-        colleague's address there."""
-        if not self._envelope:
+        if not self._ids.envelope:
             return Status.FAIL
-        if self._spf is not None and self._spf.result == "pass":
+        if self._envelope_proved:
             return Status.PASS
-        return await self._unproved(self._envelope)
+        return await self._unproved(_domain(self._ids.envelope))
 
-    async def author(self, domain: str) -> Status:
-        if not domain:
+    async def author(self) -> Status:
+        if not self._ids.author:
             return Status.FAIL
-        result = await self.dmarc(domain)
-        if result == "pass" or (result == "none" and self._aligned(domain)):
+        domain = _domain(self._ids.author)
+        # SPF proves the address in MAIL FROM, so it proves the author only when that is the
+        # same one (ruling P26): a provider may forward a forgery under a mailbox of its own
+        same = self._envelope_proved and self._ids.envelope == self._ids.author
+        if same and await self.dmarc(domain) in ("pass", "none"):
+            return Status.PASS
+        signed = await self.dmarc(domain, signatures_only=True)
+        if signed == "pass" or (signed == "none"
+                                and self._psl.org_domain(domain) in self._passed):
             return Status.PASS
         return await self._unproved(domain)
-
-    def _aligned(self, domain: str) -> bool:
-        """Whether the envelope's SPF or a strong signature passed for the domain's
-        organisation."""
-        org, spf = self._psl.org_domain(domain), self._spf
-        return org in self._passed or (
-            spf is not None and spf.result == "pass"
-            and self._psl.org_domain(spf.domain) == org)
 
     async def _unproved(self, domain: str) -> Status:
         """NONE when the domain publishes nothing that could have proved the identity, as far
@@ -280,17 +333,20 @@ class _Proofs:
             return Status.FAIL
         return Status.NONE
 
-    async def dmarc(self, domain: str) -> str:
-        """The domain's DMARC result; ``temperror`` when its record is not known in time."""
-        if domain not in self._dmarc:
+    async def dmarc(self, domain: str, signatures_only: bool = False) -> str:
+        """The domain's DMARC result, or the one it would have without SPF
+        (``signatures_only``); ``temperror`` when its record is not known in time."""
+        key = domain, signatures_only
+        if key not in self._dmarc:
+            spf = _NO_SPF if signatures_only else self._spf
             try:
                 async with asyncio.timeout_at(self._deadline):
-                    found = await evaluate_dmarc(self._dns, self._psl, domain, self._spf,
+                    found = await evaluate_dmarc(self._dns, self._psl, domain, spf,
                                                  self._strong)
-                    self._dmarc[domain] = found.result
+                    self._dmarc[key] = found.result
             except Exception:  # too late, failed or cancelled with the transaction
-                self._dmarc[domain] = "temperror"
-        return self._dmarc[domain]
+                self._dmarc[key] = "temperror"
+        return self._dmarc[key]
 
     async def _without_spf(self, domain: str) -> bool:
         """Whether the domain is known to publish no SPF record."""

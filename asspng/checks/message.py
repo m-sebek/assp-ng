@@ -28,7 +28,7 @@ from asspng.smtp.address import (
     is_ldh_domain,
     normalize_domain,
 )
-from asspng.smtp.headers import split_header
+from asspng.smtp.headers import raw_field_values, split_header
 
 if TYPE_CHECKING:
     from asspng.checks.base import CheckContext, TransactionInfo
@@ -216,11 +216,6 @@ def header_block(txn: TransactionInfo) -> bytes:
 # 4 KiB about 6 ms. Longer ones are scanned for their address candidates instead.
 FALLBACK_FROM_BYTES = 4096
 FALLBACK_FROM_FIELDS = 64  # more From: fields are scanned, too
-# A From: field's value with its continuation lines, over the header with a LF in front (the
-# pattern starts with that LF, so the search jumps from LF to LF). Blanks before the colon are
-# RFC 5322's obsolete syntax (4.5.3 obs-from), which Postfix and MUAs accept as From: (review
-# C2): a receiver must read it too.
-_FROM_VALUE = re.compile(rb"\nfrom[ \t]*:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
 # An address candidate: "@" and a domain, with the word before it as the local part (empty
 # when the local part is quoted or absent, or the "@" follows another address: the domain is
 # what names the author). Linear: a local part is only tried from the start of its run (the
@@ -277,10 +272,10 @@ def _decoded(value: str) -> str:
 
 
 def _from_values(header: bytes) -> list[str]:
-    """The raw values of a header block's ``From:`` fields (obs-from included), decoded as
-    UTF-8 (RFC 6532) with the other bytes kept as surrogates."""
-    return [m.group(1).decode("utf-8", "surrogateescape")
-            for m in _FROM_VALUE.finditer(b"\n" + header)]
+    """The raw values of a header block's ``From:`` fields, decoded as UTF-8 (RFC 6532).
+    Blanks before the colon are RFC 5322's obsolete syntax (4.5.3 obs-from), which Postfix and
+    MUAs accept as From: (review C2): a receiver must read it too."""
+    return raw_field_values(header, "From")
 
 
 def author_addresses(header: bytes) -> tuple[str, ...]:

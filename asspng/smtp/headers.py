@@ -2,6 +2,7 @@
 """Header block utilities for decoded message content (every line ends with CRLF)."""
 
 import re
+from collections.abc import Iterator, Sequence
 
 MAX_VALUE_BYTES = 998
 
@@ -24,17 +25,32 @@ def split_header(data: bytes) -> tuple[bytes, int]:
     return data[:end + 2], end + 4
 
 
-def field_values(header: bytes, name: str) -> list[str]:
-    """The values of every field called ``name`` (any case), in order.
+def raw_field_values(header: bytes, name: str) -> list[str]:
+    """The values of every field called ``name`` (any case), in order, with their folds.
 
     Blanks before the colon are allowed (RFC 5322 4.5.3, as Postfix and mail programs read
-    them). The values are unfolded and stripped, and decoded as UTF-8 with the undecodable
-    bytes kept as surrogates. Linear in the header.
+    them). Decoded as UTF-8 with the undecodable bytes kept as surrogates. Linear: the search
+    runs over the header with a LF in front, and jumps from LF to LF.
     """
     pattern = re.compile(rb"\n" + re.escape(name.encode("ascii"))
                          + rb"[ \t]*:([^\n]*(?:\n[ \t][^\n]*)*)", re.IGNORECASE)
-    return [_FOLD.sub(" ", match.group(1).decode("utf-8", "surrogateescape")).strip()
+    return [match.group(1).decode("utf-8", "surrogateescape")
             for match in pattern.finditer(b"\n" + header)]
+
+
+def field_values(header: bytes, name: str) -> list[str]:
+    """``raw_field_values`` unfolded, without the blanks around them. Any other character
+    there, such as a no-break space, belongs to the value."""
+    return [_FOLD.sub(" ", value).strip(" \t\r\n") for value in raw_field_values(header, name)]
+
+
+def fields_named(header: bytes, names: Sequence[str]) -> Iterator[str]:
+    """The lower-case name of every field called one of ``names``, in order, read as
+    ``raw_field_values`` reads them."""
+    wanted = b"|".join(re.escape(name.encode("ascii")) for name in names)
+    pattern = re.compile(rb"\n(" + wanted + rb")[ \t]*:", re.IGNORECASE)
+    return (match.group(1).decode("ascii").lower()
+            for match in pattern.finditer(b"\n" + header))
 
 
 def strip_fields(header: bytes, prefix: str) -> bytes:

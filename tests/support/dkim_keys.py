@@ -52,8 +52,8 @@ def sign_by_hand(message: bytes, domain: str, selector: str, key: bytes, *,
                  length: int | None = None) -> bytes:
     """``message`` with a relaxed/simple rsa-sha256 signature that dkimpy would not write:
     ``names`` is the h= tag as written (it need not name From), ``tag`` one more tag as
-    written, and the body hash covers the first ``length`` bytes. Each name signs the last
-    field of that name; a name without one signs nothing, as the standard says."""
+    written, and the body hash covers the first ``length`` bytes. A name signs the last field
+    of that name, once; a name without one (left) signs nothing, as the standard says."""
     def relaxed(name: bytes, value: bytes) -> bytes:
         return name + b":" + re.sub(rb"[ \t]+", b" ", value.replace(b"\r\n", b"")).strip()
     head, _, body = message.partition(b"\r\n\r\n")
@@ -63,7 +63,8 @@ def sign_by_hand(message: bytes, domain: str, selector: str, key: bytes, *,
     field = (f" v=1; a=rsa-sha256; c=relaxed/simple; d={domain}; s={selector}; h=".encode()
              + names + b"; bh=" + bh + b";" + tag + b"; b=")
     wanted = [name.lower() for name in re.split(rb"\s*:\s*", names)]
-    signed = b"".join(relaxed(name, fields[name]) + b"\r\n" for name in wanted if name in fields)
+    signed = b"".join(relaxed(name, fields.pop(name)) + b"\r\n"
+                      for name in wanted if name in fields)
     private = serialization.load_pem_private_key(key, None)
     assert isinstance(private, rsa.RSAPrivateKey)
     b = private.sign(signed + relaxed(b"dkim-signature", field), padding.PKCS1v15(),

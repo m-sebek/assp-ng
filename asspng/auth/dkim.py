@@ -60,7 +60,7 @@ import bisect
 import logging
 import re
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -72,6 +72,7 @@ import dns.name
 
 from asspng.auth.results import DkimSignature
 from asspng.smtp.address import AddressError, normalize_domain
+from asspng.smtp.headers import fields_named
 
 _MIN_KEY_BITS = 1024
 _QUERY_TIME_S = 5.0
@@ -242,7 +243,7 @@ class HeaderSignature:
     of its key in the job's ``KeyTable`` (None: the field names no key, dkimpy rejects it
     before any lookup) and ``query`` the DNS name to look up ("" when ``key`` is not a valid
     domain name: no key, without a query); ``over_bound``: ruling R29; ``partial``: the
-    field has an ``l=`` tag, whatever its value (``_covers_a_part``)."""
+    signature leaves out something the reader sees (``_covers_a_part``)."""
 
     index: int
     field: bytes
@@ -277,13 +278,17 @@ def header_signatures(header: bytes | bytearray) -> list[HeaderSignature]:
     """The DKIM-Signature fields of a header block, as the worker sees them (none when
     dkimpy could not parse the header). A field over the R29 bounds is marked and its tags
     are parsed only when it is no longer than ``MAX_SIGNATURE_BYTES``."""
+    fields = signature_fields(header)
+    if not fields:
+        return []
+    shown = set(fields_named(bytes(header), _SHOWN_FIELDS))
     found: list[HeaderSignature] = []
-    for index, field in enumerate(signature_fields(header) or ()):
+    for index, field in enumerate(fields):
         over = _over_bound(field)
         domain, selector = _bounded_tags(field)
         key, query = _key_name(field) if not over else (None, "")
         found.append(HeaderSignature(index, field, domain, selector, key, query, over,
-                                     _covers_a_part(field)))
+                                     _covers_a_part(field, shown)))
     return found
 
 
@@ -611,17 +616,30 @@ def _bounded_tags(field: bytes) -> tuple[str, str]:
     return _tags(field)
 
 
-def _covers_a_part(field: bytes) -> bool:
-    """Whether the field has an ``l=`` tag, so that text can be appended to the message
-    without breaking the signature. Read with dkimpy's own tag parser: no spelling can hide
-    the tag from us while dkimpy honours it. A field whose tags are not read (too many, or
-    malformed) counts as one that has it."""
+# The fields that a reader sees and acts on: a signature must name those the header has.
+_SHOWN_FIELDS = ("Subject", "Reply-To")
+
+
+def signed_names(h: bytes) -> list[bytes]:
+    """The field names in a stripped ``h=`` value, as dkimpy reads them, in linear time
+    (dkimpy's ``re.split`` is quadratic in blanks)."""
+    return [name.strip().lower() for name in h.split(b":")]
+
+
+def _covers_a_part(field: bytes, shown: Collection[str]) -> bool:
+    """Whether something can be added to a genuine message without breaking this signature: a
+    text, because it has an ``l=`` tag, whatever its value, or a subject or a reply address,
+    because the header has that field (``shown``) and ``h=`` does not name it (ruling P27).
+    Read with dkimpy's own tag parser: no spelling can hide a tag from us while dkimpy honours
+    it. A field whose tags are not read (too many, or malformed) covers nothing."""
     if field.count(b";") > _MAX_LABEL_TAGS:
         return True
     try:
-        return b"l" in dkim.util.parse_tag_value(field)
+        tags = dkim.util.parse_tag_value(field)
     except Exception:
         return True
+    signed = signed_names(tags.get(b"h", b""))
+    return b"l" in tags or any(name.encode("ascii") not in signed for name in shown)
 
 
 # The sender publishes the keys of its own domains, and dkimpy's RSA operation is pow() in

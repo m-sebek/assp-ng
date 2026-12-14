@@ -20,8 +20,8 @@ class DkimSignature:
     domain: str
     selector: str
     result: str  # pass fail neutral temperror permerror
-    # the signature covers only a part of the body (``l=``), so anyone may have appended to
-    # the message; not compared
+    # the signature leaves out something the reader sees (``HeaderSignature.partial``), so
+    # anyone may have added it to the message; not compared
     partial: bool = field(default=False, compare=False)
 
 

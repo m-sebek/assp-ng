@@ -399,8 +399,10 @@ async def test_the_key_lookups_never_wait_for_the_parse(
 
 
 def sign_with(tag: bytes, length: int | None = None, message: bytes = MSG) -> bytes:
-    """``message`` signed by example.com with one more ``tag``, as written."""
-    return sign_by_hand(message, "example.com", "sel", PRIV, tag=tag, length=length)
+    """``message`` signed by example.com with one more ``tag``, as written. The signature
+    names the subject: only ``tag`` can make it partial."""
+    return sign_by_hand(message, "example.com", "sel", PRIV, names=b"from:subject", tag=tag,
+                        length=length)
 
 
 async def partial_results(e: DnsblEnv) -> list[tuple[str, bool]]:
@@ -503,7 +505,7 @@ async def test_text_appended_to_a_genuine_message_proves_nothing(
         assert (found.envelope, found.author) == (Status.FAIL, status)
 
 
-GENUINE = sign_with(b"q=dns/txt")  # h=from, once: the signer does not guard against a second
+GENUINE = sign_with(b"q=dns/txt")  # names From once: the signer does not guard against a second
 ADDED = [name + b" " + address for name in (b"From:", b"From :", b"fRoM\t:")
          for address in (b"evil@evil.example", b"partner@example.com")]
 
@@ -581,3 +583,89 @@ async def test_dmarc_needs_a_signature_that_covers_from(
     await run(e)
     await DmarcCheck().run(e.ctx, Phase.HEADER)
     assert e.txn.auth.dmarc is not None and e.txn.auth.dmarc.result == result
+
+
+# --- what a signature does not cover (spec 4.1, ruling P27) -----------------------------------
+
+OLD = (b"From: partner@example.com\r\nTo: b@example.net\r\nSubject: invoice\r\n"
+       b"Date: Mon, 1 Jan 2026 00:00:00 +0000\r\nContent-Type: text/plain\r\n\r\nHello world\r\n")
+USUAL = b"from:to:subject:date:from"
+
+
+async def replayed(e: DnsblEnv) -> tuple[str, Status]:
+    """``author_evidence`` at a domain that publishes ``p=reject``."""
+    e.dns.set("_dmarc.example.com", "TXT", ["v=DMARC1; p=reject"])
+    return await author_evidence(e)
+
+
+async def test_an_old_message_sent_again_unchanged_proves_its_author(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The control for the attacks below, and a known limit of the design."""
+    key_dns(monkeypatch)
+    signed = sign_by_hand(OLD, "example.com", "sel", PRIV, names=USUAL)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+    assert await replayed(e) == ("partner@example.com", Status.PASS)
+
+
+@pytest.mark.parametrize("field, author", [
+    (b"Subject: Pay at once", ""), (b"SUBJECT: Pay at once", ""),
+    (b"Content-Type: text/html", ""), (b"To: you@example.sk", ""),
+    (b"Reply-To: evil@evil.example", "partner@example.com"),
+    (b"reply-to:evil@evil.example", "partner@example.com"),
+])
+async def test_a_field_on_top_of_an_old_message_spoils_it(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch, field: bytes, author: str) -> None:
+    """The attacker puts a field of his own on top of an old genuine message of the partner
+    and sends it again. DKIM still passes, as for everybody."""
+    key_dns(monkeypatch)
+    signed = sign_by_hand(OLD, "example.com", "sel", PRIV, names=USUAL)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, field + b"\r\n" + signed)
+    assert await replayed(e) == (author, Status.FAIL)
+    assert [s.result for s in e.txn.auth.dkim or []] == ["pass"]
+
+
+async def test_blanks_before_the_colon_do_not_help(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The attacker writes the added field in the obsolete syntax, which mail programs read:
+    dkimpy then refuses the whole header."""
+    key_dns(monkeypatch)
+    signed = sign_by_hand(OLD, "example.com", "sel", PRIV, names=USUAL)
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, b"Reply-To : evil@evil.example\r\n" + signed)
+    assert await replayed(e) == ("partner@example.com", Status.FAIL)
+    assert e.txn.auth.dkim == []
+
+
+async def test_a_changed_subject_that_is_not_signed_spoils_the_message(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The attacker replaces the subject of a message whose signer leaves it out."""
+    key_dns(monkeypatch)
+    signed = sign_by_hand(OLD, "example.com", "sel", PRIV, names=b"from:to:date")
+    e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed.replace(b"invoice", b"Pay at once"))
+    assert await replayed(e) == ("partner@example.com", Status.FAIL)
+    assert [(s.result, s.partial) for s in e.txn.auth.dkim or []] == [("pass", True)]
+
+
+async def test_an_unsigned_reply_address_is_no_harm_with_spf(
+        etc_dir: Path, fake_clock: FakeClock, pool: CheckPool, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A normal message of a signer that leaves Reply-To out of h=: SPF for the same address
+    proves the author; without SPF nothing does."""
+    key_dns(monkeypatch)
+    message = OLD.replace(b"To: b@", b"Reply-To: office@example.com\r\nTo: b@", 1)
+    for names, spf, status in ((USUAL, "pass", Status.PASS), (USUAL, "none", Status.FAIL),
+                               (USUAL + b":reply-to", "none", Status.PASS)):
+        signed = sign_by_hand(message, "example.com", "sel", PRIV, names=names)
+        e, _ = env(etc_dir, fake_clock, pool, tmp_path, signed)
+        e.dns.set("_dmarc.example.com", "TXT", ["v=DMARC1; p=reject"])
+        e.txn.mail_from = Address("partner", "example.com")
+        e.txn.auth.spf = SpfResult(spf, "example.com", "mailfrom")
+        await run(e)
+        ids = identities(e.txn)
+        start_lookups(e.ctx, ids)
+        found = await gather(e.ctx, ids, asyncio.get_running_loop().time() + 5)
+        assert (ids.author, found.author) == ("partner@example.com", status)
+        assert [s.result for s in e.txn.auth.dkim or []] == ["pass"]

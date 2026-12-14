@@ -3,6 +3,7 @@ import pytest
 
 from asspng.smtp.headers import (
     field_values,
+    fields_named,
     format_field,
     split_header,
     strip_auth_results,
@@ -216,6 +217,19 @@ def test_field_values_reads_every_field_of_the_name():
 def test_field_values_are_unfolded():
     header = b"A: one\r\n\t two\r\n three  \r\nB: x\r\n"
     assert field_values(header, "A") == ["one two three"]
+
+
+def test_field_values_lose_only_blanks_and_line_ends():
+    """A no-break space or a control character beside the value belongs to it."""
+    for odd in ("\u00a0", "\u2003", "\x0b", "\x0c", "\x1f", "\x85"):
+        assert field_values(f"A: \t{odd}x{odd} \r\n".encode(), "A") == [f"{odd}x{odd}"]
+
+
+def test_fields_named():
+    header = (b"To: a\r\nSubject : b\r\n to: folded\r\nX-To: c\r\nTOP: d\r\nto\t: e\r\n"
+              b"To x: f\r\n")
+    assert list(fields_named(header, ("To", "Subject"))) == ["to", "subject", "to"]
+    assert list(fields_named(b"", ("To",))) == []
 
 
 def test_field_values_take_the_name_literally():
