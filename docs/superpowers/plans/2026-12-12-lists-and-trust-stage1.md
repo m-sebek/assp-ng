@@ -534,7 +534,7 @@ Rules of `grade` (§4.3), per mailbox, then the lowest level over all mailboxes:
 - network: `noprocessingip` → NETWORK, `whitelistip` → WHITELIST;
 - envelope and author: FAIL for both when `dmarc_failed`; PASS → the entry's level, NONE → BONUS, FAIL → nothing;
 - list: only with `evidence.list`, only against a manual entry (`auto` False) for the exact address; not affected by `dmarc_failed`;
-- `protects` is True when some mailbox reaches WHITELIST or more through envelope, author or list;
+- `protects` is True when some mailbox reaches WHITELIST or more through envelope, author or list, `evidence.envelope` is PASS and, for the author, `ids.envelope` and `ids.author` have the same domain;
 - label `<level>(<identity>,<scope kind>)` of the mailbox with the lowest level, with level `bonus`, `whitelist` or `noprocessing` and identity `envelope`, `author`, `list` or `network`; for NONE `none(<identity>:fail)`.
 
 `Trust.candidate`: False for trusted and authenticated sessions, without services, with `trust.enabled` off; else True when `grade` with evidence "everything passes" is above NONE for at least one mailbox (ruling P30; the level stays the lowest, so a message that only some recipients trust settles at NONE, with label `none(recipients)`, and may still protect its network); it then calls `start_lookups` and remembers the deadline (now plus `wait_budget` of `checks.dmarc.timeout_ms`). `settle`: `gather`, `grade`, `note_hit` for each entry used; when `protects` and `trust.protect_days > 0`, `state.set_hash(key, {"since": …}, days * 86400)` for `net_for(ctx)`. A failing state store is logged by type and is no error. `protected`: the key exists; always False while `trust.protect_days` is 0 or the state store fails. The address graded for the network is `ip_for(ctx)`.
@@ -593,6 +593,8 @@ Rules (§6):
 - Produces maillog `grey=listed` for a recipient that skipped greylisting through a list.
 
 Rules (§5.4): `nodelayip` skips greylisting always; `whitelistip`, `noprocessingip` and an envelope entry only with `trust.enabled`. An envelope entry (whitelist or noprocessing in effect for `current_rcpt`) also needs SPF `pass` with identity `mailfrom` for exactly the domain of the decoded envelope. The SPF and RWL waits run side by side within the existing bound `_rwl_wait_s`; without an envelope entry nothing waits for SPF. A vouched client skips `PenaltyBoxCheck` and `DroplistCheck` and collects no IP score, in the engine and in `Session._penalize`; `conn_limits` still applies.
+
+`assp-ng pb show IP` (§5.5) prints a line `protected` with `yes, 29d 4h left` or `no` (state key `trust:net:<net>`), `pb remove IP` deletes that key too; both in `asspng/cli/ops_cmd.py`, tests in `tests/unit/cli/test_ops_cmd.py`.
 
 - [ ] **Step 1: Failing tests**
   - greylist: each list type; SPF pass → `grey=listed` and accepted at once; SPF fail, SPF pending after the bound, SPF off (no lookup started) → 451; with no entry `lookups.get` is never called for SPF; RWL and SPF both 0.3 s slow → the check takes under 0.5 s of its 1 s.

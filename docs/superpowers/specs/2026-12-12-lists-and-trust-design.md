@@ -326,10 +326,16 @@ from there, which would not help a partner on a shared server; here the protecti
 - When a message reaches *whitelist* or *noprocessing* for at least one recipient through an
   authenticated envelope, author or list identity, its network is noted in the state store for 30
   days (`trust.protect_days`).
+- SPF must tie the sender to that network: the envelope has status pass and, when the trust comes
+  from the author, is in the author's domain. DKIM proves a message, not the server that delivers
+  it: one genuine signed message, sent again, would otherwise protect a spammer's own server.
 - Message checks add no IP score for a protected network, also for that same message, so spam from
   it is refused message by message but never blocks the whole server.
 - Abuse still counts: failed logins, address guessing, protocol errors and manual blocks work as
   today, and so do `blacklistip` and the Spamhaus DROP list.
+- `assp-ng pb show` tells whether a network is protected, and `pb remove` also ends the protection.
+- Known limit: a spammer to whom a user has written is on that user's whitelist and can protect an
+  own server this way. Its mail is still checked and refused message by message.
 
 ### 5.6 What the admin sees
 
