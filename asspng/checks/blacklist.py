@@ -3,7 +3,8 @@
 user refused.
 
 ``blacklist`` looks at the envelope sender at RCPT, for that recipient, before greylisting and
-without any authentication; the null sender is never matched. In the HEADER phase it looks at
+without any authentication; the null sender is never matched. The address as sent (BATV, SRS)
+counts only when the decoded address has no entry (ruling P33). In the HEADER phase it looks at
 the authors. ``blacklistip`` looks at the client on the port 25 listener only, so that a user in
 a listed range can still log in to send: a server-wide entry refuses at connect, unless a
 narrower ``whitelistip`` or ``noprocessingip`` entry touches the address; then, and for domain
@@ -23,7 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Sequence
 
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
-from asspng.checks.identity import envelope_identity
+from asspng.checks.identity import envelope_entry, envelope_identity
 from asspng.checks.message import MAX_AUTHOR_DOMAINS, authors, usable_domain
 from asspng.checks.relay import ip_for
 from asspng.config.model import ListenerKind
@@ -39,8 +40,9 @@ _LISTED_AT_CONNECT = "blacklistip"
 
 
 class BlacklistCheck:
-    """The envelope sender at RCPT, as sent and decoded (BATV, SRS; ruling P29), for the
-    current recipient; the authors in the HEADER phase, for all recipients."""
+    """The envelope sender at RCPT, for the current recipient: decoded (BATV, SRS) and, when
+    the decoded address has no entry, as sent (``envelope_entry``, rulings P29 and P33). The
+    authors in the HEADER phase, for all recipients."""
 
     name = "blacklist"
     phases = frozenset({Phase.RCPT, Phase.HEADER})
@@ -50,23 +52,23 @@ class BlacklistCheck:
         txn, lists = ctx.txn, _lists(ctx)
         if txn is None or lists is None:
             return NEUTRAL
-        now = ctx.clock()
+        index, now = lists.index, ctx.clock()
         if phase is Phase.RCPT:
             if txn.current_rcpt is None:
                 return NEUTRAL
             raw, decoded = envelope_identity(txn.mail_from)
-            senders, who, mailboxes = _distinct((decoded, raw)), "sender", [txn.current_rcpt]
-        else:
-            senders, who, mailboxes = _author_keys(authors(txn)), "author", txn.recipients
-        if not senders:
-            return NEUTRAL
 
-        def listed(mailbox: str) -> list[ListEntry]:
-            return [found for sender in senders
-                    if (found := lists.index.effective(sender, mailbox, now)) is not None
-                    and found.list is ListName.BLACKLIST]
+            def sender(mailbox: str) -> list[ListEntry]:
+                return _blacklisted([envelope_entry(index, decoded, raw, mailbox, now)])
 
-        return _decide(lists, [rcpt.key for rcpt in mailboxes], listed, who, R_BLACKLISTED)
+            return _decide(lists, [txn.current_rcpt.key], sender, "sender", R_BLACKLISTED)
+        found = _author_keys(authors(txn))
+
+        def author(mailbox: str) -> list[ListEntry]:
+            return _blacklisted([index.effective(address, mailbox, now) for address in found])
+
+        return _decide(lists, [rcpt.key for rcpt in txn.recipients], author, "author",
+                       R_BLACKLISTED)
 
 
 class BlacklistIpCheck:
@@ -132,13 +134,13 @@ def _decide(lists: Lists, mailboxes: Sequence[str],
                        reply=reply, score_only=not all(found), skip_ip_score=True)
 
 
+def _blacklisted(entries: Iterable[ListEntry | None]) -> list[ListEntry]:
+    return [entry for entry in entries if entry is not None and entry.list is ListName.BLACKLIST]
+
+
 def _kind(scope: str) -> str:
     """``user``, ``domain`` or ``server``: the scope without the mailbox or domain."""
     return scope.partition(":")[0]
-
-
-def _distinct(addresses: Iterable[str]) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(address for address in addresses if address))
 
 
 def _author_keys(addresses: Iterable[str]) -> tuple[str, ...]:
@@ -157,4 +159,4 @@ def _author_keys(addresses: Iterable[str]) -> tuple[str, ...]:
         name = usable_domain(domain)
         if name:
             keys.append(f"{local}@{name}")
-    return _distinct(keys)
+    return tuple(dict.fromkeys(keys))

@@ -154,6 +154,15 @@ ROWS = {
     "blacklisted forwarder": Row(  # ruling P29: the envelope as sent
         ["whitelist x@y.sk server", "blacklist @fwd.sk server"], proof(PASS, PASS),
         Level.NONE, "none(blacklist)", ids=SRS),
+    # ruling P33: an entry for the decoded address wins over the envelope as sent
+    "an exception for the original sender beats a listed forwarder": Row(
+        [f"whitelist partner@firma.sk {USER}", "blacklist @fwd.sk server"], proof(author=PASS),
+        Level.WHITELIST, "whitelist(author,user)",
+        ids=dataclasses.replace(SRS, author=PARTNER)),
+    "an exception for the original sender beats its BATV form": Row(
+        ["blacklist @firma.sk server", f"whitelist partner@firma.sk {USER}"], proof(PASS),
+        Level.WHITELIST, "whitelist(envelope,user)", True,
+        ids=Identities("partner@firma.sk", "prvs=1234=partner@firma.sk", "x@y.sk")),
     "a narrower entry beats the blacklist": Row(
         ["blacklist @firma.sk server", WHITE, f"whitelist bounce@firma.sk {USER}"],
         proof(PASS, PASS), Level.WHITELIST, "whitelist(author,user)", True),

@@ -31,6 +31,7 @@ from asspng.checks.identity import (
     Evidence,
     Identities,
     Status,
+    envelope_entry,
     gather,
     identities,
     start_lookups,
@@ -114,11 +115,12 @@ def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbo
     def in_effect(address: str) -> ListEntry | None:
         return index.effective(address, mailbox, now) if address else None
 
-    author, envelope = in_effect(ids.author), in_effect(ids.envelope)
-    # A listed forwarder counts, too, and never helps (ruling P29).
-    sent = envelope if ids.raw_envelope == ids.envelope else in_effect(ids.raw_envelope)
+    author = in_effect(ids.author)
+    # A listed forwarder counts and never helps, unless the original sender has an entry
+    # (rulings P29 and P33).
+    envelope = envelope_entry(index, ids.envelope, ids.raw_envelope, mailbox, now)
     if any(entry is not None and entry.list is ListName.BLACKLIST
-           for entry in (author, envelope, sent)):
+           for entry in (author, envelope)):
         return _BLACKLISTED
     posted = in_effect(ids.list)
     if posted is not None and (posted.auto or posted.pattern != ids.list):

@@ -27,7 +27,8 @@ from asspng.checks.message import (
     transaction_author_domains,
     usable_domain,
 )
-from asspng.lists.model import MAX_PATTERN
+from asspng.lists.index import ListIndex
+from asspng.lists.model import MAX_PATTERN, ListEntry, ListName
 from asspng.smtp.address import Address
 from asspng.smtp.headers import field_values, fields_named
 
@@ -118,6 +119,21 @@ def envelope_identity(sender: Address | None) -> tuple[str, str]:
     if sender is None:
         return "", ""
     return sender.key, _normalised(decode_sender(f"{sender.local}@{sender.domain}"))
+
+
+def envelope_entry(index: ListIndex, envelope: str, raw_envelope: str, mailbox: str,
+                   now: float) -> ListEntry | None:
+    """The list entry in effect for the envelope sender and one recipient (``mailbox``), from
+    its decoded and its sent form (``Identities``): the decoded address's entry; when that has
+    none, the entry of the address as sent if it is a blacklist entry (rulings P29 and P33). A
+    listed forwarder is thus refused, but a BATV or SRS form never defeats an entry for the
+    original sender (an exception for a mailbox included), and it never gives trust. The
+    blacklist check and the trust rule both read the envelope through this."""
+    found = index.effective(envelope, mailbox, now) if envelope else None
+    if found is not None or not raw_envelope or raw_envelope == envelope:
+        return found
+    sent = index.effective(raw_envelope, mailbox, now)
+    return sent if sent is not None and sent.list is ListName.BLACKLIST else None
 
 
 def _forwarded(raw_envelope: str) -> bool:

@@ -199,7 +199,7 @@ SRS = "SRS0=ab=cd=firma.sk=partner@fwd.sk"
 
 @pytest.mark.parametrize("listed", ["@fwd.sk", "partner@firma.sk", "@.firma.sk"])
 async def test_both_forms_of_the_envelope_hit(etc_dir: Path, listed: str) -> None:
-    """Ruling P29: a listed forwarder and a listed original sender both hit."""
+    """Rulings P29 and P33: a listed forwarder and a listed original sender both hit."""
     env = Env(etc_dir, f"blacklist {listed} server", sender=SRS)
     assert await env.rcpt(JANO) == refused("sender on the blacklist (server)")
 
@@ -209,12 +209,31 @@ async def test_a_batv_tagged_sender_is_its_address(etc_dir: Path) -> None:
     assert (await env.rcpt(JANO)).hit
 
 
-async def test_both_listed_forms_count_both_entries(etc_dir: Path) -> None:
+async def test_the_original_sender_s_entry_decides_alone(etc_dir: Path) -> None:
+    """Ruling P33: the form as sent counts only when the decoded address has no entry."""
     env = Env(etc_dir, "blacklist @fwd.sk server", f"blacklist partner@firma.sk user:{JANO}",
               sender=SRS)
     assert (await env.rcpt(JANO)).reason == "sender on the blacklist (user)"
-    assert env.hits() == {"blacklist @fwd.sk server": 1,
-                          f"blacklist partner@firma.sk user:{JANO}": 1}
+    assert env.hits() == {f"blacklist partner@firma.sk user:{JANO}": 1}
+
+
+EXCEPTION = f"whitelist partner@firma.sk user:{JANO}"
+
+
+@pytest.mark.parametrize("sender,listed", [
+    ("prvs=1234=partner@firma.sk", "blacklist @firma.sk server"),
+    ("SRS0=ab=cd=firma.sk=partner@fwd.example", "blacklist @fwd.example server"),
+], ids=["BATV", "SRS forwarder"])
+async def test_an_exception_for_the_original_sender_wins_over_the_form_as_sent(
+        etc_dir: Path, sender: str, listed: str) -> None:
+    """Ruling P33: a BATV or SRS form does not defeat a mailbox exception, and a user who
+    trusts the original sender is not overruled by a listed forwarder."""
+    env = Env(etc_dir, listed, EXCEPTION, sender=sender)
+    assert await env.rcpt(JANO) == NEUTRAL
+    assert await env.rcpt(EVA) == refused("sender on the blacklist (server)")
+    assert env.hits() == {listed: 1}
+    env = Env(etc_dir, listed, sender=sender)  # nobody has an entry for the original sender
+    assert await env.rcpt(JANO) == refused("sender on the blacklist (server)")
 
 
 async def test_whitelist_and_other_lists_never_hit(etc_dir: Path) -> None:
