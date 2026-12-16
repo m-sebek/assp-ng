@@ -29,8 +29,9 @@ TABLE = [
     (Row.TECHNICAL, ("ptr", "helo_format", "sender_domain", "early_talker", "droplist"),
      (C, C, C, T, T)),
     (Row.AUTHENTICATION, ("spf", "dkim", "dmarc", "local_spoof"), (C, C, C, C, T)),
-    (Row.PROTECTED, ("helo_forged", "spamtrap", "mail_loop", "conn_limits", "session_limits",
-                     "auth_limits", "user_rate", "penalty_box"), (C, C, C, C, C)),
+    (Row.PROTECTED, ("helo_forged", "spamtrap", "mail_loop", "blacklist", "blacklistip",
+                     "conn_limits", "session_limits", "auth_limits", "user_rate", "penalty_box"),
+     (C, C, C, C, C)),
 ]
 
 

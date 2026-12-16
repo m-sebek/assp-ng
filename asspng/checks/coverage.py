@@ -55,6 +55,8 @@ CHECK_ROWS: Mapping[str, Row] = {
     "helo_forged": Row.PROTECTED,
     "spamtrap": Row.PROTECTED,
     "mail_loop": Row.PROTECTED,
+    "blacklist": Row.PROTECTED,
+    "blacklistip": Row.PROTECTED,
     "conn_limits": Row.PROTECTED,
     "session_limits": Row.PROTECTED,
     "auth_limits": Row.PROTECTED,

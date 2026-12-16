@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from asspng.checks.authchecks import DkimCheck, DmarcCheck, SpfCheck
 from asspng.checks.base import Check
+from asspng.checks.blacklist import BlacklistCheck, BlacklistIpCheck
 from asspng.checks.connection import EarlyTalkerCheck, TlsBonusCheck
 from asspng.checks.content import MailLoopCheck, SameSubjectCheck
 from asspng.checks.dnsbl import DnsblCheck, RwlCheck
@@ -32,11 +33,13 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
     """The checks in engine order; ``services`` are what the checks of subproject 2a share.
 
     The penalty box comes first: a blocked network gets 421 Try again later (spec 5.5), and
-    its refused connections neither use the rate counter nor add score.
+    its refused connections neither use the rate counter nor add score. The blacklist refuses a
+    sender before greylisting (lists design, spec 6).
     """
     return [PenaltyBoxCheck(box), ConnLimitsCheck(), SessionLimitsCheck(), AuthLimitsCheck(),
-            UserRateCheck(), DroplistCheck(), EarlyTalkerCheck(), HeloForgedCheck(),
-            SpamtrapCheck(), GreylistCheck(), MailLoopCheck(), HeloFormatCheck(),
+            UserRateCheck(), DroplistCheck(), BlacklistIpCheck(), EarlyTalkerCheck(),
+            HeloForgedCheck(), SpamtrapCheck(), BlacklistCheck(), GreylistCheck(),
+            MailLoopCheck(), HeloFormatCheck(),
             TlsBonusCheck(), RegexHeaderCheck(),
             PtrCheck(), SenderDomainCheck(), SpfCheck(), DkimCheck(), DmarcCheck(),
             LocalSpoofCheck(), DnsblCheck(), RwlCheck(), SameSubjectCheck(),
