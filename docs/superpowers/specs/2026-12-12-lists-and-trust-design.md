@@ -354,7 +354,9 @@ got no help; `trust=none(recipients)` means that another recipient does not trus
 ## 6. Blacklists
 
 - **`blacklist`, envelope:** checked at `RCPT TO` before greylisting, without any authentication;
-  `554 5.7.1` refuses that recipient only. The null sender is never matched.
+  `554 5.7.1` refuses that recipient only. The null sender is never matched. The decoded address
+  (BATV, SRS) decides; the address as sent counts only when the decoded one has no entry for that
+  recipient, so a listed forwarder is refused but a mailbox exception for its original sender wins.
 - **`blacklist`, author:** checked in the HEADER phase. It rejects when the entry covers every
   recipient of the transaction, otherwise it adds `checks.blacklist.msg_score` (20; my call), so
   one user's blacklist cannot reject another user's copy.

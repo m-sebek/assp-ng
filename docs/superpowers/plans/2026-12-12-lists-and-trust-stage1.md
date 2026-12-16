@@ -38,7 +38,7 @@
 - **BODY needs no recording:** the level is already known, so results are covered as they arrive.
 - **The bonus is recomputed** at the end of HEADER and of BODY (remove, compute, add), so it is never spent before the points it should offset exist. The message carries it once.
 - **Trust evaluates DMARC itself** for all author domains, over the transaction's cached lookups and without `l=` signatures. It therefore works whatever `checks.dmarc.mode` says.
-- **Blacklist matches the envelope address as sent and as decoded** (BATV, SRS), so a listed forwarder and a listed original sender both hit.
+- **Blacklist matches the envelope address as sent and as decoded** (BATV, SRS), so a listed forwarder and a listed original sender both hit; the address as sent counts only when the decoded one has no entry in effect for the recipient (ruling P33).
 - **Automatic renewals are coalesced:** an entry is written again only when its expiry moves by a day or more.
 - **The scope name of an automatic entry** is the envelope sender (`Address.key`). Mail to an alias of that mailbox does not match a `user:` entry; the documentation says so.
 
