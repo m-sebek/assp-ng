@@ -4,12 +4,14 @@ user refused.
 
 ``blacklist`` looks at the envelope sender at RCPT, for that recipient, before greylisting and
 without any authentication; the null sender is never matched. The address as sent (BATV, SRS)
-counts only when the decoded address has no entry (ruling P33). In the HEADER phase it looks at
-the authors. ``blacklistip`` looks at the client on the port 25 listener only, so that a user in
-a listed range can still log in to send: a server-wide entry refuses at connect, unless a
-narrower ``whitelistip`` or ``noprocessingip`` entry touches the address; then, and for domain
-and mailbox entries, RCPT decides for each recipient. In a relay session the originating
-address is looked at in the HEADER phase instead, like an author.
+counts only when the decoded address has no manual entry (rulings P33 and P34). In the HEADER
+phase it looks at the authors. ``blacklistip`` looks at the client on the port 25 listener only,
+so that a user in a listed range can still log in to send: a server-wide entry refuses at
+connect, unless a narrower ``whitelistip`` or ``noprocessingip`` entry touches the address.
+RCPT decides for each recipient by itself (ruling P35): a refusal at connect has ended the
+session, and a hit there that only monitored, scored or was noted does not decide for a
+recipient whose own policy blocks. In a relay session the originating address is looked at in
+the HEADER phase instead, like an author.
 
 In the HEADER phase a hit refuses the message only when every recipient has an entry in effect
 for it (for one of the authors); otherwise it only scores, so that one user's blacklist cannot
@@ -34,15 +36,12 @@ from asspng.smtp.replies import Reply
 
 R_BLACKLISTED = Reply.of(554, "5.7.1 Sender rejected by policy")
 R_BLACKLISTED_IP = Reply.of(554, "5.7.1 Access denied")
-# Session flag: CONNECT found the client on the server-wide blacklistip. Its result counts for
-# every transaction of the session (ruling R62), so RCPT does not count the client again.
-_LISTED_AT_CONNECT = "blacklistip"
 
 
 class BlacklistCheck:
     """The envelope sender at RCPT, for the current recipient: decoded (BATV, SRS) and, when
-    the decoded address has no entry, as sent (``envelope_entry``, rulings P29 and P33). The
-    authors in the HEADER phase, for all recipients."""
+    the decoded address has no manual entry, as sent (``envelope_entry``, rulings P29, P33 and
+    P34). The authors in the HEADER phase, for all recipients."""
 
     name = "blacklist"
     phases = frozenset({Phase.RCPT, Phase.HEADER})
@@ -100,13 +99,8 @@ class BlacklistIpCheck:
         if phase is Phase.CONNECT:
             if index.has_narrower_ip(ip, now):
                 return NEUTRAL
-            result = _decide(lists, [""], listed, "client", R_BLACKLISTED_IP)
-            if result.hit:
-                session.flags.add(_LISTED_AT_CONNECT)
-            return result
+            return _decide(lists, [""], listed, "client", R_BLACKLISTED_IP)
         if phase is not Phase.RCPT or txn is None or txn.current_rcpt is None:
-            return NEUTRAL
-        if _LISTED_AT_CONNECT in session.flags:
             return NEUTRAL
         return _decide(lists, [txn.current_rcpt.key], listed, "client", R_BLACKLISTED_IP)
 

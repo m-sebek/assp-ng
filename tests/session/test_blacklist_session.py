@@ -14,7 +14,14 @@ from asspng.lists.model import ListEntry, ListName
 from asspng.log.maillog import MaillogRecord
 from asspng.smtp.replies import Reply
 from asspng.tls.store import CertificateStore
-from tests.session.conftest import PUBLIC_NET, PUBLIC_PEER, FakeBackend, Proxy, StartProxy
+from tests.session.conftest import (
+    PUBLIC_NET,
+    PUBLIC_PEER,
+    FakeBackend,
+    Proxy,
+    StartProxy,
+    tap_spy,
+)
 from tests.session.test_relay_session import ORIGIN_NET, RELAYED
 from tests.session.test_session_envelope import OK_235, SUBMISSIONS, USER, AuthBackend, plain
 
@@ -158,6 +165,35 @@ async def test_a_listed_client_is_refused_at_connect(proxy_with: StartProxy) -> 
     await nothing_scored(proxy)
 
 
+async def test_a_domain_in_block_mode_refuses_a_client_the_server_only_monitors(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    """Ruling P35: the connect only monitors (the default policy), RCPT refuses for the domain
+    whose own policy blocks. With the default policy in block mode the connect is refused."""
+    (etc_dir / "domain.d").mkdir()
+    (etc_dir / "domain.d" / "example.com.toml").write_text(
+        'checks.blacklistip.mode = "block"\n', encoding="utf-8")
+    proxy = await start(proxy_with, "blacklistip 1.2.3.0/24 server",
+                        layer={"checks.blacklistip.mode": "monitor"})
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        assert (await c.send("EHLO mail.sender.example")).code == 250
+        assert await c.send("MAIL FROM:<y@good.example>") == OK
+        assert await c.send(f"RCPT TO:<{JANO}>") == R_BLACKLISTED_IP
+        assert await c.send(f"RCPT TO:<{BOB}>") == OK
+        assert (await c.send("DATA")).code == 354
+        await c.send_raw(message("y@good.example") + b".\r\n")
+        assert await c.reply() == QUEUED
+    await proxy.wait_sessions()
+    [record] = proxy.maillog
+    assert (record.rcpts, record.result) == ([BOB], "accepted")
+    await nothing_scored(proxy)
+
+    proxy = await start(proxy_with, "blacklistip 1.2.3.0/24 server")
+    async with proxy.dialog() as c:
+        assert await c.reply() == R_BLACKLISTED_IP
+    await proxy.wait_sessions()
+
+
 async def test_a_domain_exception_admits_the_client_for_its_recipients(
         proxy_with: StartProxy) -> None:
     proxy = await start(proxy_with, "blacklistip 1.2.3.0/24 server",
@@ -204,6 +240,7 @@ async def test_a_listed_network_behind_a_relay_is_refused_after_data(
     # The relay's own network is listed too: only the origin counts in a relay session.
     proxy = await start(proxy_with, "blacklistip 8.8.4.0/24 server",
                         "blacklistip 1.2.3.0/24 server")
+    taps = tap_spy(proxy)
     async with proxy.dialog() as c:
         await c.expect_banner()
         assert (await c.send("EHLO backup.example.com")).code == 250
@@ -213,7 +250,6 @@ async def test_a_listed_network_behind_a_relay_is_refused_after_data(
         await c.send_raw(RELAYED + b".\r\n")
         assert await c.reply() == R_BLACKLISTED_IP
     await proxy.wait_sessions()
-    [session] = proxy.sessions
-    assert session._info.relay
+    assert "SES origin ip=8.8.4.4" in taps  # a relay session: its origin was read
     assert delivered(proxy) == [] and proxy.maillog[-1].result == "rejected"
     await nothing_scored(proxy, PUBLIC_NET, ORIGIN_NET)

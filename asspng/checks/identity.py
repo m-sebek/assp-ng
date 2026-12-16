@@ -124,16 +124,17 @@ def envelope_identity(sender: Address | None) -> tuple[str, str]:
 def envelope_entry(index: ListIndex, envelope: str, raw_envelope: str, mailbox: str,
                    now: float) -> ListEntry | None:
     """The list entry in effect for the envelope sender and one recipient (``mailbox``), from
-    its decoded and its sent form (``Identities``): the decoded address's entry; when that has
-    none, the entry of the address as sent if it is a blacklist entry (rulings P29 and P33). A
-    listed forwarder is thus refused, but a BATV or SRS form never defeats an entry for the
-    original sender (an exception for a mailbox included), and it never gives trust. The
-    blacklist check and the trust rule both read the envelope through this."""
+    its decoded and its sent form (``Identities``): the decoded address's entry, unless that is
+    none or an automatic one and the address as sent has a blacklist entry (rulings P29, P33
+    and P34). A listed forwarder is thus refused, but a BATV or SRS form never defeats a manual
+    entry for the original sender (an exception for a mailbox included); an automatic entry
+    ranks below every manual one (spec 3.3). The form as sent never gives trust. The blacklist
+    check and the trust rule both read the envelope through this."""
     found = index.effective(envelope, mailbox, now) if envelope else None
-    if found is not None or not raw_envelope or raw_envelope == envelope:
+    if (found is not None and not found.auto) or not raw_envelope or raw_envelope == envelope:
         return found
     sent = index.effective(raw_envelope, mailbox, now)
-    return sent if sent is not None and sent.list is ListName.BLACKLIST else None
+    return sent if sent is not None and sent.list is ListName.BLACKLIST else found
 
 
 def _forwarded(raw_envelope: str) -> bool:

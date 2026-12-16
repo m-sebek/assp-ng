@@ -159,6 +159,10 @@ ROWS = {
         [f"whitelist partner@firma.sk {USER}", "blacklist @fwd.sk server"], proof(author=PASS),
         Level.WHITELIST, "whitelist(author,user)",
         ids=dataclasses.replace(SRS, author=PARTNER)),
+    "an automatic entry of the original sender does not beat a listed forwarder": Row(  # P34
+        [entry(f"whitelist partner@firma.sk {USER}", auto=True, expires_at=NOW + 1),
+         "blacklist @fwd.sk server"], proof(author=PASS), Level.NONE, "none(blacklist)",
+        ids=dataclasses.replace(SRS, author=PARTNER)),
     "an exception for the original sender beats its BATV form": Row(
         ["blacklist @firma.sk server", f"whitelist partner@firma.sk {USER}"], proof(PASS),
         Level.WHITELIST, "whitelist(envelope,user)", True,

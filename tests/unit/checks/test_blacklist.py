@@ -236,6 +236,19 @@ async def test_an_exception_for_the_original_sender_wins_over_the_form_as_sent(
     assert await env.rcpt(JANO) == refused("sender on the blacklist (server)")
 
 
+async def test_an_automatic_entry_of_the_original_sender_does_not_beat_the_forwarder(
+        etc_dir: Path) -> None:
+    """Ruling P34: only a manual entry of the decoded address sets aside a blacklist entry of
+    the address as sent (spec 3.3: automatic entries rank below manual ones)."""
+    sender = "SRS0=ab=cd=firma.sk=partner@fwd.example"
+    env = Env(etc_dir, "blacklist @fwd.example server", "auto whitelist partner@firma.sk server",
+              sender=sender)
+    assert await env.rcpt(JANO) == refused("sender on the blacklist (server)")
+    assert env.hits() == {"blacklist @fwd.example server": 1}
+    env = Env(etc_dir, "blacklist @fwd.example server", f"auto {EXCEPTION}", sender=sender)
+    assert (await env.rcpt(JANO)).hit
+
+
 async def test_whitelist_and_other_lists_never_hit(etc_dir: Path) -> None:
     env = Env(etc_dir, f"whitelist {SPAM} server", f"redlist {SPAM} server",
               f"noprocessing @spam.example user:{EVA}", f"blacklistip {IP}/32 domain:x.sk")
@@ -336,13 +349,15 @@ async def test_a_listed_client_is_refused_at_connect(etc_dir: Path) -> None:
     assert await check.run(env.connect, Phase.CONNECT) == refused(
         "client on the blacklistip (server)", R_BLACKLISTED_IP)
     assert env.hits() == {"blacklistip 8.8.0.0/16 server": 1}
-    # decided once for the session: RCPT does not count it again
-    assert await env.rcpt(JANO, check) == NEUTRAL
+    # Ruling P35: RCPT decides by itself, whatever CONNECT found (a refusal ends the session)
+    assert await env.rcpt(JANO, check) == refused(
+        "client on the blacklistip (server)", R_BLACKLISTED_IP)
     assert await env.header(check=check) == NEUTRAL
-    assert env.hits() == {}
+    assert env.hits() == {"blacklistip 8.8.0.0/16 server": 1}
 
 
-async def test_connect_and_rcpt_count_once_through_the_engine(etc_dir: Path) -> None:
+async def test_connect_and_rcpt_decide_each_through_the_engine(etc_dir: Path) -> None:
+    """Ruling P35: in score mode the session and each recipient's decision score."""
     env = Env(etc_dir, LISTED, policy={"checks.blacklistip.mode": "score"})
     scores: Scores = []
     engine = CheckEngine([BlacklistIpCheck()], sink(scores), lambda n, x: None)
@@ -350,8 +365,8 @@ async def test_connect_and_rcpt_count_once_through_the_engine(etc_dir: Path) -> 
     assert env.session.reasons == [("blacklistip: client on the blacklistip (server)", 20)]
     env.txn.current_rcpt = box(JANO)
     assert (await engine.run_phase(Phase.RCPT, env.ctx)).outcome is Outcome.CONTINUE
-    assert (env.txn.score, env.txn.reasons) == (0, [])
-    assert env.hits() == {LISTED: 1} and scores == []
+    assert env.txn.reasons == [("blacklistip: client on the blacklistip (server)", 20)]
+    assert env.hits() == {LISTED: 2} and scores == []
 
 
 @pytest.mark.parametrize("entries", [
@@ -401,6 +416,17 @@ async def test_only_the_port_25_listener(etc_dir: Path, kind: ListenerKind) -> N
     check = BlacklistIpCheck()
     assert await check.run(env.connect, Phase.CONNECT) == NEUTRAL
     assert await env.rcpt(JANO, check) == NEUTRAL
+
+
+@pytest.mark.parametrize("kind", [ListenerKind.SUBMISSION, ListenerKind.SUBMISSIONS])
+async def test_a_relay_session_on_another_listener_is_not_looked_at(
+        etc_dir: Path, kind: ListenerKind) -> None:
+    env = Env(etc_dir, f"blacklistip {ORIGIN}/32 server")
+    env.session.relay = True
+    env.session.listener = dataclasses.replace(env.session.listener, kind=kind)
+    env.txn.origin_ip = parse_ip(ORIGIN)
+    assert await env.header(check=BlacklistIpCheck()) == NEUTRAL
+    assert env.hits() == {}
 
 
 async def test_a_relay_session_is_looked_at_for_its_origin(etc_dir: Path) -> None:

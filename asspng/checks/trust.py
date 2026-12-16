@@ -116,8 +116,8 @@ def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbo
         return index.effective(address, mailbox, now) if address else None
 
     author = in_effect(ids.author)
-    # A listed forwarder counts and never helps, unless the original sender has an entry
-    # (rulings P29 and P33).
+    # A listed forwarder counts and never helps, unless the original sender has a manual entry
+    # (rulings P29, P33 and P34).
     envelope = envelope_entry(index, ids.envelope, ids.raw_envelope, mailbox, now)
     if any(entry is not None and entry.list is ListName.BLACKLIST
            for entry in (author, envelope)):
