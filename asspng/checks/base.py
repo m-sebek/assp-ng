@@ -131,8 +131,8 @@ class TrustOutcome:
 
     level: TrustLevel = TrustLevel.NONE
     label: str = ""  # maillog: "whitelist(author,user)", "none(author:fail)"; no address
-    # Spec 5.5: protect this message's network from now on. Also at level NONE, when only some
-    # recipients trust the sender (ruling P30).
+    # Spec 5.5: protect this message's network from now on, because SPF ties a trusted sender to
+    # it (ruling P31). Also at level NONE, when only some recipients trust him (ruling P30).
     protects: bool = False
     entries: tuple[ListEntry, ...] = ()  # the entries used, for the hit counters
 

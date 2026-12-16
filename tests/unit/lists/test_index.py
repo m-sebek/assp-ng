@@ -258,6 +258,61 @@ def test_a_dropped_parent_pattern_is_no_longer_probed():
     assert lookups(index, LONG_NAME) == before
 
 
+class Sizes(list):
+    """Counts how often the suffix lengths are gone through."""
+    rounds = 0
+
+    def __iter__(self):
+        self.rounds += 1
+        return super().__iter__()
+
+
+def test_the_patterns_of_an_address_are_computed_once():
+    """One message asks for up to four addresses and a hundred mailboxes, in turn."""
+    index = ListIndex([E("whitelist", f"@.{'a' * n}.sk", "server") for n in range(1, 60)])
+    index._suffixes.ordered = sizes = Sizes(index._suffixes.ordered)
+    senders = ["a@x.sk", "b@x.sk", "a@aa.sk", LONG_NAME]
+    for n in range(100):
+        for sender in senders:
+            found = index.effective(sender, f"u{n}@example.sk", NOW)
+            assert (found is not None) is (sender == "a@aa.sk")
+    assert sizes.rounds == len(senders)
+
+
+def test_only_parent_patterns_that_exist_are_looked_up():
+    """A long name has a parent of nearly every stored length, but no entry has that parent."""
+    index = ListIndex([E("whitelist", "@." + "b" + ".a" * n, "server") for n in range(1, 120)])
+    counts = lookups(index, LONG_NAME)
+    assert set(counts.values()) == {6}  # the address and its domain in three lists, per scope
+    parent = E("whitelist", "@.a.a", "server")
+    index.put(parent)
+    assert index.effective(LONG_NAME, J, NOW) == parent
+
+
+def test_few_addresses_are_remembered():
+    index = ListIndex([E("whitelist", "@.sk.example", "server")])
+    for n in range(1000):
+        index.effective(f"u{n}@sk.example", J, NOW)
+    assert len(index._patterns) <= 16
+
+
+def test_remembered_patterns_follow_every_put_and_drop():
+    address = "a@x.firma.sk"
+    wide, narrow = (E("whitelist", p, "server") for p in ("@.firma.sk", "@.x.firma.sk"))
+    other = E("blacklist", "@.y.firma.sk", "server")  # as long as the narrow one
+    twin = E("noprocessing", "@.firma.sk", "server")  # the pattern of the wide one
+    index = ListIndex()
+    assert index.effective(address, J, NOW) is None
+    for step, entry, expected in (
+            (index.put, wide, wide), (index.put, narrow, narrow), (index.put, other, narrow),
+            (index.drop, narrow, wide), (index.put, narrow, narrow), (index.drop, other, narrow),
+            (index.drop, narrow, wide), (index.put, twin, twin), (index.put, wide, twin),
+            (index.drop, twin, wide), (index.drop, wide, None)):
+        step(entry if step == index.put else entry.key)
+        assert index.effective(address, J, NOW) == expected
+    assert (index._suffixes.ordered, index._parents) == ([], {})  # nothing is left behind
+
+
 # --- comparison with a slow implementation written from section 3.3 of the spec ----------
 
 ADDRESS_LISTS = ("blacklist", "noprocessing", "whitelist")      # rule 3, in this order
@@ -373,6 +428,7 @@ def test_put_and_drop_equal_a_rebuild(steps):
         else:
             index.drop(entry.key)
             expected.pop(entry.key, None)
+        all_lookups(index)  # what they remember must not outlive the next step
     assert {e.key: e for e in index.entries()} == expected and len(index) == len(expected)
     assert len(index.entries()) == len(expected)
     assert all(index.get(key) == entry for key, entry in expected.items())

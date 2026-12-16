@@ -27,6 +27,7 @@ from asspng.checks.base import (
 )
 from asspng.checks.coverage import Level
 from asspng.checks.identity import (
+    NOTHING_PROVED,
     Evidence,
     Identities,
     Status,
@@ -68,8 +69,8 @@ def grade(index: ListIndex, ids: Identities, ip: IPAddress | None, mailboxes: Se
           evidence: Evidence, now: float) -> TrustOutcome:
     """The trust of a message from ``ids`` and the address ``ip`` (None: unknown) to
     ``mailboxes``: the lowest level that one of them gives it, with the label of the first
-    such mailbox. One mailbox that trusts a proved sender is enough for ``protects``, also when
-    the level is NONE (ruling P30).
+    such mailbox. One mailbox that trusts a sender proved by SPF is enough for ``protects``, also
+    when the level is NONE (rulings P30 and P31).
 
     The label of level NONE gives the reason. When several apply, what no evidence could change
     comes first, whatever the order of the mailboxes: ``none(blacklist)`` (a mailbox has a
@@ -90,6 +91,22 @@ def grade(index: ListIndex, ids: Identities, ip: IPAddress | None, mailboxes: Se
     # each entry once, in the order of the mailboxes
     used = dict.fromkeys(entry for outcome in graded for entry in outcome.entries)
     return replace(lowest, protects=protects, entries=tuple(used))
+
+
+def outlook(index: ListIndex, ids: Identities, ip: IPAddress | None, mailboxes: Sequence[str],
+            now: float) -> tuple[bool, bool]:
+    """What can be said before the evidence is known: whether a mailbox could trust the message
+    at all (ruling P30), and whether the evidence can still change the message's level or its
+    protection. Both only rise with the evidence, so they are certain when they are the same
+    with everything and with nothing proved. (The label may then name the network where a proved
+    author would have given the same level.)"""
+    proved = Evidence(Status.PASS, Status.PASS, list=bool(ids.list), dmarc_failed=False)
+    best = [grade(index, ids, ip, [mailbox], proved, now) for mailbox in mailboxes]
+    if all(outcome.level is Level.NONE for outcome in best):
+        return False, False
+    worst = grade(index, ids, ip, mailboxes, NOTHING_PROVED, now)
+    return True, ((min(outcome.level for outcome in best),
+                   any(outcome.protects for outcome in best)) != (worst.level, worst.protects))
 
 
 def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbox: str,
@@ -124,10 +141,15 @@ def _for_mailbox(index: ListIndex, ids: Identities, ip: IPAddress | None, mailbo
     if best.level is Level.NONE:
         return TrustOutcome(label=f"none({best.identity}:fail)")
     scope = best.entry.scope.partition(":")[0]
+    # Only SPF ties a sender to the network that delivers the message (ruling P31). DKIM does
+    # not: anyone who holds a genuine signed message can send it again from a server of his own.
+    tied = {"envelope", "list"}
+    if ids.author.rpartition("@")[2] == ids.envelope.rpartition("@")[2]:
+        tied.add("author")
     return TrustOutcome(
         best.level, f"{_LEVEL_NAMES[best.level]}({best.identity},{scope})",
-        protects=any(match.level >= Level.WHITELIST and match.identity != "network"
-                     for match in matches),
+        protects=evidence.envelope is Status.PASS and any(
+            match.level >= Level.WHITELIST and match.identity in tied for match in matches),
         entries=(best.entry,))
 
 
@@ -142,7 +164,6 @@ def _given(entry: ListEntry, status: Status) -> Level:
 STATE_WAIT_S = 1.0  # for one operation of the state store
 _PROTECTED = "trust:net:"
 _DAY_S = 86400
-_UNPROVED = Evidence(Status.FAIL, Status.FAIL, list=False, dmarc_failed=True)
 
 
 class Trust:
@@ -158,15 +179,12 @@ class Trust:
         if session.trusted or session.auth_user or not ctx.setting("trust.enabled"):
             return False
         ids = identities(txn)
-        proved = Evidence(Status.PASS, Status.PASS, list=bool(ids.list), dmarc_failed=False)
-        index, ip, now = services.lists.index, ip_for(ctx), ctx.clock()
-        best = [grade(index, ids, ip, [mailbox], proved, now) for mailbox in _mailboxes(txn)]
-        if all(outcome.level is Level.NONE for outcome in best):
+        possible, undecided = outlook(services.lists.index, ids, ip_for(ctx), _mailboxes(txn),
+                                      ctx.clock())
+        if not possible:
             return False
-        # A network needs no proof, and a proved address always protects. So when nothing
-        # protects even now, no evidence can change the level or the protection.
         deadline = None
-        if any(outcome.protects for outcome in best):
+        if undecided:
             budget_s = wait_budget(check_budget(ctx, "dmarc"))
             deadline = asyncio.get_running_loop().time() + budget_s
             start_lookups(ctx, ids)
@@ -177,7 +195,7 @@ class Trust:
         txn, services = ctx.txn, ctx.services
         assert txn is not None and services is not None and txn.trust_waits is not None
         ids, deadline = txn.trust_waits
-        evidence = _UNPROVED if deadline is None else await gather(ctx, ids, deadline)
+        evidence = NOTHING_PROVED if deadline is None else await gather(ctx, ids, deadline)
         outcome = grade(services.lists.index, ids, ip_for(ctx), _mailboxes(txn), evidence,
                         ctx.clock())
         for entry in outcome.entries:
@@ -189,9 +207,8 @@ class Trust:
             return replace(outcome, protects=False)
         net = net_for(ctx)  # "" for relayed mail of unknown origin
         if net:
-            # If this fails the message still protects itself: it is trusted all the same.
-            await _ask_state(ctx, ctx.state.set_hash(
-                _PROTECTED + net, {"since": repr(ctx.clock())}, days * _DAY_S))
+            # If this fails the message still protects itself: its sender is proved all the same.
+            await _ask_state(ctx, _protect(ctx, net, days))
         return outcome
 
     async def protected(self, ctx: CheckContext, net: str) -> bool:
@@ -202,6 +219,13 @@ class Trust:
 
 def _mailboxes(txn: TransactionInfo) -> list[str]:
     return [rcpt.key for rcpt in txn.recipients]
+
+
+async def _protect(ctx: CheckContext, net: str, days: int) -> None:
+    """Note ``net`` in the state store, with the time of this message, the last trusted one."""
+    await ctx.state.set_hash(_PROTECTED + net, {"last": repr(ctx.clock())}, days * _DAY_S)
+    _log.info("s=%s trust: network %s is protected for %d days", ctx.session.session_id, net,
+              days)
 
 
 def _protect_days(ctx: CheckContext) -> int:

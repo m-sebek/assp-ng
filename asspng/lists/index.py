@@ -20,6 +20,7 @@ _ADDRESS_LISTS = (ListName.BLACKLIST, ListName.NOPROCESSING, ListName.WHITELIST)
 _NETWORK_LISTS = (ListName.BLACKLISTIP, ListName.NOPROCESSINGIP, ListName.WHITELISTIP)
 _TRUSTED_NETWORKS = (ListName.NOPROCESSINGIP, ListName.WHITELISTIP)
 
+_REMEMBERED = 16  # addresses; a message names at most four
 _Network = tuple[int, int, int]  # IP version, prefix length, the network's leading bits
 
 
@@ -52,7 +53,9 @@ class ListIndex:
 
     def __init__(self, entries: Iterable[ListEntry] = ()) -> None:
         self._entries: dict[EntryKey, ListEntry] = {}
-        self._suffixes = _Sizes()  # lengths of the domains of "@.domain" patterns
+        self._parents: Counter[str] = Counter()  # the entries of each "@.domain" pattern
+        self._suffixes = _Sizes()  # lengths of the domains of these patterns
+        self._patterns: dict[str, list[str]] = {}  # of the addresses asked for last
         self._networks: dict[_Network, dict[tuple[ListName, str], ListEntry]] = {}
         self._prefixes = {4: _Sizes(), 6: _Sizes()}
         for entry in entries:
@@ -79,7 +82,10 @@ class ListIndex:
                 self._prefixes[network[0]].add(network[1])
             self._networks[network][entry.list, entry.scope] = entry
         elif entry.pattern.startswith("@."):
-            self._suffixes.add(len(entry.pattern) - 2)
+            self._parents[entry.pattern] += 1
+            if self._parents[entry.pattern] == 1:
+                self._suffixes.add(len(entry.pattern) - 2)
+                self._patterns.clear()
 
     def drop(self, key: EntryKey) -> None:
         """Remove an entry; an unknown key is ignored."""
@@ -93,7 +99,11 @@ class ListIndex:
                 del self._networks[network]
                 self._prefixes[network[0]].remove(network[1])
         elif pattern.startswith("@."):
-            self._suffixes.remove(len(pattern) - 2)
+            self._parents[pattern] -= 1
+            if not self._parents[pattern]:
+                del self._parents[pattern]
+                self._suffixes.remove(len(pattern) - 2)
+                self._patterns.clear()
 
     def effective(self, address: str, mailbox: str, now: float) -> ListEntry | None:
         """The blacklist, noprocessing or whitelist entry in effect for a sender (spec 3.3).
@@ -138,15 +148,25 @@ class ListIndex:
                       now)
 
     def _covering(self, address: str) -> list[str]:
-        """The patterns that cover an address, most specific first, without the parent
-        domains of a length that no entry has: a name with 126 labels costs no more than
-        a short one."""
+        """The patterns that cover an address, most specific first, of the parent domains only
+        those that some entry has, and only those of a stored length are tried: a name with 126
+        labels costs no more than a short one. The patterns are remembered until the stored
+        parent domains change, because a message asks for the same few addresses for each of
+        its recipients."""
+        known = self._patterns.get(address)
+        if known is not None:
+            return known
         domain = address[address.rfind("@") + 1:]
         patterns = [address, f"@{domain}"]
         for size in self._suffixes.ordered:
             start = len(domain) - size
             if start == 0 or (start > 0 and domain[start - 1] == "."):
-                patterns.append(f"@.{domain[start:]}")
+                parent = f"@.{domain[start:]}"
+                if parent in self._parents:
+                    patterns.append(parent)
+        if len(self._patterns) >= _REMEMBERED:
+            self._patterns.clear()
+        self._patterns[address] = patterns
         return patterns
 
     def _containing(self, ip: IPAddress) -> list[dict[tuple[ListName, str], ListEntry]]:

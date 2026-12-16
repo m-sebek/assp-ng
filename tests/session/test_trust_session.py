@@ -441,6 +441,33 @@ async def test_one_trusting_recipient_protects_the_network(
     assert proxy.check_errors == []
 
 
+@pytest.mark.parametrize("sender, rcpts, trust, protected", [
+    (PARTNER, [JANO], TRUSTED, True),
+    ("bounce@firma.sk", [JANO], TRUSTED, True),
+    ("x@evil.sk", [JANO], TRUSTED, False),
+    ("x@evil.sk", [JANO, "bob@example.com"], "none(recipients)", False),
+    ("bounce@esp.sk", [JANO], TRUSTED, False),
+    (SRS + "fwd.sk", [JANO], TRUSTED, False),
+], ids=["the partner", "his bounce address", "a replay", "a replay that nobody receives",
+        "SPF of another domain", "SPF of a forwarder"])
+async def test_only_spf_lets_a_sender_protect_the_network(
+        proxy_with: StartProxy, sender: str, rcpts: list[str], trust: str,
+        protected: bool) -> None:
+    """Ruling P31. Anyone who holds one genuine signed message can send it again: DKIM proves
+    the message, not the server that delivers it."""
+    proxy = await start(proxy_with, WHITE)
+    reply, record = await send(proxy, sender, signed(mail(PARTNER)), rcpts)
+    assert (reply, shown(record)["trust"]) == (QUEUED if trust == TRUSTED else REJECTED, trust)
+    assert record.extra["dkim"] == "pass(firma.sk)"
+    assert await proxy.deps.state.keys("trust:*") == (
+        [f"trust:net:{PUBLIC_NET}"] if protected else [])
+    if reply == QUEUED:  # the refused replay scored the network already
+        assert (await send(proxy, "spam@evil.sk", mail("spam@evil.sk")))[0] == REJECTED
+    assert ((await proxy.box.status(PUBLIC_NET)).blocked_until is None) is protected
+    async with proxy.dialog() as c:
+        assert (await c.reply()).code == (220 if protected else 421)
+
+
 async def test_protection_can_be_switched_off(proxy_with: StartProxy) -> None:
     """With ``trust.protect_days = 0`` a trusted message's own hits score its network, too."""
     for days, score in ((30, 0), (0, 10)):
@@ -473,11 +500,11 @@ async def test_a_state_store_that_hangs_delays_no_message(
 # --- errors (spec 10) -------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("call, trust", [(1, None), (2, "none(error)")])
+@pytest.mark.parametrize("call, trust", [(1, None), (2, None), (3, "none(error)")])
 async def test_an_error_in_the_trust_code_means_no_trust(
         proxy_with: StartProxy, monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture, call: int, trust: str | None) -> None:
-    """The first call looks for a candidate, the second settles the level."""
+    """The first calls look for a candidate, the third settles the level."""
     proxy = await start(proxy_with, WHITE)
     # what the service does with a check's error
     monkeypatch.setattr(proxy.deps.engine, "_on_error", functools.partial(

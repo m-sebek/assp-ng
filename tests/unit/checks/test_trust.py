@@ -12,16 +12,16 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import pytest
-from hypothesis import given
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from asspng.auth.psl import PublicSuffixList
-from asspng.auth.results import SpfResult
+from asspng.auth.results import DkimSignature, SpfResult
 from asspng.checks import trust as trust_module
 from asspng.checks.base import TrustOutcome
 from asspng.checks.coverage import Level
 from asspng.checks.identity import Evidence, Identities, Status
-from asspng.checks.trust import Trust, grade
+from asspng.checks.trust import Trust, grade, outlook
 from asspng.lists.index import ListIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
@@ -78,14 +78,15 @@ class Row(NamedTuple):
 
 WHITE, NOPROC = f"whitelist {PARTNER} {USER}", f"noprocessing {PARTNER} {USER}"
 SRS = Identities("partner@firma.sk", "srs0=h=t=firma.sk=partner@fwd.sk", "x@y.sk")
+BY_ESP = Identities("bounce@esp.sk", "bounce@esp.sk", PARTNER)
 
 ROWS = {
     # one address identity, each status
-    "author pass": Row([WHITE], proof(author=PASS), Level.WHITELIST, "whitelist(author,user)",
+    "author pass": Row([WHITE], proof(PASS, PASS), Level.WHITELIST, "whitelist(author,user)",
                        True),
     "author none": Row([WHITE], proof(author=NONE), Level.BONUS, "bonus(author,user)"),
     "author fail": Row([WHITE], proof(envelope=PASS), Level.NONE, "none(author:fail)"),
-    "noprocessing pass": Row([NOPROC], proof(author=PASS), Level.NOPROCESSING,
+    "noprocessing pass": Row([NOPROC], proof(PASS, PASS), Level.NOPROCESSING,
                              "noprocessing(author,user)", True),
     "noprocessing none": Row([NOPROC], proof(author=NONE), Level.BONUS, "bonus(author,user)"),
     "envelope pass": Row([f"whitelist bounce@firma.sk {DOMAIN}"], proof(envelope=PASS),
@@ -94,13 +95,37 @@ ROWS = {
                          Level.BONUS, "bonus(envelope,server)"),
     "envelope fail": Row([f"whitelist bounce@firma.sk {SERVER}"], proof(author=PASS),
                          Level.NONE, "none(envelope:fail)"),
-    "an automatic entry": Row([entry(WHITE, auto=True, expires_at=NOW + 1)], proof(author=PASS),
+    "an automatic entry": Row([entry(WHITE, auto=True, expires_at=NOW + 1)], proof(PASS, PASS),
                               Level.WHITELIST, "whitelist(author,user)", True),
     "an expired entry": Row([entry(WHITE, expires_at=NOW)], proof(PASS, PASS), Level.NONE,
                             "none"),
     "no entry": Row([], proof(PASS, PASS), Level.NONE, "none"),
     "another list": Row([f"redlist {PARTNER} {USER}", f"nodelayip {NET} server"],
                         proof(PASS, PASS), Level.NONE, "none"),
+    # only SPF ties a sender to the network that delivers the message (ruling P31)
+    "author proved by DKIM alone": Row([WHITE], proof(author=PASS), Level.WHITELIST,
+                                       "whitelist(author,user)"),
+    "author, envelope without SPF": Row([WHITE], proof(NONE, PASS), Level.WHITELIST,
+                                        "whitelist(author,user)"),
+    "author, proved envelope of another domain": Row(
+        [WHITE], proof(PASS, PASS), Level.WHITELIST, "whitelist(author,user)", ids=BY_ESP),
+    "author, proved envelope of a subdomain": Row(
+        [WHITE], proof(PASS, PASS), Level.WHITELIST, "whitelist(author,user)",
+        ids=Identities("b@mail.firma.sk", "b@mail.firma.sk", PARTNER)),
+    "author, sent on by a forwarder in his domain": Row(
+        [WHITE], proof(PASS, PASS), Level.WHITELIST, "whitelist(author,user)",
+        ids=Identities("x@y.sk", "srs0=h=t=y.sk=x@firma.sk", PARTNER)),
+    "author none, envelope pass": Row([WHITE], proof(PASS, NONE), Level.BONUS,
+                                      "bonus(author,user)"),
+    "author and the listed envelope of another domain": Row(
+        [WHITE, f"whitelist @esp.sk {USER}"], proof(PASS, PASS), Level.WHITELIST,
+        "whitelist(author,user)", True, ids=BY_ESP),
+    "author and envelope of another domain in two mailboxes": Row(
+        [WHITE, f"whitelist @esp.sk user:{EVA}"], proof(PASS, FAIL), Level.NONE,
+        "none(author:fail)", True, ids=BY_ESP, mailboxes=(JANO, EVA)),
+    "list, envelope not proved": Row(  # ``gather`` never says so
+        [f"whitelist {LIST} {USER}"], proof(posted=True), Level.WHITELIST,
+        "whitelist(list,user)", ids=LISTED),
     # the order of the identities in the label
     "author before envelope": Row(["whitelist @firma.sk server"], proof(PASS, PASS),
                                   Level.WHITELIST, "whitelist(author,server)", True),
@@ -139,14 +164,14 @@ ROWS = {
                           Level.NETWORK, "noprocessing(network,server)"),
     "whitelistip": Row([f"whitelistip 8.8.0.0/16 {USER}"], proof(), Level.WHITELIST,
                        "whitelist(network,user)"),
-    "blacklistip": Row([WHITE, f"blacklistip {NET} server"], proof(author=PASS),
+    "blacklistip": Row([WHITE, f"blacklistip {NET} server"], proof(PASS, PASS),
                        Level.WHITELIST, "whitelist(author,user)", True),
     "only blacklistip": Row([f"blacklistip {NET} server"], proof(PASS, PASS), Level.NONE,
                             "none"),
     "an unknown origin": Row([f"noprocessingip {NET} server"], proof(), Level.NONE, "none",
                              ip=None),
     "the network is best, the author protects": Row(
-        [WHITE, f"noprocessingip {NET} server"], proof(author=PASS), Level.NETWORK,
+        [WHITE, f"noprocessingip {NET} server"], proof(PASS, PASS), Level.NETWORK,
         "noprocessing(network,server)", True),
     "only proof protects": Row([WHITE, f"noprocessingip {NET} server"], proof(author=NONE),
                                Level.NETWORK, "noprocessing(network,server)"),
@@ -199,8 +224,8 @@ ROWS = {
         [WHITE, f"blacklist {PARTNER} user:{EVA}"], proof(PASS, PASS), Level.NONE,
         "none(blacklist)", True, mailboxes=(JANO, OUT, EVA)),
     "one of two fails": Row(
-        [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(FAIL, PASS), Level.NONE,
-        "none(envelope:fail)", True, mailboxes=(JANO, EVA)),
+        [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(PASS, FAIL), Level.NONE,
+        "none(author:fail)", True, mailboxes=(EVA, JANO)),
     "both fail": Row(
         [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(), Level.NONE,
         "none(envelope:fail)", mailboxes=(EVA, JANO)),
@@ -214,8 +239,8 @@ ROWS = {
         [f"whitelist {PARTNER} server", f"blacklist @firma.sk user:{EVA}"], proof(PASS, PASS),
         Level.NONE, "none(blacklist)", True, mailboxes=(JANO, EVA)),
     "one of two protects": Row(
-        [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(NONE, PASS), Level.BONUS,
-        "bonus(envelope,user)", True, mailboxes=(JANO, EVA)),
+        [WHITE, f"whitelist bounce@firma.sk user:{EVA}"], proof(PASS, NONE), Level.BONUS,
+        "bonus(author,user)", True, mailboxes=(EVA, JANO)),
     "no recipient": Row([WHITE], proof(PASS, PASS), Level.NONE, "none", mailboxes=()),
     # no identity
     "no identity": Row(["whitelist @firma.sk server", "blacklist @x.sk server"],
@@ -297,17 +322,28 @@ def test_a_label_never_holds_an_address(entries: list[ListEntry], ids: Identitie
                for mailbox in mailboxes)
 
 
-@given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES)
-def test_only_addresses_need_evidence(entries: list[ListEntry], ids: Identities,
-                                      mailboxes: list[str]) -> None:
-    """The gate waits for evidence only when that could change the level or the protection: with
-    everything proved the message then protects its network."""
-    proved = graded(entries, proof(PASS, PASS, bool(ids.list)), ids=ids, mailboxes=mailboxes)
-    failed = graded(entries, proof(dmarc_failed=True), ids=ids, mailboxes=mailboxes)
-    same = (proved.level, proved.protects) == (failed.level, failed.protects)
-    assert same is not proved.protects
-    if same:
-        assert proved == failed
+@settings(max_examples=500)
+@given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES,
+       st.builds(Evidence, STATUS, STATUS, st.booleans(), st.booleans()))
+@example([entry(WHITE)], BY_ESP, [JANO], proof(author=PASS))  # trusted, protects nothing
+@example([entry(f"whitelistip {NET} {USER}"), entry(WHITE)], BY_ESP, [JANO], proof(PASS, PASS))
+def test_the_outlook_knows_what_evidence_can_change(
+        entries: list[ListEntry], ids: Identities, mailboxes: list[str],
+        evidence: Evidence) -> None:
+    """The gate asks before the evidence is known. What it says must hold whatever the evidence
+    turns out to be: nobody trusts the message, or its level and protection are certain."""
+    def result(given: Evidence, *to: str) -> tuple[Level, bool]:
+        found = graded(entries, given, ids=ids, mailboxes=to or mailboxes)
+        return found.level, found.protects
+
+    possible, undecided = outlook(ListIndex(entries), ids, parse_ip(IP), mailboxes, NOW)
+    best, worst = proof(PASS, PASS, bool(ids.list)), proof(dmarc_failed=True)
+    assert possible is any(result(best, one)[0] > Level.NONE for one in mailboxes)
+    assert undecided is (result(best) != result(worst))
+    if not possible:
+        assert result(evidence) == (Level.NONE, False)
+    if not undecided:
+        assert result(evidence) == result(worst)
 
 
 # --- the gate ---------------------------------------------------------------------------------
@@ -527,6 +563,21 @@ async def test_evidence_that_changes_nothing_is_not_waited_for(
     assert env.dns.calls == []
 
 
+async def test_an_author_who_protects_nothing_still_needs_the_evidence(etc_dir: Path) -> None:
+    """His envelope is in another domain (ruling P31), but his trust depends on the proof."""
+    env = GateEnv(etc_dir, WHITE, records=SPF)
+    env.txn.mail_from = parse_path("<bounce@esp.sk>")
+    env.txn.auth.spf = SpfResult("pass", "esp.sk", "mailfrom")
+    for signatures, label in (([DkimSignature("firma.sk", "s", "pass")],
+                               "whitelist(author,user)"), ([], "none(author:fail)")):
+        env.txn.auth.dkim = signatures
+        assert await env.settled() == TrustOutcome(
+            Level.WHITELIST if signatures else Level.NONE, label, False,
+            (entry(WHITE),) if signatures else ())
+    assert ("_dmarc.firma.sk", "TXT") in env.dns.calls
+    assert await env.marked() == {}
+
+
 async def test_a_network_entry_next_to_an_address_entry_needs_the_evidence(
         etc_dir: Path) -> None:
     """The level is the network's whatever the evidence says, but a proved author protects."""
@@ -598,14 +649,19 @@ async def test_the_session_can_still_cancel_the_wait(etc_dir: Path) -> None:
 # --- the network (spec 5.5) -------------------------------------------------------------------
 
 
-async def test_trusted_mail_protects_its_network(etc_dir: Path) -> None:
+async def test_trusted_mail_protects_its_network(etc_dir: Path,
+                                                 caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO)
     env = GateEnv(etc_dir, WHITE, records=SPF)
     assert await env.gate.protected(env.ctx, NET) is False
     assert (await env.settled()).protects
-    assert await env.marked() == {"since": repr(NOW)}
+    assert await env.marked() == {"last": repr(NOW)}
     assert await env.ctx.state.ttl(KEY) == 30 * 86400
     assert await env.gate.protected(env.ctx, NET) is True
     assert await env.gate.protected(env.ctx, "8.8.4.5/32") is False
+    assert [(r.levelname, r.getMessage()) for r in caplog.records
+            if r.name == trust_module.__name__] == [
+        ("INFO", f"s=s1 trust: network {NET} is protected for 30 days")]
     env.clock.advance(30 * 86400 + 1)
     assert await env.gate.protected(env.ctx, NET) is False
 
@@ -635,7 +691,7 @@ async def test_the_days_are_a_setting_and_0_turns_protection_off(etc_dir: Path) 
 
 
 async def test_a_relayed_message_protects_its_origin(etc_dir: Path) -> None:
-    for origin, marked in (("9.9.9.9", {"since": repr(NOW)}), (None, {})):
+    for origin, marked in (("9.9.9.9", {"last": repr(NOW)}), (None, {})):
         env = GateEnv(etc_dir, WHITE, records=SPF)
         env.env.session.relay = True
         if origin:

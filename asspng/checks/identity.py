@@ -226,7 +226,7 @@ class Evidence:
     dmarc_failed: bool
 
 
-_NOTHING_PROVED = Evidence(Status.FAIL, Status.FAIL, list=False, dmarc_failed=True)
+NOTHING_PROVED = Evidence(Status.FAIL, Status.FAIL, list=False, dmarc_failed=True)
 _SPF_RECORD = re.compile(r"v=spf1(?: |\Z)", re.IGNORECASE | re.ASCII)
 _NO_RECORD = frozenset({"nodata", "nxdomain"})
 
@@ -257,7 +257,7 @@ async def gather(ctx: CheckContext, ids: Identities, deadline: float) -> Evidenc
     nothing, and an answer already in counts even when ``deadline`` has passed. Never raises
     (but can be cancelled) and changes nothing on the transaction."""
     if ctx.txn is None or ctx.services is None or ctx.lookups is None:
-        return _NOTHING_PROVED
+        return NOTHING_PROVED
     proofs = _Proofs(ctx, ids, deadline)
     found = transaction_author_domains(ctx.txn)
     failed = bool(found.malformed)
