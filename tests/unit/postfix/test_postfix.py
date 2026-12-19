@@ -6,6 +6,7 @@ through ``FakeRun`` and the files live in a temporary directory copied from the 
 """
 import datetime as dt
 import os
+import re
 import shutil
 import smtplib
 import stat
@@ -29,7 +30,8 @@ from asspng.postfix.inspect import PostfixRefused, parse_master, read_master
 from asspng.postfix.env import PostfixEnv
 from asspng.postfix.inspect import (DKIM_NOTE, FEATURES, Finding, PostfixError, PostfixState,
                                     read_state)
-from asspng.postfix.inspect import detect, trusted_missing_from_mynetworks
+from asspng.postfix.inspect import (detect, parse_postconf_n,
+                                    trusted_missing_from_mynetworks)
 from asspng.postfix.plan import Plan, build_plan, remove_restrictions, render_diff
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -140,6 +142,8 @@ class Setup:
         os.symlink("main.cf", self.etc / "main.cf.link")
         self.backup_root = tmp / "backup"
         self.ispconfig = tmp / "no-ispconfig"
+        self.rspamd = FIXTURES / fixture / "rspamd"
+        self.rspamd_keys = tmp / "no-rspamd-keys"
         self.run = FakeRun(fixture, self.etc)
         self.probed: list[list[Target]] = []
         self.probe_ok = True
@@ -154,13 +158,14 @@ class Setup:
 
     def state(self) -> PostfixState:
         return read_state(self.run, self.etc, ispconfig_dir=self.ispconfig,
-                          rspamd_dir=FIXTURES / self.fixture / "rspamd",
+                          rspamd_dir=self.rspamd, rspamd_key_dir=self.rspamd_keys,
                           amavis_dir=FIXTURES / self.fixture / "amavis")
 
     def env(self, **over: object) -> PostfixEnv:
         values: dict[str, object] = dict(
             run=self.run, etc=self.etc, backup_root=self.backup_root,
-            ispconfig_dir=self.ispconfig, rspamd_dir=FIXTURES / self.fixture / "rspamd",
+            ispconfig_dir=self.ispconfig, rspamd_dir=self.rspamd,
+            rspamd_key_dir=self.rspamd_keys,
             amavis_dir=FIXTURES / self.fixture / "amavis", isatty=lambda: True,
             confirm=lambda question: True, verify_factory=lambda t, b: lambda: True,
             now=lambda: NOW, probe=self.probe)
@@ -200,22 +205,21 @@ def test_detect_plain_debian(plain: Setup) -> None:
     assert "smtp" in findings[0].description and "25" in findings[0].description
 
 
-def test_detect_postscreen_postgrey_rspamd_keep_for_now(rich: Setup) -> None:
+def test_detect_postscreen_postgrey_and_a_signing_rspamd(rich: Setup) -> None:
     findings = detect(rich.state(), FEATURES)
     assert set(kinds(findings)) == {"listener", "postscreen", "dnsbl", "postgrey", "rspamd",
                                     "dkim-signer"}
     assert len(by_kind(findings, "listener")) == 3  # 25 (postscreen), submission, smtps
     assert all(f.can_disable for f in by_kind(findings, "listener"))
-    # ASSP-NG 2a has DNSBL and greylisting; rspamd and the DKIM signer stay until later
+    # rspamd could go (spam checks), but here it signs outgoing mail
     assert all(f.can_disable for f in findings
                if f.kind in {"listener", "postscreen", "dnsbl", "postgrey"})
     assert all(not f.can_disable for f in findings if f.kind in {"rspamd", "dkim-signer"})
-    assert {"dnsbl", "greylisting"} <= FEATURES
+    assert FEATURES == {"listeners", "dnsbl", "greylisting", "spam"}
     assert "10023" in by_kind(findings, "postgrey")[0].description
-    # once the replacements exist, everything but the DKIM signer may go
+    # with every replacement there, only the signer stays: the finding and its milter
     full = detect(rich.state(), ALL_FEATURES)
-    assert all(f.can_disable for f in full if f.kind != "dkim-signer")
-    assert not by_kind(full, "dkim-signer")[0].can_disable
+    assert {f.kind for f in full if not f.can_disable} == {"rspamd", "dkim-signer"}
 
 
 def test_detect_dkim_signer(rich: Setup, plain: Setup, tmp_path: Path) -> None:
@@ -243,7 +247,7 @@ def test_detect_amavis_and_commented_dkim(tmp_path: Path) -> None:
     (only_comment / "conf.d" / "50-user").write_text(
         "# dkim_key('example.org', 'dkim', '/x');\n" + conf.read_text().split("\n", 3)[0])
     state = read_state(s.run, s.etc, ispconfig_dir=s.ispconfig, amavis_dir=only_comment,
-                       rspamd_dir=tmp_path / "none")
+                       rspamd_dir=tmp_path / "none", rspamd_key_dir=tmp_path / "none")
     assert not state.amavis_dkim
 
 
@@ -251,7 +255,7 @@ def test_detect_ispconfig_flag(tmp_path: Path) -> None:
     s = Setup(tmp_path, "ispconfig")
     s.ispconfig.mkdir()
     state = read_state(s.run, s.etc, ispconfig_dir=s.ispconfig, rspamd_dir=tmp_path / "n",
-                       amavis_dir=tmp_path / "n")
+                       rspamd_key_dir=tmp_path / "n", amavis_dir=tmp_path / "n")
     assert state.ispconfig
     assert {"amavis", "postgrey", "rspamd"} <= set(kinds(detect(state, FEATURES)))
 
@@ -1637,3 +1641,324 @@ def test_cli_rollback_restores_main_cf(rich: Setup, conf: Path) -> None:
     assert cli(rich, conf, "apply", "--yes") == 0
     assert cli(rich, conf, "rollback") == 0
     assert (rich.etc / "main.cf").read_text() == MAIN_CF
+
+
+# --- Task 13 (2b): the rspamd milter --------------------------------------------------------
+
+def main_only_plan(text: str) -> Plan:
+    """The plan for a host with nothing to do in master.cf, whose rspamd does not sign."""
+    live = "\n".join(re.sub(r"^(\w+)\s*=\s*", r"\1 = ", line) for line in text.splitlines()
+                     if line.strip() and not line.lstrip().startswith("#"))
+    state = PostfixState(main=parse_postconf_n(live), master_text="", services=[],
+                         ispconfig=False, rspamd_dkim=False, amavis_dkim=False,
+                         ports_in_use=set(), main_text=text)
+    return build_plan(state, detect(state, FEATURES), [], listener_ports=PORTS)
+
+
+@pytest.mark.parametrize("name", ["smtpd_milters", "non_smtpd_milters"])
+@pytest.mark.parametrize("before, after, removed", [
+    (" = inet:localhost:11332, unix:/run/clamav/milter\n",
+     " = unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    # the last entry: no dangling comma; no commas; no spaces
+    (" = unix:/run/clamav/milter, inet:localhost:11332\n",
+     " = unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    (" = inet:localhost:8891 inet:localhost:11332 unix:/run/clamav/milter\n",
+     " = inet:localhost:8891 unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    ("=inet:localhost:8891,inet:localhost:11332,unix:/run/clamav/milter\n",
+     "=inet:localhost:8891,unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    # what follows the last entry stays with it
+    (" = inet:localhost:11332, unix:/run/clamav/milter,  \n",
+     " = unix:/run/clamav/milter,  \n", ["inet:localhost:11332"]),
+    # continuation lines, with LF and with CRLF
+    (" = inet:localhost:8891,\n    inet:localhost:11332,\n\tunix:/run/clamav/milter\n",
+     " = inet:localhost:8891,\n\tunix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    (" =\r\n    inet:localhost:11332,\r\n    unix:/run/clamav/milter\r\n",
+     " =\r\n    unix:/run/clamav/milter\r\n", ["inet:localhost:11332"]),
+    # a value that becomes empty stays as an empty parameter
+    (" = inet:localhost:11332\n", " =\n", ["inet:localhost:11332"]),
+    (" =\n    inet:localhost:11332,\n    unix:/run/rspamd/milter.sock\n", " =\n",
+     ["inet:localhost:11332", "unix:/run/rspamd/milter.sock"]),
+    # an entry with its own settings goes as a whole, also across lines
+    (" = { inet:localhost:11332, connect_timeout=10s }, unix:/run/clamav/milter\n",
+     " = unix:/run/clamav/milter\n", ["{ inet:localhost:11332, connect_timeout=10s }"]),
+    (" = { unix:/run/clamav/milter, connect_timeout=10s },\n"
+     "    {inet:[::1]:11332,\n      { default_action = accept }}\n",
+     " = { unix:/run/clamav/milter, connect_timeout=10s }\n",
+     ["{inet:[::1]:11332, { default_action = accept }}"]),
+    # named by host or socket, in any case
+    (" = inet:RSPAMD.example.net:9900, INET:127.0.0.1:11332, unix:/run/Rspamd/m.sock, "
+     "inet:localhost:8891\n", " = inet:localhost:8891\n",
+     ["inet:RSPAMD.example.net:9900", "INET:127.0.0.1:11332", "unix:/run/Rspamd/m.sock"]),
+    # comment lines inside the value survive, and no entry moves into one
+    (" =\n    # spam filter\n    inet:localhost:11332, unix:/run/clamav/milter\n",
+     " =\n    # spam filter\n    unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    (" = inet:localhost:11332,\n    # rspamd { was first\n    unix:/run/clamav/milter\n",
+     " =\n    # rspamd { was first\n    unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+    (" = unix:/run/clamav/milter,\n    # spam\n    inet:localhost:11332,\n    # signer\n"
+     "    inet:localhost:8891\n",
+     " = unix:/run/clamav/milter,\n    # spam\n    # signer\n    inet:localhost:8891\n",
+     ["inet:localhost:11332"]),
+    (" =\n    # spam\n    inet:localhost:11332\n", " =\n    # spam\n",
+     ["inet:localhost:11332"]),
+    (" = { inet:localhost:11332,\n      # slow host\n      connect_timeout=10s }, "
+     "{ unix:/run/clamav/milter,\n      # not rspamd\n      connect_timeout=5s }\n",
+     " = { unix:/run/clamav/milter,\n      # not rspamd\n      connect_timeout=5s }\n",
+     ["{ inet:localhost:11332, connect_timeout=10s }"]),
+    # a comment in the first column ends what the assistant edits, as for the restrictions
+    (" = inet:localhost:11332,\n# virus\n    unix:/run/clamav/milter\n",
+     " =\n# virus\n    unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
+])
+def test_plan_removes_the_rspamd_milter(name: str, before: str, after: str,
+                                        removed: list[str]) -> None:
+    head = f"# {name} = inet:localhost:11332\nmilter_default_action = accept\n"
+    tail = "milter_protocol = 6\n"
+    plan = main_only_plan(head + name + before + tail)
+    assert plan.main_text_new == head + name + after + tail
+    assert plan.notes == [f"main.cf: remove {name}: {entry}" for entry in removed]
+    assert plan.main_keys == [name]
+
+
+@pytest.mark.parametrize("value", [
+    "inet:localhost:113320", "inet:host11332:8891", "unix:/run/11332/milter.sock",
+    "unix:/run/milter:11332", "inet:11332.example.net:8891",
+    "{ inet:localhost:8891, connect_timeout=11332s }",
+])
+def test_a_milter_that_only_contains_11332_is_not_rspamd(value: str) -> None:
+    text = f"smtpd_milters = {value}\nnon_smtpd_milters = $smtpd_milters\n"
+    plan = main_only_plan(text)
+    assert plan.main_text_new is None
+    assert not any("rspamd" in note for note in plan.notes)
+
+
+def test_half_a_milter_entry_is_never_removed() -> None:
+    """The comment line ends what the assistant edits, so the entry is cut in two there."""
+    text = ("smtpd_milters = unix:/run/clamav/milter, { inet:localhost:11332,\n"
+            "# slow host\n"
+            "    connect_timeout=10s }\n")
+    assert main_only_plan(text).main_text_new is None
+
+
+@pytest.mark.parametrize("before, after", [
+    ("smtpd_recipient_restrictions = permit_mynetworks,\n"
+     "    # block lists\n"
+     "    reject_rbl_client zen.example.net, reject_unauth_destination\n",
+     "smtpd_recipient_restrictions = permit_mynetworks,\n"
+     "    # block lists\n"
+     "    reject_unauth_destination\n"),
+    ("smtpd_recipient_restrictions =\n"
+     "    # was: reject_rbl_client old.example.net\n"
+     "    permit_mynetworks, reject_rbl_client zen.example.net\n",
+     "smtpd_recipient_restrictions =\n"
+     "    # was: reject_rbl_client old.example.net\n"
+     "    permit_mynetworks\n"),
+])
+def test_remove_restrictions_keeps_comment_lines_inside_a_value(before: str, after: str) -> None:
+    """Found in Task 13: ``reject_unauth_destination`` was moved into the comment line."""
+    assert remove_restrictions(before) == (
+        after, ["smtpd_recipient_restrictions: reject_rbl_client zen.example.net"])
+
+
+OFF = "enabled = false;\n"
+NESTED = ("domain {\n  example.org {\n    selectors [ { selector = \"a\"; path = \"/k\"; } ]\n"
+          "  }\n}\n")
+
+
+@pytest.mark.parametrize("files, keys, signs", [
+    ({}, [], False),
+    ({}, ["example.org.dkim.key"], True),  # the stock module signs with its default path
+    ({}, ["README", "example.org.dkim.pub"], False),
+    ({"local.d/dkim_signing.conf": "allow_username_mismatch = true;\n"}, [], False),
+    # an explicit "enabled = false" counts more than key files
+    ({"local.d/dkim_signing.conf": OFF}, ["example.org.dkim.key"], False),
+    ({"override.d/dkim_signing.conf": "enabled = false; # since 2025\n"}, ["a.key"], False),
+    ({"local.d/dkim_signing.conf": OFF, "override.d/dkim_signing.conf": "sign_local = true;\n"},
+     ["a.key"], False),
+    ({"local.d/dkim_signing.conf": OFF, "override.d/dkim_signing.conf": "enabled = true;\n"},
+     ["a.key"], True),
+    ({"local.d/dkim_signing.conf": "# " + OFF}, ["a.key"], True),
+    ({"local.d/dkim_signing.conf": "/*\n" + OFF + "*/\n"}, ["a.key"], True),
+    ({"local.d/dkim_signing.conf": OFF + "enabled = true;\n"}, ["a.key"], True),
+    ({"local.d/dkim_signing.conf": "domain { example.org {\n" + OFF + "} }\n"}, ["a.key"], True),
+    # a section in the two local main files
+    ({"rspamd.conf.local": 'dkim_signing {\n  path = "/k/$domain.key";\n}\n'}, [], True),
+    ({"rspamd.conf.override": '"dkim_signing" = { sign_local = true; }\n'}, [], True),
+    ({"rspamd.conf.local": "dkim_signing\n{\n" + NESTED + "}\n"}, [], True),
+    ({"rspamd.conf.local": "dkim_signing {\n" + OFF + "}\n"}, [], False),
+    ({"rspamd.conf.local": "dkim_signing { sign_local = true; enabled = false; }\n"}, [], False),
+    ({"rspamd.conf.local": "dkim_signing {\n" + NESTED + OFF + "}\n"}, [], False),
+    ({"rspamd.conf.local": "dkim_signing { }\nphishing {\n" + OFF + "}\n"}, [], True),
+    ({"rspamd.conf.local": "modules {\n  dkim_signing { x = 1; }\n" + OFF + "}\n"}, [], True),
+    ({"rspamd.conf.local": "# dkim_signing {\n#  path = x;\n# }\n"}, [], False),
+    ({"rspamd.conf.local": "/* dkim_signing {\n  path = x;\n} */\n"}, [], False),
+    ({"rspamd.conf.local": 'arc { path = "/k/*.key"; }\n', "rspamd.conf.override": ""}, [], False),
+    # files that contradict each other: in doubt it signs
+    ({"local.d/dkim_signing.conf": OFF, "rspamd.conf.local": "dkim_signing { x = 1; }\n"}, [],
+     True),
+    ({"rspamd.conf.local": "dkim_signing {\n" + OFF + "}\n"}, ["a.key"], True),
+])
+def test_whether_rspamd_signs(plain: Setup, files: dict[str, str], keys: list[str],
+                              signs: bool) -> None:
+    """Ruling P40: removing the milter of a signing rspamd would silently break DKIM."""
+    rspamd_files(plain, files, keys)
+    state = plain.state()
+    assert state.rspamd_dkim is signs
+    assert state.rspamd_unread == []
+
+
+def rspamd_files(setup: Setup, files: dict[str, str], keys: Sequence[str] = ()) -> None:
+    """Give the host its own rspamd configuration and key directory."""
+    setup.rspamd, setup.rspamd_keys = setup.tmp / "rspamd", setup.tmp / "rspamd-dkim"
+    for name, text in files.items():
+        (setup.rspamd / name).parent.mkdir(parents=True, exist_ok=True)
+        (setup.rspamd / name).write_text(text)
+    setup.rspamd_keys.mkdir()
+    for key in keys:
+        (setup.rspamd_keys / key).write_text("not a key\n")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+@pytest.mark.parametrize("closed, named", [
+    ("rspamd/local.d/dkim_signing.conf", "rspamd/local.d/dkim_signing.conf"),
+    ("rspamd/override.d/dkim_signing.conf", "rspamd/override.d/dkim_signing.conf"),
+    ("rspamd/local.d", "rspamd/local.d/dkim_signing.conf"),
+    ("rspamd/rspamd.conf.local", "rspamd/rspamd.conf.local"),
+    ("rspamd/rspamd.conf.override", "rspamd/rspamd.conf.override"),
+    ("rspamd-dkim", "rspamd-dkim"),
+])
+def test_what_cannot_be_read_counts_as_signing(rich: Setup, closed: str, named: str) -> None:
+    rspamd_files(rich, {"local.d/dkim_signing.conf": "", "override.d/dkim_signing.conf": "",
+                        "rspamd.conf.local": "", "rspamd.conf.override": ""})
+    with_rspamd_milters(rich)
+    path = rich.tmp / closed
+    mode = stat.S_IMODE(path.stat().st_mode)
+    path.chmod(0)
+    try:
+        plan = make_plan(rich)
+        assert rich.state().rspamd_dkim
+    finally:
+        path.chmod(mode)
+    assert RSPAMD_STAYS in plan.notes
+    assert (f"rspamd counts as the DKIM signer: cannot read {rich.tmp / named} "
+            "(Permission denied)") in plan.notes
+    assert plan.main_text_new is None
+    assert make_plan(rich).main_text_new == RSPAMD_MAIN_CF_NEW  # readable: it does not sign
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_a_switched_off_signer_needs_no_look_at_the_keys(plain: Setup) -> None:
+    rspamd_files(plain, {"local.d/dkim_signing.conf": OFF})
+    plain.rspamd_keys.chmod(0)
+    try:
+        state = plain.state()
+    finally:
+        plain.rspamd_keys.chmod(0o700)
+    assert not state.rspamd_dkim and state.rspamd_unread == []
+
+
+RSPAMD_STAYS = "rspamd stays: it signs outgoing mail (DKIM)"
+RSPAMD_MAIN_CF = (
+    "# main.cf of the test\n"
+    "myhostname = mail.example.org\n"
+    "milter_default_action = accept\n"
+    "milter_protocol = 6\n"
+    "smtpd_milters = inet:localhost:11332\n"
+    "non_smtpd_milters = inet:localhost:11332\n"
+    "smtpd_sasl_auth_enable = no\n")
+RSPAMD_MAIN_CF_NEW = RSPAMD_MAIN_CF.replace("milters = inet:localhost:11332\n", "milters =\n")
+
+
+def with_rspamd_milters(setup: Setup) -> None:
+    """A main.cf with the rspamd milter, and the planned ``postconf -n`` without it."""
+    (setup.etc / "main.cf").write_text(RSPAMD_MAIN_CF)
+    current = (FIXTURES / setup.fixture / "postconf-n.txt").read_text()
+    planned = current.replace("milters = inet:localhost:11332\n", "milters =\n")
+    assert planned != current
+    setup.run.override[("planned", "-n")] = planned
+
+
+def test_plan_removes_the_milter_of_an_rspamd_that_does_not_sign(rich: Setup) -> None:
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    (finding,) = by_kind(detect(rich.state(), FEATURES), "rspamd")
+    assert finding.can_disable
+    plan = make_plan(rich)
+    assert plan.main_text_new == RSPAMD_MAIN_CF_NEW
+    assert "main.cf: remove smtpd_milters: inet:localhost:11332" in plan.notes
+    assert "main.cf: remove non_smtpd_milters: inet:localhost:11332" in plan.notes
+    assert not any("rspamd" in note for note in plan.notes)
+    # a second run finds no rspamd any more
+    again = main_only_plan(RSPAMD_MAIN_CF_NEW)
+    assert again.main_text_new is None and not any("rspamd" in note for note in again.notes)
+    # without the spam checks there is no replacement yet
+    older = make_plan(rich, FEATURES - {"spam"})
+    assert older.main_text_new is None
+    assert any(n.startswith("keep for now: rspamd milter") for n in older.notes)
+
+
+def test_plan_keeps_the_milter_of_an_rspamd_that_signs(rich: Setup) -> None:
+    with_rspamd_milters(rich)
+    plan = make_plan(rich)
+    assert plan.main_text_new is None
+    assert RSPAMD_STAYS in plan.notes
+    assert not any(n.startswith("keep for now: rspamd") for n in plan.notes)
+    # the other removals go on without it
+    (rich.etc / "main.cf").write_text(MAIN_CF + "smtpd_milters = inet:localhost:11332\n")
+    assert make_plan(rich).main_text_new == MAIN_CF_NEW + "smtpd_milters = inet:localhost:11332\n"
+
+
+def test_an_integrated_host_is_told_why_rspamd_stays(rich: Setup) -> None:
+    with_rspamd_milters(rich)
+    integrate_master_only(rich)
+    plan = make_plan(rich)
+    assert plan.main_text_new is None and RSPAMD_STAYS in plan.notes
+    assert any("nothing to change" in n for n in plan.notes)
+
+
+def test_amavis_stays_until_there_is_an_antivirus_check(tmp_path: Path) -> None:
+    s = Setup(tmp_path, "amavis")
+    (finding,) = by_kind(detect(s.state(), FEATURES), "amavis")
+    assert not finding.can_disable
+    plan = make_plan(s, drop_overrides=True)
+    assert any(n.startswith("keep for now: amavis") for n in plan.notes)
+
+
+def test_apply_removes_the_rspamd_milter_and_a_rollback_restores_it(rich: Setup) -> None:
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    backup = run_apply(rich)
+    assert (rich.etc / "main.cf").read_text() == RSPAMD_MAIN_CF_NEW
+    rollback(backup, rich.run, etc=rich.etc, probe=rich.probe)
+    assert (rich.etc / "main.cf").read_text() == RSPAMD_MAIN_CF
+
+
+def test_apply_verify_failure_restores_the_rspamd_milter(rich: Setup) -> None:
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    assert make_plan(rich).main_text_new == RSPAMD_MAIN_CF_NEW
+    with pytest.raises(PostfixError, match="rolled back"):
+        run_apply(rich, verify=lambda: False)
+    assert (rich.etc / "main.cf").read_text() == RSPAMD_MAIN_CF
+
+
+def test_guard_refuses_when_the_rspamd_milter_is_still_there(rich: Setup) -> None:
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    rich.run.override[("planned", "-n")] = rich.run.override[("planned", "-n")].replace(
+        "\nsmtpd_milters =\n", "\nsmtpd_milters = inet:localhost:11332\n")
+    with pytest.raises(PostfixRefused, match="main.cf.*: smtpd_milters;"):
+        run_apply(rich)
+    assert not rich.backup_root.exists()
+
+
+def test_cli_looks_at_the_rspamd_key_directory(rich: Setup, conf: Path,
+                                               capsys: pytest.CaptureFixture[str]) -> None:
+    assert PostfixEnv().rspamd_key_dir == Path("/var/lib/rspamd/dkim")
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    assert cli(rich, conf, "plan") == 0
+    out = capsys.readouterr().out
+    assert "\n-smtpd_milters = inet:localhost:11332\n" in out and "\n+smtpd_milters =\n" in out
+    (rich.rspamd_keys / "example.org.dkim.key").write_text("not a key\n")
+    assert cli(rich, conf, "plan") == 0
+    out = capsys.readouterr().out
+    assert f"note: {RSPAMD_STAYS}\n" in out and "main.cf" not in out

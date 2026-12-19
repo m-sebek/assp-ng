@@ -44,7 +44,8 @@ def _state(deps: Deps) -> PostfixState:
     env = deps.postfix
     try:
         state = read_state(env.run, env.etc, ispconfig_dir=env.ispconfig_dir,
-                           rspamd_dir=env.rspamd_dir, amavis_dir=env.amavis_dir)
+                           rspamd_dir=env.rspamd_dir, rspamd_key_dir=env.rspamd_key_dir,
+                           amavis_dir=env.amavis_dir)
     except PostfixError as exc:
         raise CliError(1, str(exc)) from None
     if state.ispconfig:

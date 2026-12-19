@@ -36,6 +36,7 @@ class PostfixEnv:
     backup_root: Path = Path("/var/backups/assp-ng")
     ispconfig_dir: Path = Path("/usr/local/ispconfig")
     rspamd_dir: Path = Path("/etc/rspamd")
+    rspamd_key_dir: Path = Path("/var/lib/rspamd/dkim")
     amavis_dir: Path = Path("/etc/amavis")
     isatty: Callable[[], bool] = field(default=lambda: sys.stdin.isatty())
     confirm: Callable[[str], bool] = _ask

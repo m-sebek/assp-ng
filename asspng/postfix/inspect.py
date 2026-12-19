@@ -6,11 +6,12 @@ an argument list with a 60 s timeout and a checked return code. Nothing here wri
 """
 from __future__ import annotations
 
+import os
 import re
 import socket
 import subprocess
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv4Network, IPv6Network, ip_network
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from asspng.net.ipnet import IPNetwork
 Run = Callable[..., "subprocess.CompletedProcess[str]"]
 
 # What the installed ASSP-NG provides in this release (spec 8.10, capability-aware).
-FEATURES = frozenset({"listeners", "dnsbl", "greylisting"})
+FEATURES = frozenset({"listeners", "dnsbl", "greylisting", "spam"})
 
 MARKER_ADDED = "# added by assp-ng"
 MARKER_DISABLED = "# disabled by assp-ng"
@@ -33,6 +34,7 @@ _RESTRICTIONS = ("smtpd_client_restrictions", "smtpd_helo_restrictions",
                  "smtpd_sender_restrictions", "smtpd_relay_restrictions",
                  "smtpd_recipient_restrictions", "smtpd_data_restrictions",
                  "smtpd_end_of_data_restrictions")
+MILTER_PARAMS = ("smtpd_milters", "non_smtpd_milters")
 _COMMAND_TIMEOUT_S = 60
 
 
@@ -96,6 +98,8 @@ class PostfixState:
     amavis_dkim: bool
     ports_in_use: set[int]
     main_text: str = ""  # the text of main.cf (what the plan edits)
+    # rspamd files that exist but could not be read; rspamd_dkim is then True (ruling P40)
+    rspamd_unread: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -201,8 +205,43 @@ def _parse_ss(text: str) -> set[int]:
     return ports
 
 
+_RSPAMD_PORT = re.compile(r"inet:(?:.*:)?11332", re.I)
+
+
+def milter_entries(value: str) -> list[tuple[int, int]]:
+    """Where the entries of a milter list start and end. Like Postfix, split at commas and
+    whitespace, but not inside ``{ }``."""
+    spans: list[tuple[int, int]] = []
+    start, depth = -1, 0
+    for pos, char in enumerate(value):
+        if not depth and char in ", \t\r\n":
+            if start >= 0:
+                spans.append((start, pos))
+            start = -1
+            continue
+        if start < 0:
+            start = pos
+        if char == "{":
+            depth += 1
+        elif char == "}" and depth:
+            depth -= 1
+    if start >= 0:
+        spans.append((start, len(value)))
+    return spans
+
+
+def is_rspamd_milter(entry: str) -> bool:
+    """Whether the entry names rspamd or has its port (``inet:HOST:11332``, also in ``{ }``)."""
+    name = re.split(r"[\s,}]", entry.lstrip("{ \t\r\n"), maxsplit=1)[0]
+    return "rspamd" in entry.lower() or bool(_RSPAMD_PORT.fullmatch(name))
+
+
 _RSPAMD_KEYS = re.compile(r"^\s*(path|selector|domain|selector_map|path_map)\b", re.M)
-_RSPAMD_OFF = re.compile(r"^\s*enabled\s*=\s*false", re.M | re.I)
+_RSPAMD_ENABLED = re.compile(r"(?:^|[;,])\s*enabled\b\s*=?\s*(\w*)", re.M | re.I)
+_RSPAMD_SECTION = re.compile(r"\bdkim_signing\"?\s*[=:]?\s*\{")
+# A comment of rspamd's UCL files, or a quoted string (kept: it may hold "#" or "/*").
+_UCL_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|#[^\n]*|^[ \t]*//[^\n]*', re.M | re.S)
+_UCL_OBJECT = re.compile(r"\{[^{}]*\}")
 _AMAVIS_KEY = re.compile(r"^\s*dkim_key\s*\(", re.M)
 
 
@@ -218,12 +257,53 @@ def _read(path: Path) -> str:
         return ""
 
 
-def _rspamd_dkim(rspamd_dir: Path) -> bool:
-    for sub in ("local.d", "override.d"):
-        body = _active(_read(rspamd_dir / sub / "dkim_signing.conf"))
-        if _RSPAMD_KEYS.search(body) and not _RSPAMD_OFF.search(body):
-            return True
-    return False
+def _switched(text: str) -> bool | None:
+    """The ``enabled`` setting of one UCL object (``text`` starts inside it): False only when
+    it is plainly ``false``, None when there is none. Nested objects do not count."""
+    while (flat := _UCL_OBJECT.sub("\n", text)) != text:
+        text = flat
+    values = _RSPAMD_ENABLED.findall(text.partition("}")[0])
+    return any(value.lower() != "false" for value in values) if values else None
+
+
+def _rspamd_signs(rspamd_dir: Path, key_dir: Path) -> tuple[bool, list[str]]:
+    """Whether rspamd signs outgoing mail, and what could not be read (ruling P40).
+
+    Removing the milter of a signer silently breaks DKIM, so in doubt rspamd signs: files that
+    contradict each other and everything unreadable count as signing. Key files count because
+    the stock module signs with the keys in its default directory without any local setting;
+    only an explicit ``enabled = false`` in ``dkim_signing.conf`` overrules them.
+    """
+    unread: list[str] = []
+
+    def read(path: Path) -> str:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        except OSError as exc:
+            unread.append(f"{path} ({exc.strerror or type(exc).__name__})")
+            return ""
+        return _UCL_COMMENT.sub(lambda m: m.group() if m.group()[0] == '"' else " ", text)
+
+    signs = off = False
+    for sub in ("local.d", "override.d"):  # the second one has priority
+        text = read(rspamd_dir / sub / "dkim_signing.conf")
+        enabled = _switched(text)
+        signs |= enabled is not False and bool(_RSPAMD_KEYS.search(text))
+        off = off if enabled is None else not enabled
+    for name in ("rspamd.conf.local", "rspamd.conf.override"):
+        text = read(rspamd_dir / name)
+        signs |= any(_switched(text[section.end():]) is not False
+                     for section in _RSPAMD_SECTION.finditer(text))
+    if not off:
+        try:
+            signs |= any(name.endswith(".key") for name in os.listdir(key_dir))
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as exc:
+            unread.append(f"{key_dir} ({exc.strerror or type(exc).__name__})")
+    return signs or bool(unread), unread
 
 
 def _amavis_dkim(amavis_dir: Path) -> bool:
@@ -236,6 +316,7 @@ def _amavis_dkim(amavis_dir: Path) -> bool:
 def read_state(run: Run = subprocess.run, etc: Path = Path("/etc/postfix"), *,
                ispconfig_dir: Path = Path("/usr/local/ispconfig"),
                rspamd_dir: Path = Path("/etc/rspamd"),
+               rspamd_key_dir: Path = Path("/var/lib/rspamd/dkim"),
                amavis_dir: Path = Path("/etc/amavis")) -> PostfixState:
     """Collect the state. Services come from ``master.cf`` text (the plan edits that text)."""
     main = parse_postconf_n(run_checked(run, ["postconf", "-n"]).stdout)
@@ -248,14 +329,16 @@ def read_state(run: Run = subprocess.run, etc: Path = Path("/etc/postfix"), *,
         main_text = read_master(etc / "main.cf")  # the same byte-faithful reading
     except OSError:
         main_text = ""  # nothing to edit; check_plan refuses an unreadable file when it matters
+    rspamd_dkim, rspamd_unread = _rspamd_signs(rspamd_dir, rspamd_key_dir)
     return PostfixState(main=main, master_text=master_text, services=parse_master(master_text),
-                        ispconfig=ispconfig_dir.exists(), rspamd_dkim=_rspamd_dkim(rspamd_dir),
+                        ispconfig=ispconfig_dir.exists(), rspamd_dkim=rspamd_dkim,
                         amavis_dkim=_amavis_dkim(amavis_dir), ports_in_use=ports,
-                        main_text=main_text)
+                        main_text=main_text, rspamd_unread=rspamd_unread)
 
 
 def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
-    """Report what ASSP-NG makes redundant; ``can_disable`` only when its feature exists."""
+    """Report what ASSP-NG makes redundant; ``can_disable`` only when its feature exists, and
+    for rspamd only when it does not sign outgoing mail."""
     findings: list[Finding] = []
 
     def add(kind: str, description: str, replaced_by: str, needs: set[str]) -> None:
@@ -281,10 +364,12 @@ def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
     if grey:
         add("postgrey", "postgrey policy service (port 10023 or postgrey socket) in "
             "the smtpd restrictions", "greylisting", {"greylisting"})
-    milters = " ".join(main.get(k, "") for k in ("smtpd_milters", "non_smtpd_milters"))
-    if re.search(r"rspamd|:11332", milters):
-        add("rspamd", "rspamd milter in smtpd_milters/non_smtpd_milters", "spam checks", {"spam"})
-    if "clamav" in milters:
+    milters = [main[k] for k in MILTER_PARAMS if k in main]
+    if any(is_rspamd_milter(value[start:end])
+           for value in milters for start, end in milter_entries(value)):
+        findings.append(Finding("rspamd", "rspamd milter in smtpd_milters/non_smtpd_milters",
+                                "spam checks", "spam" in features and not state.rspamd_dkim))
+    if any("clamav" in value for value in milters):
         add("clamav-milter", "clamav-milter in the milters", "ClamAV check", {"antivirus"})
     amavis = _amavis_parts(state)
     if amavis:

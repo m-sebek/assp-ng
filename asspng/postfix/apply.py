@@ -34,7 +34,7 @@ from pathlib import Path
 from asspng.postfix.inspect import (POSTFIX_UNIT, PostfixError, PostfixRefused, PostfixState, Run,
                                     is_public_listener, parse_master, parse_postconf_n,
                                     read_master, run_checked, service_host, service_port)
-from asspng.postfix.plan import Plan, strip_entries
+from asspng.postfix.plan import Plan, strip_value
 
 SERVICE = "assp-ng-proxy"
 ISPCONFIG_MESSAGE = (
@@ -337,7 +337,7 @@ def _check_main(plan: Plan, current: dict[str, str], planned: dict[str, str]) ->
     odd = sorted(k for k in current.keys() | planned.keys()
                  if current.get(k) != planned.get(k) and k not in keys)
     odd += sorted(k for k in keys if k in planned
-                  and (k == "postscreen_dnsbl_sites" or strip_entries(k, planned[k])[1]))
+                  and (k == "postscreen_dnsbl_sites" or strip_value(k, planned[k])[1]))
     if odd:
         raise PostfixRefused("postconf reads the planned main.cf differently from the plan: "
                              + ", ".join(odd[:4]) + "; nothing was changed")
