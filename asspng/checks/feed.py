@@ -31,7 +31,13 @@ _log = logging.getLogger(__name__)
 _BULK = frozenset({"bulk", "junk", "list", "auto_reply", "auto-reply", "autoreply"})
 # Fields that only such mail has, whatever they say
 _AUTOMATIC_FIELDS = ("List-Unsubscribe", "X-Autoreply", "X-Autorespond")
-_REPORT = re.compile(r"multipart[ \t]*/[ \t]*report")  # a Content-Type:, see ``_bare``
+# The Content-Type: of receipts and delivery reports. An S/MIME receipt shares its type with
+# signed and encrypted mail: there a parameter tells (RFC 2634), outside any quoted string
+_REPORTS = frozenset({"multipart/report", "message/disposition-notification"})
+_SMIME = frozenset({"application/pkcs7-mime", "application/x-pkcs7-mime"})
+_SIGNED_RECEIPT = re.compile(
+    r'''(?:"(?:[^"\\]|\\.)*+"|[^"])*?;[ \t]*smime-type[ \t]*=[ \t]*'''
+    r'''("?)signed-receipt\1[ \t]*(?:[;(]|\Z)''', re.IGNORECASE | re.ASCII | re.DOTALL)
 _WORD = re.compile(r"[a-z0-9!#$%&'*+.^_`{|}~-]+")  # a token of RFC 2045, in lower case
 _MAX_VALUE = 998  # so much of a field value is read (RFC 5322 line length)
 _PART = re.compile(r"\\.?|[();]|[^\\();]+", re.DOTALL)
@@ -136,17 +142,23 @@ def _is_automatic(header: bytes) -> bool:
     """Whether a program or a mailing list sent the message (RFC 3834), or may have: an
     unreadable ``Auto-Submitted`` or ``Precedence`` counts. Every occurrence of a field is read.
 
-    A receipt or a delivery report counts, too (ruling P38): anybody gets one by asking for it,
-    and some mail clients send it over the user's login without asking him."""
+    A receipt or a delivery report counts, too (rulings P38 and P39): anybody gets one by
+    asking for it, and some mail clients send it over the user's login without asking him. One
+    that the client signs or encrypts is not seen: only its body says what it is."""
     return (any(_bare(value) != "no" for value in field_values(header, "Auto-Submitted"))
             or any(_is_bulk(_bare(value)) for value in field_values(header, "Precedence"))
             or any(fields_named(header, _AUTOMATIC_FIELDS))
-            or any(_REPORT.fullmatch(_bare(value))
-                   for value in field_values(header, "Content-Type")))
+            or any(map(_is_report, field_values(header, "Content-Type"))))
 
 
 def _is_bulk(precedence: str) -> bool:
     return precedence in _BULK or _WORD.fullmatch(precedence) is None
+
+
+def _is_report(content_type: str) -> bool:
+    kind = "/".join(part.strip(" \t") for part in _bare(content_type).split("/"))
+    return kind in _REPORTS or (kind in _SMIME
+                                and _SIGNED_RECEIPT.match(content_type) is not None)
 
 
 def _bare(value: str) -> str:

@@ -259,7 +259,18 @@ def test_a_message_that_only_test_mode_let_through_feeds_nothing(etc_dir: Path) 
     'Content-Type: multipart/mixed (multipart/report); x="multipart/report"; boundary=b',
     "Content-Type: multipart/reports", "Content-Type: multipart/x-report",
     "X-Content-Type: multipart/report",
+    # signed or encrypted by a person
+    "Content-Type: application/pkcs7-mime; smime-type=enveloped-data; name=smime.p7m",
+    'Content-Type: application/pkcs7-mime; name="smime.p7m"; smime-type="signed-data"',
+    "Content-Type: application/x-pkcs7-mime; name=smime.p7m",
+    "Content-Type: application/pkcs7-mime",
+    'Content-Type: application/pkcs7-mime; name="a\\"; smime-type=signed-receipt"',
+    "Content-Type: application/pkcs7-mime; x-smime-type=signed-receipt",
+    "Content-Type: application/pkcs7-mime; smime-type=signed-receipts",
+    "Content-Type: application/pkcs7-signature; smime-type=signed-receipt",
+    "Content-Type: message/rfc822", "Content-Type: message/disposition-notification-x",
     # broken, which is no sign of automatic mail
+    'Content-Type: application/pkcs7-mime; name="a; smime-type=signed-receipt',
     "Content-Type:", "Content-Type: multipart", "Content-Type: multipart/report (",
     "Content-Type: multipart/report)", "Content-Type: multipart/report/x",
     "Content-Type: multi part/report", "Content-Type: ; multipart/report",
@@ -301,6 +312,15 @@ def test_a_personal_message_feeds(etc_dir: Path, header: str) -> None:
     pytest.param(f"Content-Type: multipart/report; x={'x' * 1000}", id="long parameter"),
     "Content-Type: text/plain\r\nContent-Type: multipart/report",
     "Content-Type: multipart/report\r\nContent-Type: text/plain",
+    # ruling P39
+    "Content-Type: message/disposition-notification",
+    "Content-Type: Message (x) / Disposition-Notification; name=MDNPart2.txt",
+    "Content-Type: application/pkcs7-mime; smime-type=signed-receipt",
+    "Content-Type: application/pkcs7-mime;\r\n\tSMIME-Type = Signed-Receipt; name=smime.p7m",
+    'content-type: Application/PKCS7-MIME;name="a;b(\\"";smime-type="signed-receipt"',
+    "Content-Type: application/pkcs7-mime (x); name=a; smime-type=signed-receipt (y)",
+    "Content-Type: application/x-pkcs7-mime; smime-type=signed-receipt",
+    "Content-Type: text/plain\r\nContent-Type: application/pkcs7-mime; smime-type=signed-receipt",
 ])
 def test_an_automatic_or_bulk_message_feeds_nothing(etc_dir: Path, header: str) -> None:
     assert Sent(etc_dir, header=f"From: {JANO}\r\n{header}\r\n").feed() == []
@@ -438,7 +458,9 @@ def test_fifty_recipients_cost_little(etc_dir: Path) -> None:
     "Precedence: " + "(" * 250_000, "Auto-Submitted: " + "\\" * 250_000,
     "Auto-Submitted: no (" + "x\r\n " * 60_000 + ")", "Precedence:a\r\n" * 18_000,
     "Auto-Submitted: no\r\n" * 12_000, f"Precedence: a({'()' * 490})\r\n" * 255,
-    f"Content-Type: a({'()' * 489})\r\n" * 255], ids=lambda header: header[:24])
+    f"Content-Type: a({'()' * 489})\r\n" * 255,
+    "Content-Type: application/pkcs7-mime" + "; smime-type=" * 18_000],
+    ids=lambda header: header[:24])
 def test_a_full_header_costs_little(etc_dir: Path, header: str) -> None:
     """A header holds at most 256 KiB, and it is read on the event loop."""
     assert len(header) < 256 * 1024
