@@ -119,8 +119,9 @@ class ListIndex:
     def redlisted(self, address: str, mailbox: str, now: float) -> bool:
         return self._address_entry((ListName.REDLIST,), address, mailbox, now) is not None
 
-    def nodelay(self, ip: IPAddress, mailbox: str, now: float) -> bool:
-        return self._network_entry((ListName.NODELAYIP,), ip, mailbox, now) is not None
+    def nodelay(self, ip: IPAddress, mailbox: str, now: float) -> ListEntry | None:
+        """The nodelayip entry in effect; the other IP lists do not matter to it."""
+        return self._network_entry((ListName.NODELAYIP,), ip, mailbox, now)
 
     def vouched(self, ip: IPAddress, now: float) -> bool:
         """Whether the server scope trusts this client, whoever the recipient is."""

@@ -19,8 +19,13 @@ from typing import cast
 from asspng.auth.results import SpfResult
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, TransactionInfo
 from asspng.checks.dnsbl import rwl_trust
-from asspng.checks.identity import envelope_entry, envelope_identity, spf_proves
-from asspng.lists.index import ListIndex
+from asspng.checks.identity import (
+    envelope_entry,
+    envelope_identity,
+    is_forwarded,
+    spf_proves,
+)
+from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
 from asspng.net.ipnet import IPAddress
 from asspng.smtp.address import Address
@@ -111,22 +116,43 @@ async def _exemption(ctx: CheckContext, txn: TransactionInfo, mailbox: str) -> s
     The lookups of the allowlist and of SPF run at the same time, so both are waited for until
     one deadline, the allowlist first: its exemption never waits for SPF, and an SPF result
     that is in by then counts even when the allowlist used up the time."""
-    index = ctx.services.lists.index if ctx.services is not None else ListIndex()
-    trusting = bool(ctx.setting("trust.enabled"))
-    ip, now = ctx.session.client_ip, ctx.clock()
-    if index.nodelay(ip, mailbox, now) or (
-            trusting and _trusts(index.effective_ip(ip, mailbox, now))):
+    services = ctx.services
+    lists = services.lists if services is not None and len(services.lists.index) else None
+    if lists is not None and _network_listed(ctx, lists, mailbox):
         return "listed"
     wait_s = _rwl_wait_s(ctx)
     deadline = asyncio.get_running_loop().time() + wait_s
     trust = await rwl_trust(ctx, wait_s)
     if trust is not None and trust >= _RWL_EXEMPT:
         return "exempt"
-    raw, envelope = envelope_identity(txn.mail_from)
-    if (trusting and _trusts(envelope_entry(index, envelope, raw, mailbox, now))
-            and spf_proves(await _spf_result(ctx, txn, deadline), envelope, raw)):
+    if lists is not None and await _sender_listed(ctx, txn, lists, mailbox, deadline):
         return "listed"
     return ""
+
+
+def _network_listed(ctx: CheckContext, lists: Lists, mailbox: str) -> bool:
+    """Whether the client's network exempts the mail. A ``nodelayip`` entry does nothing else,
+    so its hit is counted here; the hits of the others count when trust is settled."""
+    ip, now = ctx.session.client_ip, ctx.clock()
+    entry = lists.index.nodelay(ip, mailbox, now)
+    if entry is not None:
+        lists.note_hit(entry)
+        return True
+    return bool(ctx.setting("trust.enabled")) and _trusts(
+        lists.index.effective_ip(ip, mailbox, now))
+
+
+async def _sender_listed(ctx: CheckContext, txn: TransactionInfo, lists: Lists, mailbox: str,
+                         deadline: float) -> bool:
+    """Whether the envelope sender exempts the mail: listed, and proved by SPF. SPF is waited
+    for only when its result could decide that."""
+    if not ctx.setting("trust.enabled"):
+        return False
+    raw, envelope = envelope_identity(txn.mail_from)
+    if is_forwarded(raw) or not _trusts(
+            envelope_entry(lists.index, envelope, raw, mailbox, ctx.clock())):
+        return False
+    return spf_proves(await _spf_result(ctx, txn, deadline), envelope, raw)
 
 
 def _trusts(entry: ListEntry | None) -> bool:

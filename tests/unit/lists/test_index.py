@@ -148,11 +148,12 @@ def test_redlist_covers_by_any_scope():
 
 
 def test_nodelay_is_not_an_effective_entry():
-    index = ListIndex([E("nodelayip", "203.0.113.0/24", "domain:example.sk")])
+    entry = E("nodelayip", "203.0.113.0/24", "domain:example.sk")
+    index = ListIndex([entry])
     assert index.effective_ip(ip("203.0.113.7"), J, NOW) is None
-    assert index.nodelay(ip("203.0.113.7"), J, NOW)
-    assert not index.nodelay(ip("203.0.113.7"), "a@example.com", NOW)
-    assert not index.nodelay(ip("203.0.114.7"), J, NOW)
+    assert index.nodelay(ip("203.0.113.7"), J, NOW) == entry
+    assert index.nodelay(ip("203.0.113.7"), "a@example.com", NOW) is None
+    assert index.nodelay(ip("203.0.114.7"), J, NOW) is None
     assert not ListIndex([E("whitelistip", "203.0.113.0/24", "server")]).nodelay(
         ip("203.0.113.7"), J, NOW)
 
@@ -397,8 +398,8 @@ def test_effective_ip_equals_the_slow_implementation(entries):
         for mailbox in MAILBOXES:
             assert index.effective_ip(addr, mailbox, NOW) == slow_effective(
                 entries, NETWORK_LISTS, network_specificity, addr, mailbox)
-            assert index.nodelay(addr, mailbox, NOW) == (slow_effective(
-                entries, ("nodelayip",), network_specificity, addr, mailbox) is not None)
+            assert index.nodelay(addr, mailbox, NOW) == slow_effective(
+                entries, ("nodelayip",), network_specificity, addr, mailbox)
         server = slow_effective(entries, NETWORK_LISTS, network_specificity, addr, "")
         assert index.vouched(addr, NOW) == (
             server is not None and server.list in ("whitelistip", "noprocessingip"))

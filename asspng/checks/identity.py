@@ -137,7 +137,7 @@ def envelope_entry(index: ListIndex, envelope: str, raw_envelope: str, mailbox: 
     return sent if sent is not None and sent.list is ListName.BLACKLIST else found
 
 
-def _forwarded(raw_envelope: str) -> bool:
+def is_forwarded(raw_envelope: str) -> bool:
     """Whether the address as sent is an SRS address, so that SPF speaks for a forwarder and
     not for the sender (ruling P26). The sender chooses what stands in it: it may be one that
     we cannot decode, or that decodes to somebody else."""
@@ -252,7 +252,7 @@ def spf_proves(spf: SpfResult | None, envelope: str, raw_envelope: str) -> bool:
     of a forwarder or of a HELO name would vouch for a forged sender."""
     return (spf is not None and spf.result == "pass" and spf.identity == "mailfrom"
             and bool(envelope) and spf.domain == _domain(envelope)
-            and not _forwarded(raw_envelope))
+            and not is_forwarded(raw_envelope))
 
 
 _SPF_RECORD = re.compile(r"v=spf1(?: |\Z)", re.IGNORECASE | re.ASCII)

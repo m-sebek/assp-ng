@@ -250,6 +250,24 @@ async def test_a_listed_sender_without_an_spf_pass_is_greylisted(
     assert proxy.check_errors == [] and proxy.check_timeouts == []
 
 
+async def test_each_message_of_a_session_needs_its_own_spf_pass(
+        proxy_with: StartProxy, etc_dir: Path) -> None:
+    dns = spf_records("ip4:1.2.3.4 -all")
+    dns.set("forged.example", "TXT", ["v=spf1 -all"])
+    proxy = await start(proxy_with, etc_dir, FakeBackend(), dns=dns, default_layer=SPF_ON,
+                        domain="checks.greylist.timeout_ms = 6000\n",  # a busy test host
+                        lists=lists_of(WHITE, "whitelist eve@forged.example server"))
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        assert (await c.send("EHLO client.example")).code == 250
+        for sender, reply in (("eve@forged.example", LATER), ("alice@remote.example", OK),
+                              ("eve@forged.example", LATER)):
+            assert await c.send(f"MAIL FROM:<{sender}>") == OK
+            assert await c.send("RCPT TO:<bob@example.com>") == reply
+            assert (await c.send("RSET")).code == 250
+    assert proxy.check_errors == [] and proxy.check_timeouts == []
+
+
 def drop_the_client(proxy: Proxy, tmp_path: Path) -> None:
     path = tmp_path / "drop.json"
     path.write_text('{"updated": "2026-12-01T00:00:00+00:00", "networks": ["1.2.3.0/24"]}')

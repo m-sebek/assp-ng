@@ -274,13 +274,18 @@ def cmd_pb_remove(args: argparse.Namespace, deps: Deps) -> int:
     config = _config(args)
     net = _net(args, config)
 
-    async def work(box: PenaltyBox, store: StateStore) -> None:
+    async def work(box: PenaltyBox, store: StateStore) -> bool:
+        # In this order: if Redis fails in between, the network is still blocked and the admin
+        # tries again; otherwise a protection that he does not see could stay.
+        protected = await store.delete(PROTECTED + net)
         await box.remove(net, forget=args.forget)
-        await store.delete(PROTECTED + net)
+        return bool(protected)
 
-    _run_pb(deps, config, work)
+    protected = _run_pb(deps, config, work)
     _audit(deps, config, "pb.remove", net, {"forget": args.forget})
-    print(f"{net} removed from the penalty box" + (" (history forgotten)" if args.forget else ""))
+    notes = [note for note, applies in (("history forgotten", args.forget),
+                                        ("protection ended", protected)) if applies]
+    print(f"{net} removed from the penalty box" + (f" ({', '.join(notes)})" if notes else ""))
     return 0
 
 

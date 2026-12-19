@@ -266,10 +266,11 @@ def test_pb_show_tells_whether_trusted_mail_protects_the_network(
         run: Callable[..., int], env: Env, capsys: pytest.CaptureFixture[str]) -> None:
     assert run("pb", "show", "192.0.2.7") == 0
     assert "\nprotected no\n" in capsys.readouterr().out
-    _protect(env, "192.0.2.7/32", 29 * 86400 + 4 * 3600)
+    _protect(env, "192.0.2.7/32", 29 * 86400 + 4 * 3600 + 1800)
     assert run("pb", "show", "192.0.2.7") == 0
     lines = capsys.readouterr().out.splitlines()
-    assert "protected yes, 29d 4h left" in lines
+    [line] = [line for line in lines if line.startswith("protected")]
+    assert line.startswith("protected yes, 29d 4h ") and line.endswith(" left")
     assert "network   192.0.2.7/32" in lines  # the values stay in one column
     assert run("pb", "show", "192.0.2.8") == 0
     assert "\nprotected no\n" in capsys.readouterr().out
@@ -285,11 +286,38 @@ def test_pb_show_tells_no_protection_when_it_is_switched_off(
     assert "\nprotected no\n" in capsys.readouterr().out
 
 
-def test_pb_remove_ends_the_protection(run: Callable[..., int], env: Env) -> None:
+def test_pb_remove_ends_the_protection(run: Callable[..., int], env: Env,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
     _protect(env, "192.0.2.9/32", 3600)
     _protect(env, "192.0.2.10/32", 3600)
+    removed = "192.0.2.9/32 removed from the penalty box"
     assert run("pb", "remove", "192.0.2.9") == 0
+    assert capsys.readouterr().out == f"{removed} (protection ended)\n"
     assert asyncio.run(env.store.keys("trust:*")) == ["trust:net:192.0.2.10/32"]
+    assert run("pb", "remove", "192.0.2.9") == 0  # there is none any more
+    assert capsys.readouterr().out == f"{removed}\n"
+    _protect(env, "192.0.2.9/32", 3600)
+    assert run("pb", "remove", "192.0.2.9", "--forget") == 0
+    assert capsys.readouterr().out == f"{removed} (history forgotten, protection ended)\n"
+
+
+def test_pb_remove_ends_the_protection_before_the_block(
+        run: Callable[..., int], env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When Redis fails on the way the network is still blocked, which the admin sees, and not
+    released with a protection left that nobody told him about."""
+    _protect(env, "192.0.2.9/32", 3600)
+    assert run("pb", "block", "192.0.2.9", "--for", "1h") == 0
+    delete = env.store.delete
+
+    async def fails_after_one(*keys: str) -> int:
+        count = await delete(*keys)
+        env.redis_down = True
+        return count
+
+    monkeypatch.setattr(env.store, "delete", fails_after_one)
+    assert run("pb", "remove", "192.0.2.9") == 1
+    env.redis_down = False
+    assert asyncio.run(env.store.keys("*")) == ["pb:block:192.0.2.9/32"]
 
 
 def test_pb_list_shows_blocked_and_scored(run: Callable[..., int], env: Env,

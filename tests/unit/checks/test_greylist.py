@@ -13,11 +13,13 @@ from pathlib import Path
 import pytest
 
 from asspng.auth.results import SpfResult
+from asspng.checks import greylist
 from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, Unevaluated
 from asspng.checks.dnsbl import RwlCheck
 from asspng.checks.engine import CheckEngine, Outcome
 from asspng.checks.greylist import GreylistCheck, expire_on_spam, greylist_key, normalize_sender
 from asspng.checks.lookups import Lookups
+from asspng.lists.index import ListIndex
 from asspng.lists.live import Lists
 from asspng.net.ipnet import parse_ip
 from asspng.smtp.address import Address
@@ -274,11 +276,11 @@ class ListEnv:
         self.env = make(etc_dir, clock, records, policy)
         set_envelope(self.env, sender, BOB)
         self.txn = self.env.txn
-        lists = Lists(clock=clock.now)
+        self.lists = Lists(clock=clock.now)
         for text in entries:
-            lists.index.put(entry(text))
+            self.lists.index.put(entry(text))
         assert self.env.ctx.services is not None
-        self.env.ctx.services = dataclasses.replace(self.env.ctx.services, lists=lists)
+        self.env.ctx.services = dataclasses.replace(self.env.ctx.services, lists=self.lists)
         self.lookups = self.env.ctx.lookups = AskedLookups()
         self._spf, self._spf_s = spf, spf_s
         if spf is not None:
@@ -324,6 +326,47 @@ async def test_a_listed_network_is_not_greylisted(
                   policy={"trust.enabled": trust})
     assert await env.run() == grey
     assert SPF_LOOKUP not in env.lookups.asked
+
+
+async def test_a_nodelayip_entry_counts_a_hit_for_each_recipient(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    """Nothing else counts it: an admin could take an entry without hits for an unused one. The
+    other lists are counted when trust is settled after DATA."""
+    used = entry("nodelayip 8.8.4.0/24 server")
+    env = ListEnv(etc_dir, fake_clock, "nodelayip 8.8.4.0/24 server",
+                  "nodelayip 8.8.0.0/16 server", "whitelistip 8.8.4.4/32 server")
+    for _ in range(2):
+        assert await env.run() == "listed"
+    batch = env.lists.take()
+    assert batch is not None
+    assert {key: count for key, (count, _) in batch.hits.items()} == {used.key: 2}
+    white = ListEnv(etc_dir, fake_clock, "whitelistip 8.8.4.4/32 server",
+                    "nodelayip 8.8.4.0/24 user:eva@example.com")
+    assert await white.run() == "listed"
+    assert white.lists.take() is None
+
+
+class Untouched(ListIndex):
+    """An index that nobody may ask."""
+
+    def _refuse(self, *args: object) -> None:
+        raise AssertionError("the lists were asked")
+
+    nodelay = effective_ip = effective = _refuse  # type: ignore[assignment]
+
+
+async def test_empty_lists_and_trust_that_is_off_cost_nothing(
+        etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(sender: Address | None) -> tuple[str, str]:
+        raise AssertionError("the envelope was decoded")
+
+    monkeypatch.setattr(greylist, "envelope_identity", refuse)
+    empty = ListEnv(etc_dir, fake_clock)
+    empty.lists.index = Untouched()
+    assert await empty.run() == "new"
+    off = ListEnv(etc_dir, fake_clock, f"whitelist {PARTNER} server",
+                  policy={"trust.enabled": False})
+    assert await off.run() == "new"
 
 
 async def test_a_listed_network_waits_for_no_lookup(
@@ -412,6 +455,8 @@ async def test_the_decoded_sender_counts_but_never_an_srs_address(
     env = ListEnv(etc_dir, fake_clock, f"whitelist {PARTNER} server", sender=sender,
                   spf=SpfResult("pass", spf_domain, "mailfrom"))
     assert await env.run() == grey
+    # What cannot prove the sender is not waited for either.
+    assert (SPF_LOOKUP in env.lookups.asked) is (grey == "listed")
 
 
 @pytest.mark.parametrize("white,grey", [("whitelist", "listed"), ("auto whitelist", "new")])
