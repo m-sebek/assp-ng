@@ -5,7 +5,7 @@ The plan is pure text editing, byte-faithful (the text carries undecodable bytes
 surrogates and keeps the file's line endings): public listeners are commented out (never
 deleted) and two internal ``smtpd`` services are appended. With the ``dnsbl`` and
 ``greylisting`` features, ``main.cf`` loses the Postfix-level DNSBL and postgrey (spec 2a, 7),
-and with the ``spam`` feature the milter of an rspamd that does not sign outgoing mail.
+and with the ``spam`` feature the milter of a local rspamd that does not sign outgoing mail.
 A ``master.cf`` that already carries our services and a ``main.cf`` without them yield an empty
 plan.
 """
@@ -15,13 +15,14 @@ import datetime as dt
 import difflib
 import ipaddress
 import re
+from collections import Counter
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
 from asspng.postfix.inspect import (DKIM_NOTE, MARKER_ADDED, MARKER_DISABLED, Finding,
                                     MILTER_PARAMS, MasterService, PostfixState,
                                     is_public_listener, is_rspamd_milter, milter_entries,
-                                    service_port, split_lines)
+                                    milter_place, rspamd_milters, service_port, split_lines)
 
 # Findings whose entries are removed from main.cf.
 _MAIN_KINDS = frozenset({"dnsbl", "postgrey", "postscreen", "rspamd"})
@@ -50,6 +51,8 @@ _COMMENT_LINE = re.compile(r"(?<=\n)[ \t]*(#[^\n]*)")
 _Span = tuple[int, int]
 POSTSCREEN_NOTE = "postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)"
 RSPAMD_STAYS = "rspamd stays: it signs outgoing mail (DKIM)"
+RSPAMD_REMOTE = ("rspamd stays: it runs on another host, so whether it signs outgoing mail "
+                 "(DKIM) cannot be checked here")
 
 
 def _is_postgrey(target: str) -> bool:
@@ -91,12 +94,14 @@ def _without(value: str, entries: list[_Span], removed: set[int], comments: list
 
 
 def strip_milters(name: str, value: str) -> tuple[str, list[str]]:
-    """Remove the rspamd entries from one milter list, with the layout rules of ``_without``."""
+    """Remove the entries of a local rspamd from one milter list, with the layout rules of
+    ``_without``."""
     live, comments = _split_comments(value)
     if live.count("{") > live.count("}"):
         return value, []  # a comment in the first column cuts an entry in two: leave both halves
     entries = milter_entries(live)
-    removed = {n for n, (start, end) in enumerate(entries) if is_rspamd_milter(live[start:end])}
+    removed = {n for n, (start, end) in enumerate(entries)
+               if is_rspamd_milter(live[start:end]) and milter_place(live[start:end]) == "local"}
     if not removed:
         return value, []
     notes = [f"{name}: " + " ".join(live[slice(*entries[n])].split()) for n in sorted(removed)]
@@ -133,11 +138,13 @@ def strip_value(name: str, value: str) -> tuple[str, list[str]]:
     return (strip_milters if name in MILTER_PARAMS else strip_entries)(name, value)
 
 
-def _remove(main_text: str, *, milters: bool) -> tuple[str, list[str], list[str]]:
+def _remove(main_text: str, *, milters: bool) -> tuple[str, list[str], dict[str, list[str]]]:
+    """The new text, one note per removal, and the changed parameters, each with the notes of
+    its last definition (the one that Postfix uses)."""
     lines = split_lines(main_text)
     out: list[str] = []
     notes: list[str] = []
-    keys: list[str] = []
+    keys: dict[str, list[str]] = {}
     i = 0
     while i < len(lines):
         first = lines[i]
@@ -156,7 +163,7 @@ def _remove(main_text: str, *, milters: bool) -> tuple[str, list[str], list[str]
         name = match.group(1) if match else ""
         if match and name == "postscreen_dnsbl_sites":
             notes.append(POSTSCREEN_NOTE)
-            keys.append(name)
+            keys[name] = [POSTSCREEN_NOTE]
             continue
         if match and (_RESTRICTION_PARAM.fullmatch(name) or milters and name in MILTER_PARAMS):
             value, found = strip_value(name, match.group(3))
@@ -164,7 +171,8 @@ def _remove(main_text: str, *, milters: bool) -> tuple[str, list[str], list[str]
                 head = name + (match.group(2) if value else match.group(2).rstrip())
                 block = head + value + eol
                 notes.extend(found)
-                keys.append(name)
+            if found or name in keys:
+                keys[name] = found
         out.append(block)
     return "".join(out), notes, keys
 
@@ -181,6 +189,25 @@ def remove_restrictions(main_text: str) -> tuple[str, list[str]]:
     """
     text, notes, _keys = _remove(main_text, milters=False)
     return text, notes
+
+
+def _rspamd_notes(state: PostfixState, can_disable: bool, changed: dict[str, list[str]]
+                  ) -> list[str]:
+    """Why rspamd entries are still there with the plan (rulings P40 and P41)."""
+    notes: list[str] = []
+    signs = remote = False
+    for name in MILTER_PARAMS:
+        gone = Counter(note.removeprefix(f"{name}: ") for note in changed.get(name, []))
+        for entry in Counter(rspamd_milters(state.main.get(name, ""))) - gone:
+            place = milter_place(entry)
+            if place == "remote":
+                remote = True
+            elif state.rspamd_dkim:
+                signs = True
+            elif can_disable or place == "unknown":
+                notes.append(f"main.cf: {name} keeps an rspamd entry that the plan cannot "
+                             f"remove: {entry}")
+    return [RSPAMD_STAYS] * signs + [RSPAMD_REMOTE] * remote + notes
 
 
 def _loopback(host: str) -> tuple[str, str]:
@@ -274,15 +301,16 @@ def build_plan(state: PostfixState, findings: Sequence[Finding],
         disable = public
     notes: list[str] = []
     main_new: str | None = None
-    main_keys: list[str] = []
+    changed: dict[str, list[str]] = {}
     removable = {f.kind for f in findings if f.can_disable}
     if removable & _MAIN_KINDS:
-        text, removals, main_keys = _remove(state.main_text, milters="rspamd" in removable)
+        text, removals, changed = _remove(state.main_text, milters="rspamd" in removable)
         if removals:
             main_new = text
             notes.extend(f"main.cf: remove {r}" for r in removals)
-    if state.rspamd_dkim and any(f.kind == "rspamd" for f in findings):
-        notes.append(RSPAMD_STAYS)
+    main_keys = list(changed)
+    rspamd_notes = _rspamd_notes(state, "rspamd" in removable, changed)
+    notes.extend(rspamd_notes)
     notes.extend(f"rspamd counts as the DKIM signer: cannot read {what}"
                  for what in state.rspamd_unread)
     if not todo and not disable:
@@ -325,7 +353,7 @@ def build_plan(state: PostfixState, findings: Sequence[Finding],
     for f in findings:
         if f.kind == "dkim-signer":
             notes.append(f"DKIM: {DKIM_NOTE}")
-        elif not f.can_disable and not (f.kind == "rspamd" and state.rspamd_dkim):
+        elif not f.can_disable and not (f.kind == "rspamd" and rspamd_notes):
             notes.append(f"keep for now: {f.description} (needs: {f.replaced_by})")
     return Plan("".join(lines), notes, [(s.name, s.type) for s in disable],
                 [(f"{h}:{p}", "inet") for h, _x, p, _a in todo], main_new, main_keys)

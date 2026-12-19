@@ -12,8 +12,9 @@ import socket
 import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from ipaddress import IPv4Network, IPv6Network, ip_network
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from pathlib import Path
+from typing import Literal
 
 from asspng.net.ipnet import IPNetwork
 
@@ -230,13 +231,39 @@ def milter_entries(value: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _milter_address(entry: str) -> str:
+    """``inet:HOST:PORT`` or ``unix:PATH``, also when the entry is in ``{ }``."""
+    if entry.startswith("{"):
+        entry = entry[1:].removesuffix("}")
+    return re.split(r"[\s,]", entry.strip(), maxsplit=1)[0]
+
+
 def is_rspamd_milter(entry: str) -> bool:
-    """Whether the entry names rspamd or has its port (``inet:HOST:11332``, also in ``{ }``)."""
-    name = re.split(r"[\s,}]", entry.lstrip("{ \t\r\n"), maxsplit=1)[0]
-    return "rspamd" in entry.lower() or bool(_RSPAMD_PORT.fullmatch(name))
+    """Whether the entry names rspamd or has its port (``inet:HOST:11332``)."""
+    return "rspamd" in entry.lower() or bool(_RSPAMD_PORT.fullmatch(_milter_address(entry)))
 
 
-_RSPAMD_KEYS = re.compile(r"^\s*(path|selector|domain|selector_map|path_map)\b", re.M)
+def milter_place(entry: str) -> Literal["local", "remote", "unknown"]:
+    """Where the milter runs: a unix socket, ``localhost`` and loopback addresses are local.
+    Unknown: no host, or a ``$parameter`` in its place."""
+    kind, _, rest = _milter_address(entry).partition(":")
+    if kind.lower() == "unix":
+        return "local"
+    host = rest.rpartition(":")[0].strip("[]").lower()
+    if kind.lower() != "inet" or not host or "$" in host:
+        return "unknown"
+    try:
+        return "local" if host == "localhost" or ip_address(host).is_loopback else "remote"
+    except ValueError:
+        return "remote"
+
+
+def rspamd_milters(value: str) -> list[str]:
+    """The rspamd entries of a milter list, each on one line."""
+    entries = (" ".join(value[start:end].split()) for start, end in milter_entries(value))
+    return [entry for entry in entries if is_rspamd_milter(entry)]
+
+
 _RSPAMD_ENABLED = re.compile(r"(?:^|[;,])\s*enabled\b\s*=?\s*(\w*)", re.M | re.I)
 _RSPAMD_SECTION = re.compile(r"\bdkim_signing\"?\s*[=:]?\s*\{")
 # A comment of rspamd's UCL files, or a quoted string (kept: it may hold "#" or "/*").
@@ -267,10 +294,11 @@ def _switched(text: str) -> bool | None:
 
 
 def _rspamd_signs(rspamd_dir: Path, key_dir: Path) -> tuple[bool, list[str]]:
-    """Whether rspamd signs outgoing mail, and what could not be read (ruling P40).
+    """Whether rspamd signs outgoing mail, and what could not be read (rulings P40 and P41).
 
-    Removing the milter of a signer silently breaks DKIM, so in doubt rspamd signs: files that
-    contradict each other and everything unreadable count as signing. Key files count because
+    Removing the milter of a signer silently breaks DKIM, so in doubt rspamd signs: any setting
+    in a ``dkim_signing.conf`` without ``enabled = false`` (keys may be in files, Redis or
+    tables), files that contradict each other and everything unreadable. Key files count because
     the stock module signs with the keys in its default directory without any local setting;
     only an explicit ``enabled = false`` in ``dkim_signing.conf`` overrules them.
     """
@@ -287,11 +315,12 @@ def _rspamd_signs(rspamd_dir: Path, key_dir: Path) -> tuple[bool, list[str]]:
         return _UCL_COMMENT.sub(lambda m: m.group() if m.group()[0] == '"' else " ", text)
 
     signs = off = False
-    for sub in ("local.d", "override.d"):  # the second one has priority
+    for sub in ("local.d", "override.d"):
         text = read(rspamd_dir / sub / "dkim_signing.conf")
-        enabled = _switched(text)
-        signs |= enabled is not False and bool(_RSPAMD_KEYS.search(text))
-        off = off if enabled is None else not enabled
+        if _switched(text) is False:
+            off = True
+        elif text.strip():
+            signs = True
     for name in ("rspamd.conf.local", "rspamd.conf.override"):
         text = read(rspamd_dir / name)
         signs |= any(_switched(text[section.end():]) is not False
@@ -338,7 +367,7 @@ def read_state(run: Run = subprocess.run, etc: Path = Path("/etc/postfix"), *,
 
 def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
     """Report what ASSP-NG makes redundant; ``can_disable`` only when its feature exists, and
-    for rspamd only when it does not sign outgoing mail."""
+    for rspamd only when it runs on this host and does not sign outgoing mail."""
     findings: list[Finding] = []
 
     def add(kind: str, description: str, replaced_by: str, needs: set[str]) -> None:
@@ -365,10 +394,12 @@ def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
         add("postgrey", "postgrey policy service (port 10023 or postgrey socket) in "
             "the smtpd restrictions", "greylisting", {"greylisting"})
     milters = [main[k] for k in MILTER_PARAMS if k in main]
-    if any(is_rspamd_milter(value[start:end])
-           for value in milters for start, end in milter_entries(value)):
-        findings.append(Finding("rspamd", "rspamd milter in smtpd_milters/non_smtpd_milters",
-                                "spam checks", "spam" in features and not state.rspamd_dkim))
+    rspamd = [entry for value in milters for entry in rspamd_milters(value)]
+    if rspamd:
+        local = any(milter_place(entry) == "local" for entry in rspamd)
+        findings.append(Finding(
+            "rspamd", "rspamd milter in smtpd_milters/non_smtpd_milters", "spam checks",
+            "spam" in features and local and not state.rspamd_dkim))
     if any("clamav" in value for value in milters):
         add("clamav-milter", "clamav-milter in the milters", "ClamAV check", {"antivirus"})
     amavis = _amavis_parts(state)

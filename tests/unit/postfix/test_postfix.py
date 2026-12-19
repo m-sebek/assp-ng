@@ -1685,10 +1685,12 @@ def main_only_plan(text: str) -> Plan:
      "    {inet:[::1]:11332,\n      { default_action = accept }}\n",
      " = { unix:/run/clamav/milter, connect_timeout=10s }\n",
      ["{inet:[::1]:11332, { default_action = accept }}"]),
-    # named by host or socket, in any case
-    (" = inet:RSPAMD.example.net:9900, INET:127.0.0.1:11332, unix:/run/Rspamd/m.sock, "
+    # named by port or socket, in any case
+    (" = INET:127.0.0.1:11332, unix:/run/Rspamd/m.sock, inet:[LocalHost]:11332, "
      "inet:localhost:8891\n", " = inet:localhost:8891\n",
-     ["inet:RSPAMD.example.net:9900", "INET:127.0.0.1:11332", "unix:/run/Rspamd/m.sock"]),
+     ["INET:127.0.0.1:11332", "unix:/run/Rspamd/m.sock", "inet:[LocalHost]:11332"]),
+    (" = {inet:localhost:11332}, unix:${queue_directory}/rspamd/milter.sock\n", " =\n",
+     ["{inet:localhost:11332}", "unix:${queue_directory}/rspamd/milter.sock"]),
     # comment lines inside the value survive, and no entry moves into one
     (" =\n    # spam filter\n    inet:localhost:11332, unix:/run/clamav/milter\n",
      " =\n    # spam filter\n    unix:/run/clamav/milter\n", ["inet:localhost:11332"]),
@@ -1730,12 +1732,72 @@ def test_a_milter_that_only_contains_11332_is_not_rspamd(value: str) -> None:
     assert not any("rspamd" in note for note in plan.notes)
 
 
-def test_half_a_milter_entry_is_never_removed() -> None:
-    """The comment line ends what the assistant edits, so the entry is cut in two there."""
-    text = ("smtpd_milters = unix:/run/clamav/milter, { inet:localhost:11332,\n"
-            "# slow host\n"
-            "    connect_timeout=10s }\n")
-    assert main_only_plan(text).main_text_new is None
+KEPT = "main.cf: {} keeps an rspamd entry that the plan cannot remove: {}"
+RSPAMD_REMOTE = ("rspamd stays: it runs on another host, so whether it signs outgoing mail "
+                 "(DKIM) cannot be checked here")
+
+
+@pytest.mark.parametrize("text, left", [
+    # the comment in the first column ends what the assistant edits, Postfix reads on
+    ("smtpd_milters = unix:/run/clamav/milter, { inet:localhost:11332,\n"
+     "# slow host\n"
+     "    connect_timeout=10s }\n", "{ inet:localhost:11332, connect_timeout=10s }"),
+    ("smtpd_milters = unix:/run/clamav/milter,\n"
+     "# spam\n"
+     "    inet:localhost:11332\n", "inet:localhost:11332"),
+    # an address that only Postfix can expand, or with no host at all
+    ("smtpd_milters = $rspamd_milter\n", "$rspamd_milter"),
+    ("smtpd_milters = inet:$filter_host:11332\n", "inet:$filter_host:11332"),
+    ("smtpd_milters = {inet:${filter_host}:11332}\n", "{inet:${filter_host}:11332}"),
+    ("smtpd_milters = inet:11332\n", "inet:11332"),
+])
+def test_an_entry_that_cannot_be_removed_is_named(text: str, left: str) -> None:
+    plan = main_only_plan(text)
+    assert plan.main_text_new is None
+    assert KEPT.format("smtpd_milters", left) in plan.notes
+    assert not any("remove smtpd_milters" in note for note in plan.notes)
+
+
+def test_only_a_part_of_the_rspamd_entries_can_be_removed() -> None:
+    text = ("smtpd_milters = unix:/run/rspamd/milter.sock,\n"
+            "# spam\n"
+            "    inet:localhost:11332\n"
+            "non_smtpd_milters = inet:localhost:11332\n")
+    plan = main_only_plan(text)
+    assert plan.main_text_new == ("smtpd_milters =\n"
+                                  "# spam\n"
+                                  "    inet:localhost:11332\n"
+                                  "non_smtpd_milters =\n")
+    assert plan.notes == ["main.cf: remove smtpd_milters: unix:/run/rspamd/milter.sock",
+                          "main.cf: remove non_smtpd_milters: inet:localhost:11332",
+                          KEPT.format("smtpd_milters", "inet:localhost:11332")]
+
+
+def test_the_last_definition_of_a_parameter_decides_what_is_left() -> None:
+    """Postfix uses the last one; what goes from an earlier one does not help."""
+    plan = main_only_plan("smtpd_milters = inet:localhost:11332\n"
+                          "smtpd_milters =\n"
+                          "# spam\n"
+                          "    inet:localhost:11332\n")
+    assert KEPT.format("smtpd_milters", "inet:localhost:11332") in plan.notes
+
+
+@pytest.mark.parametrize("remote", [
+    "inet:192.0.2.7:11332", "inet:[2001:db8::7]:11332", "inet:filter.example.net:11332",
+    "inet:RSPAMD.example.net:9900", "inet:localhost.example.net:11332",
+    "{ inet:192.0.2.7:11332, connect_timeout=10s }",
+])
+def test_an_rspamd_on_another_host_stays(remote: str) -> None:
+    """Ruling P41: whether it signs cannot be checked from here."""
+    text = f"smtpd_milters = {remote}\nnon_smtpd_milters = {remote}\n"
+    plan = main_only_plan(text)
+    assert plan.main_text_new is None
+    assert plan.notes[0] == RSPAMD_REMOTE and plan.notes.count(RSPAMD_REMOTE) == 1
+    assert len(plan.notes) == 2 and "nothing to change" in plan.notes[1]
+    # next to a local one only the local one goes
+    mixed = main_only_plan(f"smtpd_milters = inet:localhost:11332, {remote}\n")
+    assert mixed.main_text_new == f"smtpd_milters = {remote}\n"
+    assert mixed.notes == ["main.cf: remove smtpd_milters: inet:localhost:11332", RSPAMD_REMOTE]
 
 
 @pytest.mark.parametrize("before, after", [
@@ -1767,14 +1829,23 @@ NESTED = ("domain {\n  example.org {\n    selectors [ { selector = \"a\"; path =
     ({}, [], False),
     ({}, ["example.org.dkim.key"], True),  # the stock module signs with its default path
     ({}, ["README", "example.org.dkim.pub"], False),
-    ({"local.d/dkim_signing.conf": "allow_username_mismatch = true;\n"}, [], False),
+    # ruling P41: any active line counts, whatever it sets
+    ({"local.d/dkim_signing.conf": "allow_username_mismatch = true;\n"}, [], True),
+    ({"local.d/dkim_signing.conf": "use_redis = true;\n"}, [], True),
+    ({"override.d/dkim_signing.conf": 'signing_table = "/etc/rspamd/signing";\n'}, [], True),
+    ({"override.d/dkim_signing.conf": '.include "/etc/rspamd/dkim.inc"\n'}, [], True),
+    ({"local.d/dkim_signing.conf": "\n  \n# path = x;\n/* use_redis = true;\n*/\n"}, [], False),
+    ({"local.d/dkim_signing.conf": "use_redis = true;\n" + OFF}, [], False),
     # an explicit "enabled = false" counts more than key files
     ({"local.d/dkim_signing.conf": OFF}, ["example.org.dkim.key"], False),
     ({"override.d/dkim_signing.conf": "enabled = false; # since 2025\n"}, ["a.key"], False),
-    ({"local.d/dkim_signing.conf": OFF, "override.d/dkim_signing.conf": "sign_local = true;\n"},
+    ({"local.d/dkim_signing.conf": OFF, "override.d/dkim_signing.conf": "# nothing\n"},
      ["a.key"], False),
-    ({"local.d/dkim_signing.conf": OFF, "override.d/dkim_signing.conf": "enabled = true;\n"},
-     ["a.key"], True),
+    # each file counts alone
+    ({"local.d/dkim_signing.conf": OFF, "override.d/dkim_signing.conf": "sign_local = true;\n"},
+     [], True),
+    ({"local.d/dkim_signing.conf": "use_redis = true;\n", "override.d/dkim_signing.conf": OFF},
+     [], True),
     ({"local.d/dkim_signing.conf": "# " + OFF}, ["a.key"], True),
     ({"local.d/dkim_signing.conf": "/*\n" + OFF + "*/\n"}, ["a.key"], True),
     ({"local.d/dkim_signing.conf": OFF + "enabled = true;\n"}, ["a.key"], True),
@@ -1904,6 +1975,36 @@ def test_plan_keeps_the_milter_of_an_rspamd_that_signs(rich: Setup) -> None:
     # the other removals go on without it
     (rich.etc / "main.cf").write_text(MAIN_CF + "smtpd_milters = inet:localhost:11332\n")
     assert make_plan(rich).main_text_new == MAIN_CF_NEW + "smtpd_milters = inet:localhost:11332\n"
+
+
+def test_check_keeps_an_rspamd_on_another_host(plain: Setup) -> None:
+    state = plain.state()
+    state.main["smtpd_milters"] = "inet:192.0.2.7:11332"
+    (finding,) = by_kind(detect(state, FEATURES), "rspamd")
+    assert not finding.can_disable
+    plan = build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS)
+    assert RSPAMD_REMOTE in plan.notes
+    assert not any(n.startswith("keep for now: rspamd") for n in plan.notes)
+    # a signer on this host and another one elsewhere: both reasons
+    state.rspamd_dkim = True
+    state.main["smtpd_milters"] += ", inet:localhost:11332"
+    plan = build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS)
+    assert RSPAMD_STAYS in plan.notes and RSPAMD_REMOTE in plan.notes
+
+
+def test_apply_accepts_an_rspamd_on_another_host(rich: Setup) -> None:
+    """The guard looks for what the plan removes, not for every rspamd."""
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    both = "inet:localhost:11332, inet:192.0.2.7:11332"
+    (rich.etc / "main.cf").write_text(
+        RSPAMD_MAIN_CF.replace("smtpd_milters = inet:localhost:11332", f"smtpd_milters = {both}"))
+    planned = rich.run.override[("planned", "-n")]
+    rich.run.override[("planned", "-n")] = planned.replace(
+        "milters =\n", "milters = inet:192.0.2.7:11332\n")
+    run_apply(rich)
+    text = (rich.etc / "main.cf").read_text()
+    assert text.count("smtpd_milters = inet:192.0.2.7:11332\n") == 2 and "localhost" not in text
 
 
 def test_an_integrated_host_is_told_why_rspamd_stays(rich: Setup) -> None:
