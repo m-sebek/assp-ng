@@ -228,6 +228,25 @@ async def test_a_message_that_a_check_objects_to_feeds_nothing(
     assert learned(proxy.deps.services.lists) == set()
 
 
+async def test_a_message_that_only_test_mode_let_through_feeds_nothing(
+        proxy_with: StartProxy, cert_store: CertificateStore, etc_dir: Path) -> None:
+    """Ruling P37. Test mode is a setting of the recipient, here of the partner's domain."""
+    write_layer(etc_dir, "domain.d", "firma.sk", "testmode = true\n")
+    check = ContentCheck(CheckResult(True, reason="no", reply=REJECTED), Phase.BODY)
+    proxy = await submission(proxy_with, cert_store, checks=[check])
+    lists = proxy.deps.services.lists
+    async with proxy.dialog() as c:
+        await log_in(c)
+        assert await write(c, [OTHER]) == REJECTED  # not in test mode
+        assert await write(c) == QUEUED
+        assert learned(lists) == set()
+        check.result = None
+        assert await write(c) == QUEUED  # a clean one of the same domain
+        assert learned(lists) == FED
+    assert [record.result for record in proxy.maillog] == [
+        "rejected", "accepted-test", "accepted"]
+
+
 # --- a client without a login -----------------------------------------------------------------
 
 

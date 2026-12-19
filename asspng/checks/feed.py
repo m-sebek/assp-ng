@@ -53,7 +53,8 @@ def feed_whitelist(ctx: CheckContext, policies: PolicyResolver) -> int:
 
 def _feed(ctx: CheckContext, txn: TransactionInfo, services: CheckServices,
           policies: PolicyResolver) -> int:
-    if txn.mail_from is None or txn.warn:
+    # A message that only test mode let through counts as refused (ruling P37).
+    if txn.mail_from is None or txn.warn or txn.would_reject:
         return 0
     domains = services.domains()
     sender = _mailbox(txn.mail_from)

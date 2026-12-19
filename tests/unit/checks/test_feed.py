@@ -65,7 +65,8 @@ class Sent:
                  sender: str | Address = JANO, header: str | bytes = "",
                  entries: Sequence[str | ListEntry] = (), default: Layer | None = None,
                  layers: Mapping[str, Layer] | None = None, trusted: bool = False,
-                 warn: bool = False, available: bool = True) -> None:
+                 warn: bool = False, would_reject: Sequence[str] = (),
+                 available: bool = True) -> None:
         clock = FakeClock(NOW)
         env = make(etc_dir, clock)
         layers = layers or {}
@@ -92,6 +93,7 @@ class Sent:
             txn.recipients.append(address)
         txn.header = header.encode() if isinstance(header, str) else header
         txn.warn = warn
+        txn.would_reject.extend(would_reject)
 
     def feed(self) -> list[Call]:
         count = feed_whitelist(self.ctx, self.policies)
@@ -235,6 +237,11 @@ def test_a_message_to_many_recipients_feeds_nothing(etc_dir: Path) -> None:
 
 def test_a_suspicious_message_feeds_nothing(etc_dir: Path) -> None:
     assert Sent(etc_dir, warn=True).feed() == []
+
+
+def test_a_message_that_only_test_mode_let_through_feeds_nothing(etc_dir: Path) -> None:
+    """Ruling P37: without test mode it would not have been delivered."""
+    assert Sent(etc_dir, would_reject=["regex_black: spam pattern"]).feed() == []
 
 
 @pytest.mark.parametrize("header", [
