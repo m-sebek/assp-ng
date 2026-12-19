@@ -620,7 +620,7 @@ Rules (§7.1, 7.2), all settings read from `policies.for_recipient(mail_from)`:
 - `whitelist.auto`; a login, or a trusted session with `whitelist.auto_trusted`;
 - `mail_from` is an address in a local domain; with a login, the login contains `@` and its normalised domain is the sender's;
 - `len(txn.recipients) <= whitelist.auto_max_recipients`; `txn.warn` is False;
-- no `Auto-Submitted` other than `no` (parameters ignored), no `Precedence` of `bulk`, `junk`, `list`, `auto_reply`, no `List-Unsubscribe`;
+- no `Auto-Submitted` other than `no` (parameters ignored), no `Precedence` of `bulk`, `junk`, `list`, `auto_reply`, `auto-reply`, `autoreply`, no `List-Unsubscribe`, `X-Autoreply` or `X-Autorespond`, no `Content-Type` of `multipart/report` (ruling P38), and `txn.would_reject` is empty (ruling P37);
 - the sender is not redlisted;
 - each recipient: not in a local domain, no address literal, not redlisted, no blacklist entry in effect for it in the target scope (`mailbox`, `"@domain"` or `""`).
 - Scope text: `user:<mail_from key>`, `domain:<its domain>` or `server`.

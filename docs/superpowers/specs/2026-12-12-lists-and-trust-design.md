@@ -387,8 +387,11 @@ A message adds its external envelope recipients when all of this holds:
 - the MTA accepted the message with `250`;
 - it has at most 50 recipients;
 - it is not automatic or bulk: no `Auto-Submitted:` other than `no`, no `Precedence:` of `bulk`,
-  `junk`, `list` or `auto_reply`, no `List-Unsubscribe:` (the last two are my call);
-- ASSP-NG did not mark it as suspicious;
+  `junk`, `list` or `auto_reply` (also `auto-reply`, `autoreply`), no `List-Unsubscribe:`, no
+  `X-Autoreply:` or `X-Autorespond:`, and its `Content-Type:` is not `multipart/report` (all but
+  the first are my call). The last one is a read receipt or a delivery report: a spammer could
+  otherwise whitelist itself by asking for a receipt, which some mail clients send by themselves;
+- ASSP-NG did not mark it as suspicious, and it did not pass only because of test mode;
 - no blacklist entry is in effect for the recipient in that scope.
 
 Why trusted networks are excluded: web sites send confirmations to whatever address a visitor
