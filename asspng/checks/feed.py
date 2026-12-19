@@ -23,15 +23,18 @@ from asspng.domains.index import DomainIndex
 from asspng.lists.index import ListIndex
 from asspng.lists.model import ListName, scopes_of
 from asspng.smtp.address import Address, AddressError, normalize_domain
-from asspng.smtp.headers import field_values
+from asspng.smtp.headers import field_values, fields_named
 
 _log = logging.getLogger(__name__)
 
-# The word of a Precedence: field that no person sends; "" is an unreadable one
-_BULK = frozenset({"", "bulk", "junk", "list", "auto_reply"})
-_MAX_VALUE = 998  # a longer field value is not read (RFC 5322 line length)
-_COMMENT_PART = re.compile(r"\\.?|[()]|[^\\()]+", re.DOTALL)
+# The Precedence: of mail that no person sends
+_BULK = frozenset({"bulk", "junk", "list", "auto_reply", "auto-reply", "autoreply"})
+# Fields that only such mail has, whatever they say
+_AUTOMATIC_FIELDS = ("List-Unsubscribe", "X-Autoreply", "X-Autorespond")
+_REPORT = re.compile(r"multipart[ \t]*/[ \t]*report")  # a Content-Type:, see ``_bare``
 _WORD = re.compile(r"[a-z0-9!#$%&'*+.^_`{|}~-]+")  # a token of RFC 2045, in lower case
+_MAX_VALUE = 998  # so much of a field value is read (RFC 5322 line length)
+_PART = re.compile(r"\\.?|[();]|[^\\();]+", re.DOTALL)
 
 
 def feed_whitelist(ctx: CheckContext, policies: PolicyResolver) -> int:
@@ -131,20 +134,29 @@ def _is_local(domains: DomainIndex, key: str) -> bool:
 
 def _is_automatic(header: bytes) -> bool:
     """Whether a program or a mailing list sent the message (RFC 3834), or may have: an
-    unreadable field counts. Every occurrence of a field is read."""
-    return (any(_word(value) != "no" for value in field_values(header, "Auto-Submitted"))
-            or any(_word(value) in _BULK for value in field_values(header, "Precedence"))
-            or bool(field_values(header, "List-Unsubscribe")))
+    unreadable ``Auto-Submitted`` or ``Precedence`` counts. Every occurrence of a field is read.
+
+    A receipt or a delivery report counts, too (ruling P38): anybody gets one by asking for it,
+    and some mail clients send it over the user's login without asking him."""
+    return (any(_bare(value) != "no" for value in field_values(header, "Auto-Submitted"))
+            or any(_is_bulk(_bare(value)) for value in field_values(header, "Precedence"))
+            or any(fields_named(header, _AUTOMATIC_FIELDS))
+            or any(_REPORT.fullmatch(_bare(value))
+                   for value in field_values(header, "Content-Type")))
 
 
-def _word(value: str) -> str:
-    """The single word of a field value in lower case, without comments (they may be nested)
-    and parameters; "" when the value has another form."""
-    if len(value) > _MAX_VALUE:
-        return ""
+def _is_bulk(precedence: str) -> bool:
+    return precedence in _BULK or _WORD.fullmatch(precedence) is None
+
+
+def _bare(value: str) -> str:
+    """A field value in lower case, up to its parameters and without comments (they may be
+    nested, and a blank takes their place). "" when that cannot be told: a comment does not
+    begin or end, or neither the value nor the part before its parameters ends within
+    ``_MAX_VALUE`` characters."""
     kept: list[str] = []
     depth = 0
-    for part in _COMMENT_PART.findall(value):
+    for part in _PART.findall(value, 0, _MAX_VALUE):
         if part == "(":
             depth += 1
             kept.append(" ")
@@ -153,8 +165,10 @@ def _word(value: str) -> str:
             if depth < 0:
                 return ""
         elif not depth:
+            if part == ";":  # a boundary may hold anything, also a bracket
+                break
             kept.append(part)
-    if depth:
-        return ""
-    word = "".join(kept).partition(";")[0].strip(" \t").lower()
-    return word if _WORD.fullmatch(word) else ""
+    else:
+        if depth or len(value) > _MAX_VALUE:
+            return ""
+    return "".join(kept).strip(" \t").lower()

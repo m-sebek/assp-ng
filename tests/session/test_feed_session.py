@@ -247,6 +247,41 @@ async def test_a_message_that_only_test_mode_let_through_feeds_nothing(
         "rejected", "accepted-test", "accepted"]
 
 
+REPORT = ["Content-Type: multipart/report; report-type=disposition-notification;",
+          ' boundary="------------mdn080400050308060000000001"']
+RECEIPT = "\r\n".join([  # what a mail client sends for its user when a sender asks for it
+    "Message-ID: <5f1c4d1e-receipt@example.org>", "Date: Mon, 14 Dec 2026 10:05:00 +0100",
+    "MIME-Version: 1.0", "User-Agent: Mozilla Thunderbird", f"From: Alice <{USER}>",
+    f"To: {PARTNER}", "Subject: Return Receipt (displayed) - invoice",
+    f"References: <1@{PARTNER.partition('@')[2]}>", *REPORT, "",
+    "--------------mdn080400050308060000000001", "Content-Type: text/plain; charset=UTF-8", "",
+    "This is a Return Receipt for the mail that you sent.", "",
+    "--------------mdn080400050308060000000001",
+    "Content-Type: message/disposition-notification; name=MDNPart2.txt", "",
+    f"Final-Recipient: rfc822;{USER}", f"Original-Message-ID: <1@{PARTNER.partition('@')[2]}>",
+    "Disposition: manual-action/MDN-sent-manually; displayed", "",
+    "--------------mdn080400050308060000000001--", ""]).encode()
+
+
+async def test_a_read_receipt_feeds_nothing(
+        proxy_with: StartProxy, cert_store: CertificateStore) -> None:
+    """Ruling P38: a spammer asks for it with ``Disposition-Notification-To:``, and the user's
+    mail client sends it over the user's login. A user who passes one on writes himself."""
+    proxy = await submission(proxy_with, cert_store)
+    lists = proxy.deps.services.lists
+    async with proxy.dialog() as c:
+        await log_in(c)
+        assert await write(c, message=RECEIPT) == QUEUED
+        assert learned(lists) == set()
+        attached = mail(USER, "MIME-Version: 1.0", "Content-Type: multipart/mixed; boundary=b")
+        attached += b"\r\n".join([b"--b", b"Content-Type: message/rfc822", b"", RECEIPT, b"--b",
+                                  "\r\n".join([*REPORT, "", ""]).encode(), b"--b--", b""])
+        assert await write(c, message=attached) == QUEUED
+        assert learned(lists) == FED
+    sent = cast(FakeBackend, proxy.fake).messages
+    assert [message.count(b"multipart/report") for message in sent] == [1, 2]
+
+
 # --- a client without a login -----------------------------------------------------------------
 
 

@@ -249,9 +249,22 @@ def test_a_message_that_only_test_mode_let_through_feeds_nothing(etc_dir: Path) 
     "Auto-Submitted: (a (nested \\) ) comment) no", "Auto-Submitted: no; owner=jano",
     "Auto-Submitted:\r\n\tno", "Auto-Submitted: no\r\nAuto-Submitted: No",
     "Precedence: first-class", "Precedence: normal (bulk)", "Precedence: special-delivery; list",
-    "X-Precedence: bulk", "X-Auto-Submitted: auto-generated",
+    "X-Precedence: bulk", "X-Auto-Submitted: auto-generated", "Auto-Submitted: no; x=(",
     "List-Unsubscribe-Post: List-Unsubscribe=One-Click", "List-Id: <list.example.sk>",
     "Subject: Precedence: bulk", "Subject: x\r\n List-Unsubscribe: <mailto:x@example.sk>",
+    "X-Autoreply-To: x@example.sk", f"Disposition-Notification-To: {JANO}",
+    "Content-Type: text/plain; charset=utf-8", "Content-Type: multipart/mixed; boundary=b",
+    "Content-Type: multipart/alternative; boundary=b",
+    "Content-Type: multipart/signed; micalg=pgp-sha256; boundary=b",
+    'Content-Type: multipart/mixed (multipart/report); x="multipart/report"; boundary=b',
+    "Content-Type: multipart/reports", "Content-Type: multipart/x-report",
+    "X-Content-Type: multipart/report",
+    # broken, which is no sign of automatic mail
+    "Content-Type:", "Content-Type: multipart", "Content-Type: multipart/report (",
+    "Content-Type: multipart/report)", "Content-Type: multipart/report/x",
+    "Content-Type: multi part/report", "Content-Type: ; multipart/report",
+    'Content-Type: "multipart/report"', "Content-Type: multipart/report\xa0",
+    pytest.param(f"Content-Type: multipart/report{' ' * 1000}x", id="long type"),
 ])
 def test_a_personal_message_feeds(etc_dir: Path, header: str) -> None:
     assert Sent(etc_dir, header=f"From: {JANO}\r\n{header}\r\n").feed() == FED
@@ -267,12 +280,27 @@ def test_a_personal_message_feeds(etc_dir: Path, header: str) -> None:
     "Auto-Submitted: no)", "Auto-Submitted: no)(", "Auto-Submitted: no (\\)",
     "Auto-Submitted: no, auto-replied", "Auto-Submitted: no no", "Auto-Submitted: n(x)o",
     'Auto-Submitted: "no"', "Auto-Submitted: no\\", "Auto-Submitted: no\xa0",
-    "Auto-Submitted: \uff4eo", f"Auto-Submitted: no ({'x' * 1000})",
+    "Auto-Submitted: \uff4eo",
+    pytest.param(f"Auto-Submitted: no ({'x' * 1000})", id="long comment"),
+    pytest.param(f"Auto-Submitted: no ({'x' * 1000}); x=y", id="late parameter"),
+    pytest.param(f"Auto-Submitted: no{' ' * 1000}, auto-replied", id="long value"),
     "Precedence: bulk", "Precedence: Junk", "precedence : LIST", "Precedence: auto_reply",
     "Precedence: bulk (really)", "Precedence: (first-class) bulk", "Precedence: bulk; x=y",
     "Precedence: first-class\r\nPrecedence: bulk", "Precedence: bulk\r\nPrecedence: first-class",
     "Precedence:", "Precedence: bulk, list", "Precedence: first-class (",
     "List-Unsubscribe: <https://example.sk/out>", "list-unsubscribe :",
+    # ruling P38: a spammer gets a read receipt by asking for it
+    "Precedence: auto-reply", "Precedence: AutoReply (x)",
+    "X-Autoreply: yes", "X-Autoreply: no", "x-autoreply :", "X-Autorespond: yes",
+    "X-Autorespond: no", "X-AutoRespond:",
+    "Content-Type: multipart/report; report-type=disposition-notification; boundary=b",
+    "Content-Type: multipart/report", "content-type : Multipart/REPORT;boundary=b",
+    "Content-Type:\r\n\tmultipart/report;\r\n\tboundary=b",
+    "Content-Type: (a (b)) multipart (c) / (d) report (e); boundary=b",
+    'Content-Type: multipart/report; boundary="=_(1"', "Content-Type: multipart/report; x=)",
+    pytest.param(f"Content-Type: multipart/report; x={'x' * 1000}", id="long parameter"),
+    "Content-Type: text/plain\r\nContent-Type: multipart/report",
+    "Content-Type: multipart/report\r\nContent-Type: text/plain",
 ])
 def test_an_automatic_or_bulk_message_feeds_nothing(etc_dir: Path, header: str) -> None:
     assert Sent(etc_dir, header=f"From: {JANO}\r\n{header}\r\n").feed() == []
@@ -409,7 +437,8 @@ def test_fifty_recipients_cost_little(etc_dir: Path) -> None:
 @pytest.mark.parametrize("header", [
     "Precedence: " + "(" * 250_000, "Auto-Submitted: " + "\\" * 250_000,
     "Auto-Submitted: no (" + "x\r\n " * 60_000 + ")", "Precedence:a\r\n" * 18_000,
-    "Auto-Submitted: no\r\n" * 12_000, f"Precedence: a({'()' * 490})\r\n" * 255])
+    "Auto-Submitted: no\r\n" * 12_000, f"Precedence: a({'()' * 490})\r\n" * 255,
+    f"Content-Type: a({'()' * 489})\r\n" * 255], ids=lambda header: header[:24])
 def test_a_full_header_costs_little(etc_dir: Path, header: str) -> None:
     """A header holds at most 256 KiB, and it is read on the event loop."""
     assert len(header) < 256 * 1024
