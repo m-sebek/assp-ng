@@ -136,7 +136,8 @@ class PenaltyBox:
 class PenaltyBoxCheck:
     """Refuse connections from blocked networks (port-25 listeners only). A relay network
     (spec 5.4) is never refused: it collects no IP score itself, and its network may be
-    blocked for another host in it (or by hand)."""
+    blocked for another host in it (or by hand). Neither is a client that the lists vouch for
+    (lists design, spec 5.4), for the same reasons."""
 
     name = "penalty_box"
     phases = frozenset({Phase.CONNECT})
@@ -146,7 +147,7 @@ class PenaltyBoxCheck:
         self._box = box
 
     async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
-        if ctx.session.listener.kind is not ListenerKind.SMTP:
+        if ctx.session.listener.kind is not ListenerKind.SMTP or ctx.session.vouched:
             return NEUTRAL
         net = ctx.session.net_key
         status = await self._box.status(net)

@@ -164,7 +164,7 @@ def _given(entry: ListEntry, status: Status) -> Level:
 # --- the gate (spec 5.1 and 5.5) --------------------------------------------------------------
 
 STATE_WAIT_S = 1.0  # for one operation of the state store
-_PROTECTED = "trust:net:"
+PROTECTED = "trust:net:"  # + the network: the state key of its protection
 _DAY_S = 86400
 
 
@@ -216,7 +216,7 @@ class Trust:
     async def protected(self, ctx: CheckContext, net: str) -> bool:
         if not _protect_days(ctx):
             return False
-        return bool(await _ask_state(ctx, ctx.state.get_hash(_PROTECTED + net)))
+        return bool(await _ask_state(ctx, ctx.state.get_hash(PROTECTED + net)))
 
 
 def _mailboxes(txn: TransactionInfo) -> list[str]:
@@ -225,7 +225,7 @@ def _mailboxes(txn: TransactionInfo) -> list[str]:
 
 async def _protect(ctx: CheckContext, net: str, days: int) -> None:
     """Note ``net`` in the state store, with the time of this message, the last trusted one."""
-    await ctx.state.set_hash(_PROTECTED + net, {"last": repr(ctx.clock())}, days * _DAY_S)
+    await ctx.state.set_hash(PROTECTED + net, {"last": repr(ctx.clock())}, days * _DAY_S)
     _log.info("s=%s trust: network %s is protected for %d days", ctx.session.session_id, net,
               days)
 

@@ -11,7 +11,7 @@ from typing import cast
 
 import pytest
 
-from asspng.checks.base import Phase
+from asspng.checks.base import NEUTRAL, Phase
 from asspng.checks.droplist import (
     DropList,
     DroplistCheck,
@@ -111,6 +111,20 @@ async def test_check_hit_and_reply(etc_dir: Path, fake_clock: FakeClock,
     assert res.ip_net == env.session.net_key
     env.session.relay = True  # a relay is checked by its message's origin at HEADER
     assert not (await check.run(env.ctx, Phase.CONNECT)).hit
+
+
+async def test_a_vouched_client_is_not_checked(etc_dir: Path, fake_clock: FakeClock,
+                                               tmp_path: Path) -> None:
+    env = Env(etc_dir, fake_clock)
+    drop = DropList.load(write(tmp_path / "d.json", ["192.0.2.0/24"]))
+    env.ctx.services = cast(CheckServices, _Services(drop))
+    env.session.vouched = True
+    assert await DroplistCheck().run(env.ctx, Phase.CONNECT) == NEUTRAL
+    # A vouched relay says nothing about the origin of the mail that it relays.
+    env.session.relay = True
+    env.txn.origin_ip, env.txn.origin_net = parse_ip("192.0.2.99"), "192.0.2.0/24"
+    res = await DroplistCheck().run(env.ctx, Phase.HEADER)
+    assert res.hit and res.reason == "originating network on Spamhaus DROP"
 
 
 async def test_check_miss(etc_dir: Path, fake_clock: FakeClock) -> None:

@@ -158,6 +158,9 @@ class SessionInfo:
     would_reject: list[str] = field(default_factory=list)
     early_data: bool = False
     relay: bool = False
+    # A server-wide whitelistip or noprocessingip entry held for the client when the session
+    # started (lists design, spec 5.4); in a relay session that is the relay, not the sender.
+    vouched: bool = False
     ptr: PtrResult | None = None
     flags: set[str] = field(default_factory=set)  # per-session markers
     # The session's outstanding SPF job per client network (ruling R33: at most one).
@@ -165,12 +168,12 @@ class SessionInfo:
 
 
 def spared_from_ip_score(session: SessionInfo) -> bool:
-    """Whether the client never collects IP score: trusted, exempt, authenticated, a relay
-    (the IP score of its messages goes to their originating network, spec 5.4) or a private
-    address. The session's own abuse scoring uses this; the check engine too, except that it
-    scores the originating network of a relay session's message."""
-    return (session.trusted or session.exempt or bool(session.auth_user) or session.relay
-            or is_private(session.client_ip))
+    """Whether the client never collects IP score: trusted, exempt, vouched for by the lists,
+    authenticated, a relay (the IP score of its messages goes to their originating network,
+    spec 5.4) or a private address. The session's own abuse scoring uses this; the check engine
+    too, except that it scores the originating network of a relay session's message."""
+    return (session.trusted or session.exempt or session.vouched or bool(session.auth_user)
+            or session.relay or is_private(session.client_ip))
 
 
 @dataclass

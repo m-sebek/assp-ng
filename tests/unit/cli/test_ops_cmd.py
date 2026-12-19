@@ -257,6 +257,41 @@ def test_pb_remove_forget_deletes_history(run: Callable[..., int], env: Env) -> 
     assert env.audits[1]["details"] == {"forget": True}
 
 
+def _protect(env: Env, net: str, left_s: int) -> None:
+    """What trusted mail notes (``asspng/checks/trust.py``)."""
+    asyncio.run(env.store.set_hash(f"trust:net:{net}", {"last": repr(time.time())}, left_s))
+
+
+def test_pb_show_tells_whether_trusted_mail_protects_the_network(
+        run: Callable[..., int], env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+    assert run("pb", "show", "192.0.2.7") == 0
+    assert "\nprotected no\n" in capsys.readouterr().out
+    _protect(env, "192.0.2.7/32", 29 * 86400 + 4 * 3600)
+    assert run("pb", "show", "192.0.2.7") == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert "protected yes, 29d 4h left" in lines
+    assert "network   192.0.2.7/32" in lines  # the values stay in one column
+    assert run("pb", "show", "192.0.2.8") == 0
+    assert "\nprotected no\n" in capsys.readouterr().out
+
+
+def test_pb_show_tells_no_protection_when_it_is_switched_off(
+        run: Callable[..., int], env: Env, etc_dir: Path,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    _protect(env, "192.0.2.7/32", 3600)
+    path = etc_dir / "assp-ng.toml"
+    path.write_text(path.read_text() + "\n[trust]\nprotect_days = 0\n")
+    assert run("pb", "show", "192.0.2.7") == 0
+    assert "\nprotected no\n" in capsys.readouterr().out
+
+
+def test_pb_remove_ends_the_protection(run: Callable[..., int], env: Env) -> None:
+    _protect(env, "192.0.2.9/32", 3600)
+    _protect(env, "192.0.2.10/32", 3600)
+    assert run("pb", "remove", "192.0.2.9") == 0
+    assert asyncio.run(env.store.keys("trust:*")) == ["trust:net:192.0.2.10/32"]
+
+
 def test_pb_list_shows_blocked_and_scored(run: Callable[..., int], env: Env,
                                           capsys: pytest.CaptureFixture[str]) -> None:
     run("pb", "block", "192.0.2.1", "--for", "1h")

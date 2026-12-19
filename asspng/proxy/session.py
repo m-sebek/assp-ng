@@ -147,6 +147,8 @@ class Session:
             invalid_recipients=0,
             # A relay network (spec 5.4); a client in the trusted networks too is trusted.
             relay=not trusted and client_ip in deps.config.relay,
+            # Once: a change of the lists during the session does not change it.
+            vouched=deps.services.lists.index.vouched(client_ip, deps.clock()),
         )
         self._tap = SessionTap(self.id, deps.debug_rules, deps.debug_log,
                                self._int("debug.ring_lines"))

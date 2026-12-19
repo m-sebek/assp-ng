@@ -25,6 +25,7 @@ from typing import TypeVar
 
 from asspng.cli.config_cmd import CliError, Deps, _etc
 from asspng.checks.penalty_box import PenaltyBox, PenaltyStatus
+from asspng.checks.trust import PROTECTED
 from asspng.config.errors import ConfigError
 from asspng.config.loader import load_config, read_system_lenient
 from asspng.config.model import ConfigSnapshot
@@ -244,27 +245,40 @@ def _run_pb(deps: Deps, config: ConfigSnapshot,
         raise CliError(1, _REDIS_DOWN) from None
 
 
-def _status_lines(st: PenaltyStatus) -> list[tuple[str, str]]:
+def _status_lines(st: PenaltyStatus, protected_s: int | None) -> list[tuple[str, str]]:
+    """``protected_s``: how long trusted mail still protects the network (None: not)."""
     now = time.time()
     blocked = ("no" if st.blocked_until is None
                else f"yes, {_fmt_remaining(st.blocked_until - now)} left (level {st.level})")
+    protected = "no" if protected_s is None else f"yes, {_fmt_remaining(protected_s)} left"
     return [("network", st.net), ("blocked", blocked), ("score", str(st.score)),
-            ("hits", str(st.hits)), ("reason", st.reason), ("history", str(st.history))]
+            ("hits", str(st.hits)), ("reason", st.reason), ("history", str(st.history)),
+            ("protected", protected)]
 
 
 def cmd_pb_show(args: argparse.Namespace, deps: Deps) -> int:
     config = _config(args)
     net = _net(args, config)
-    status = _run_pb(deps, config, lambda box, store: box.status(net))
-    for key, value in _status_lines(status):
-        print(f"{key:<8} {value}")
+
+    async def work(box: PenaltyBox, store: StateStore) -> tuple[PenaltyStatus, int | None]:
+        # With 0 days the proxy ignores the protections noted before.
+        protects = int(str(config.get("trust.protect_days"))) > 0
+        return await box.status(net), await store.ttl(PROTECTED + net) if protects else None
+
+    for key, value in _status_lines(*_run_pb(deps, config, work)):
+        print(f"{key:<9} {value}")
     return 0
 
 
 def cmd_pb_remove(args: argparse.Namespace, deps: Deps) -> int:
     config = _config(args)
     net = _net(args, config)
-    _run_pb(deps, config, lambda box, store: box.remove(net, forget=args.forget))
+
+    async def work(box: PenaltyBox, store: StateStore) -> None:
+        await box.remove(net, forget=args.forget)
+        await store.delete(PROTECTED + net)
+
+    _run_pb(deps, config, work)
     _audit(deps, config, "pb.remove", net, {"forget": args.forget})
     print(f"{net} removed from the penalty box" + (" (history forgotten)" if args.forget else ""))
     return 0
@@ -508,7 +522,8 @@ def add_parser(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]"
     p = sub.add_parser("show", help="show the state of one IP's network")
     p.add_argument("ip")
     p.set_defaults(func=cmd_pb_show)
-    p = sub.add_parser("remove", help="release a network and clear its score")
+    p = sub.add_parser("remove", help="release a network, clear its score and end its "
+                                      "protection by trusted mail")
     p.add_argument("ip")
     p.add_argument("--forget", action="store_true", help="also forget the block history")
     p.set_defaults(func=cmd_pb_remove)

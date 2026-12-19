@@ -105,8 +105,9 @@ class DropList:
 
 
 class DroplistCheck:
-    """A client on the Spamhaus DROP list, checked at CONNECT. A relay session is checked at
-    HEADER instead, for each message's originating address (neutral when it is unknown)."""
+    """A client on the Spamhaus DROP list, checked at CONNECT unless the lists vouch for the
+    client (lists design, spec 5.4). A relay session is checked at HEADER instead, for each
+    message's originating address (neutral when it is unknown)."""
 
     name = "droplist"
     phases = frozenset({Phase.CONNECT, Phase.HEADER})
@@ -116,6 +117,8 @@ class DroplistCheck:
         services = ctx.services
         relay = ctx.session.relay
         if services is None or phase is not (Phase.HEADER if relay else Phase.CONNECT):
+            return NEUTRAL
+        if ctx.session.vouched and not relay:
             return NEUTRAL
         ip = ip_for(ctx)
         if ip is None or not services.droplist.contains(ip):

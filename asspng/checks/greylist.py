@@ -2,17 +2,26 @@
 """Greylisting (spec 4.7): a new client network, sender and recipient triplet is refused with
 a temporary error once; a retry after the embargo passes and the triplet is then known until
 it has not been used for ``greylist.expiry``. A message rejected as spam expires its triplets.
+
+The lists exempt mail from it for each recipient (lists design, spec 5.4): the client's network
+on ``nodelayip``, ``whitelistip`` or ``noprocessingip``, or the envelope sender on ``whitelist``
+or ``noprocessing``, when SPF proves it. So does the DNS allowlist (RWL).
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import logging
 import re
 from typing import cast
 
-from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase
+from asspng.auth.results import SpfResult
+from asspng.checks.base import NEUTRAL, CheckContext, CheckResult, Phase, TransactionInfo
 from asspng.checks.dnsbl import rwl_trust
+from asspng.checks.identity import envelope_entry, envelope_identity, spf_proves
+from asspng.lists.index import ListIndex
+from asspng.lists.model import ListEntry, ListName
 from asspng.net.ipnet import IPAddress
 from asspng.smtp.address import Address
 from asspng.smtp.replies import Reply
@@ -23,6 +32,8 @@ _LATER = Reply.of(451, "4.7.1 Please try again later")
 _BATV = re.compile(r"^prvs=[^=]*=")
 _VERP_DIGITS = re.compile(r"(?<=[+\-=])\d+")
 _RWL_EXEMPT = 2  # RWL trust medium and above skips greylisting
+_TRUSTING = frozenset({ListName.WHITELIST, ListName.NOPROCESSING, ListName.WHITELISTIP,
+                       ListName.NOPROCESSINGIP})
 
 
 def normalize_sender(sender: str) -> str:
@@ -68,9 +79,9 @@ class GreylistCheck:
         txn = ctx.txn
         if txn is None or txn.current_rcpt is None:
             return NEUTRAL
-        trust = await rwl_trust(ctx, _rwl_wait_s(ctx))
-        if trust is not None and trust >= _RWL_EXEMPT:
-            txn.log["grey"] = "exempt"
+        exemption = await _exemption(ctx, txn, txn.current_rcpt.key)
+        if exemption:
+            txn.log["grey"] = exemption
             return NEUTRAL
         key = _key(ctx, txn.mail_from, txn.current_rcpt)
         now = ctx.clock()
@@ -93,10 +104,55 @@ class GreylistCheck:
         return NEUTRAL
 
 
+async def _exemption(ctx: CheckContext, txn: TransactionInfo, mailbox: str) -> str:
+    """Why this recipient's mail is not greylisted, as the maillog field ``grey`` says it:
+    ``listed`` (the lists), ``exempt`` (the DNS allowlist) or "" (it is greylisted).
+
+    The lookups of the allowlist and of SPF run at the same time, so both are waited for until
+    one deadline, the allowlist first: its exemption never waits for SPF, and an SPF result
+    that is in by then counts even when the allowlist used up the time."""
+    index = ctx.services.lists.index if ctx.services is not None else ListIndex()
+    trusting = bool(ctx.setting("trust.enabled"))
+    ip, now = ctx.session.client_ip, ctx.clock()
+    if index.nodelay(ip, mailbox, now) or (
+            trusting and _trusts(index.effective_ip(ip, mailbox, now))):
+        return "listed"
+    wait_s = _rwl_wait_s(ctx)
+    deadline = asyncio.get_running_loop().time() + wait_s
+    trust = await rwl_trust(ctx, wait_s)
+    if trust is not None and trust >= _RWL_EXEMPT:
+        return "exempt"
+    raw, envelope = envelope_identity(txn.mail_from)
+    if (trusting and _trusts(envelope_entry(index, envelope, raw, mailbox, now))
+            and spf_proves(await _spf_result(ctx, txn, deadline), envelope, raw)):
+        return "listed"
+    return ""
+
+
+def _trusts(entry: ListEntry | None) -> bool:
+    return entry is not None and entry.list in _TRUSTING
+
+
+async def _spf_result(ctx: CheckContext, txn: TransactionInfo, deadline: float
+                      ) -> SpfResult | None:
+    """The result of the SPF lookup that ``SpfCheck`` started at MAIL, when it is in by
+    ``deadline`` (the event loop's time). None also when it failed or was never started (SPF is
+    off in the default policy): the sender is then greylisted once, as any new one."""
+    if ctx.lookups is None:
+        return None
+    try:
+        async with asyncio.timeout_at(deadline):
+            found = await ctx.lookups.get(f"t{txn.number}:spf")
+    except Exception:
+        return None
+    return found if isinstance(found, SpfResult) else None
+
+
 def _rwl_wait_s(ctx: CheckContext) -> float:
-    """How long greylisting waits for the RWL answers: at most ``checks.rwl.timeout_ms`` and
-    half of its own ``checks.greylist.timeout_ms``. A slow allowlist then only loses its
-    exemption; a longer wait would let the engine end the check, which skips greylisting."""
+    """How long greylisting waits for the RWL answers, and for SPF: at most
+    ``checks.rwl.timeout_ms`` and half of its own ``checks.greylist.timeout_ms``. A slow
+    allowlist then only loses its exemption; a longer wait would let the engine end the check,
+    which skips greylisting."""
     rwl_s = cast(int, ctx.setting("checks.rwl.timeout_ms")) / 1000
     own_s = cast(int, ctx.setting("checks.greylist.timeout_ms")) / 1000
     return min(rwl_s, own_s / 2)

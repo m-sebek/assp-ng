@@ -70,7 +70,6 @@ from asspng.checks.base import (
     CheckSettings,
     Mode,
     Phase,
-    SessionInfo,
     TransactionInfo,
     TrustGate,
     TrustOutcome,
@@ -394,7 +393,7 @@ class CheckEngine:
                         result: CheckResult, phase: Phase) -> None:
         score = result.ip_score or settings.ip_score
         net = result.ip_net or net_for(ctx)
-        if score <= 0 or result.skip_ip_score or not net or _spared(ctx.session):
+        if score <= 0 or result.skip_ip_score or not net or _spared(ctx):
             return
         if ctx.txn is not None and phase in _END_OF_DATA:  # sent with the outcome (R34)
             ctx.txn.held_ip.append((score, result.reason, net, check.name))
@@ -520,13 +519,18 @@ def _not_run(ctx: CheckContext, check: Check) -> None:
         ctx.txn.skipped.add(check.name)
 
 
-def _spared(session: SessionInfo) -> bool:
+def _spared(ctx: CheckContext) -> bool:
     """Whether a hit adds no IP score. A relay session scores the originating network, which
-    is never private, so only trust and authentication spare it; its exempt status covers the
-    relay's own limits, not the origin."""
-    if session.relay:
-        return session.trusted or bool(session.auth_user)
-    return spared_from_ip_score(session)
+    is never private, so only trust, authentication and a server-wide list entry for the
+    originating address spare it; that the relay itself is exempt or vouched for covers its own
+    limits, not the origin."""
+    session, txn, services = ctx.session, ctx.txn, ctx.services
+    if not session.relay:
+        return spared_from_ip_score(session)
+    if session.trusted or session.auth_user:
+        return True
+    return (txn is not None and txn.origin_ip is not None and services is not None
+            and services.lists.index.vouched(txn.origin_ip, ctx.clock()))
 
 
 def _blocks(mode: Mode, result: CheckResult) -> bool:

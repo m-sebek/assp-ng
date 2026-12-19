@@ -244,6 +244,17 @@ class Evidence:
 
 
 NOTHING_PROVED = Evidence(Status.FAIL, Status.FAIL, list=False, dmarc_failed=True)
+
+
+def spf_proves(spf: SpfResult | None, envelope: str, raw_envelope: str) -> bool:
+    """Whether the SPF result proves the envelope address (``Identities``), for trust and for
+    greylisting: only a pass for the sender's own domain does (rulings P22, P24 and P26). A pass
+    of a forwarder or of a HELO name would vouch for a forged sender."""
+    return (spf is not None and spf.result == "pass" and spf.identity == "mailfrom"
+            and bool(envelope) and spf.domain == _domain(envelope)
+            and not _forwarded(raw_envelope))
+
+
 _SPF_RECORD = re.compile(r"v=spf1(?: |\Z)", re.IGNORECASE | re.ASCII)
 _NO_RECORD = frozenset({"nodata", "nxdomain"})
 
@@ -302,12 +313,9 @@ class _Proofs:
         self._deadline = deadline
         spf = ctx.txn.auth.spf
         passed = spf is not None and spf.result == "pass"
-        # Rulings P22, P24 and P26: only SPF for the sender's own domain. A pass of a forwarder
-        # or of a HELO name would vouch for a forged sender, and DKIM does not cover MAIL FROM:
-        # a user of a shared provider can replay an own message with a colleague's address.
-        self._envelope_proved = (
-            spf is not None and passed and spf.identity == "mailfrom" and bool(ids.envelope)
-            and spf.domain == _domain(ids.envelope) and not _forwarded(ids.raw_envelope))
+        # Never DKIM (ruling P22): it does not cover MAIL FROM, so a user of a shared provider
+        # can replay an own message with a colleague's address.
+        self._envelope_proved = spf_proves(spf, ids.envelope, ids.raw_envelope)
         self._spf = _NO_SPF if passed and not self._envelope_proved else spf
         signatures = ctx.txn.auth.dkim
         self._strong = (None if signatures is None

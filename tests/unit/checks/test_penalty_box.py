@@ -9,7 +9,7 @@ from typing import Any, cast
 
 import pytest
 
-from asspng.checks.base import CheckContext, Phase
+from asspng.checks.base import NEUTRAL, CheckContext, Phase
 from asspng.checks.penalty_box import PenaltyBox, PenaltyBoxCheck
 from asspng.config.model import ListenerKind
 from asspng.smtp.replies import R_TRY_LATER
@@ -234,9 +234,9 @@ async def test_list_sorted_with_ipv6(box: PenaltyBox) -> None:
     assert by_net["2001:db8:1::/64"].score == 5
 
 
-def _ctx(kind: ListenerKind, trusted: bool = False) -> CheckContext:
+def _ctx(kind: ListenerKind, trusted: bool = False, vouched: bool = False) -> CheckContext:
     session = SimpleNamespace(
-        net_key=NET, listener=SimpleNamespace(kind=kind), trusted=trusted
+        net_key=NET, listener=SimpleNamespace(kind=kind), trusted=trusted, vouched=vouched
     )
     return cast(CheckContext, cast(Any, SimpleNamespace(session=session)))
 
@@ -256,6 +256,13 @@ async def test_check_only_on_smtp_listener(box: PenaltyBox) -> None:
     assert "(level 1): bad actor" in res.reason
     for kind in (ListenerKind.SUBMISSION, ListenerKind.SUBMISSIONS):
         assert not (await check.run(_ctx(kind), Phase.CONNECT)).hit
+
+
+async def test_a_vouched_client_is_not_refused(box: PenaltyBox) -> None:
+    await box.block(NET, H, "manual")
+    assert (await PenaltyBoxCheck(box).run(_ctx(ListenerKind.SMTP), Phase.CONNECT)).hit
+    ctx = _ctx(ListenerKind.SMTP, vouched=True)
+    assert await PenaltyBoxCheck(box).run(ctx, Phase.CONNECT) == NEUTRAL
 
 
 async def test_check_propagates_state_error(box: PenaltyBox) -> None:

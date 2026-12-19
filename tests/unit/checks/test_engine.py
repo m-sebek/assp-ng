@@ -315,7 +315,8 @@ async def test_ip_score_not_sent_for_private_or_trusted(etc_dir: Path) -> None:
     private = Env(etc_dir, mode("penalty_box", "monitor"), ip="192.168.1.9")
     await private.run(stub)
     assert private.sink_calls == []
-    for attr, value in (("trusted", True), ("exempt", True), ("auth_user", "u@example.com")):
+    for attr, value in (("trusted", True), ("exempt", True), ("auth_user", "u@example.com"),
+                        ("vouched", True)):
         env = Env(etc_dir, mode("penalty_box", "monitor"))
         setattr(env.session, attr, value)
         await env.run(stub)
