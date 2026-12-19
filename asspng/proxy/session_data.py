@@ -13,6 +13,9 @@ PIPELINING is not offered: bytes a client sends after the end of data in the sam
 discarded unanswered (only their count is logged). The message is still handled as usual,
 and after its reply the leftover counts as one protocol error.
 
+The recipients of a message that the MTA accepted may enter the automatic whitelist
+(``feed_whitelist``). That happens before the client gets the reply and cannot change it.
+
 Every message that reached DATA gets its own maillog record: accepted, accepted-test,
 rejected, tempfailed, disconnected or timeout. The session then writes no session record.
 Message bodies are never tapped or logged; a debug rule with ``--headers`` taps the header
@@ -31,6 +34,7 @@ from typing import TYPE_CHECKING
 from asspng.auth.results import authentication_results
 from asspng.checks.base import CheckContext, Phase, TransactionInfo
 from asspng.checks.engine import R_REJECT, Decision, Outcome
+from asspng.checks.feed import feed_whitelist
 from asspng.checks.greylist import expire_on_spam
 from asspng.checks.relay import note_origin
 from asspng.checks.engine import R_TEMPFAIL as R_CHECK_TEMPFAIL
@@ -355,6 +359,8 @@ async def _deliver(session: Session, txn: TransactionInfo, buffer: MessageBuffer
     _log_message(session, txn, result, size, session._last_mta)
     if accepted:
         session._info.messages += 1
+        # Before the reply: the message is delivered, also when the client is gone by now.
+        feed_whitelist(session._check_context(), session._deps.policies)
     session._reset_transaction()
     await session._reply(reply)
     if not accepted:
