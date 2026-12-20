@@ -330,6 +330,18 @@ def test_pb_list_shows_blocked_and_scored(run: Callable[..., int], env: Env,
     assert "192.0.2.1/32" in out and "198.51.100.2/32" in out
 
 
+def test_pb_shows_the_score_that_the_proxy_counts(
+        run: Callable[..., int], env: Env, capsys: pytest.CaptureFixture[str]) -> None:
+    """The limit of the score is penalty_box.score_cap (100), also for the commands."""
+    for net, score in (("192.0.2.1/32", 35), ("192.0.2.2/32", 130)):
+        asyncio.run(env.store.set_hash(f"pb:{net}", {"score": str(score), "hits": "3"}, 600))
+    assert run("pb", "show", "192.0.2.1") == 0
+    assert "score     35\n" in capsys.readouterr().out
+    assert run("pb", "list") == 0
+    rows = [line.split()[:3] for line in capsys.readouterr().out.splitlines()]
+    assert ["192.0.2.1/32", "35", "3"] in rows and ["192.0.2.2/32", "100", "3"] in rows
+
+
 def test_pb_redis_down_exits_1_with_explanation(
         run: Callable[..., int], env: Env, capsys: pytest.CaptureFixture[str]) -> None:
     env.redis_down = True

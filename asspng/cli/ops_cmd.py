@@ -229,9 +229,11 @@ def _run_pb(deps: Deps, config: ConfigSnapshot,
     async def go() -> _T:
         store = deps.store_factory(_text(config, "redis.url"), _text(config, "redis.key_prefix"),
                                    int(str(config.get("redis.op_timeout_ms"))) / 1000)
-        # Management operations never score, so the scoring parameters are placeholders.
-        box = PenaltyBox(store, threshold=1, score_cap=1, score_ttl_s=1, ladder_s=(1,),
-                         history_s=1, clock=time.time)
+        # Management operations never score, so these parameters are placeholders, except the
+        # cap: a score is shown up to it.
+        box = PenaltyBox(store, threshold=1, score_ttl_s=1, ladder_s=(1,), history_s=1,
+                         score_cap=int(str(config.get("penalty_box.score_cap"))),
+                         clock=time.time)
         try:
             return await work(box, store)
         finally:
