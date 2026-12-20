@@ -16,7 +16,10 @@ import pytest
 
 from asspng.config.docgen import render_default_toml
 from asspng.config.loader import load_config
+from asspng.config.registry import parse_duration
 from asspng.config.settings import REGISTRY
+from asspng.lists.refresher import FLUSH_S
+from asspng.service import app
 from tests.support.certs import make_cert
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -80,7 +83,7 @@ def test_unit_remaining_spec_directives() -> None:
         "User": "assp-ng", "Group": "assp-ng",
         "ExecStart": "/usr/bin/python3 -m asspng.proxy --config /etc/assp-ng/assp-ng.toml",
         "ExecReload": "/bin/kill -HUP $MAINPID",
-        "Restart": "on-failure", "RestartSec": "5", "TimeoutStopSec": "45",
+        "Restart": "on-failure", "RestartSec": "5", "TimeoutStopSec": "65",
         "AmbientCapabilities": "CAP_NET_BIND_SERVICE",
         "CapabilityBoundingSet": "CAP_NET_BIND_SERVICE",
         "NoNewPrivileges": "yes", "ProtectSystem": "strict", "ProtectHome": "yes",
@@ -93,6 +96,15 @@ def test_unit_remaining_spec_directives() -> None:
     for key, value in expected.items():
         assert service[key] == [value], key
     assert unit["Install"]["WantedBy"] == ["multi-user.target"]
+
+
+def test_the_stop_timeout_covers_the_slowest_stop() -> None:
+    """systemd kills the service when its stop takes longer, and the last list entries are lost."""
+    sessions = parse_duration(str(REGISTRY.get("timeouts.shutdown").default))
+    hung_database = 10  # read_timeout in asspng/db/schema.py: its thread is waited for
+    longest = sessions + app._CANCEL_WAIT_S + FLUSH_S + hung_database
+    [timeout] = parse_unit(UNIT)["Service"]["TimeoutStopSec"]
+    assert longest == 55 and int(timeout) == longest + 10
 
 
 def test_unit_directory_modes_are_not_world_reachable() -> None:

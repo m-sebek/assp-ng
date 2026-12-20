@@ -14,7 +14,9 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=5
 WatchdogSec=30
-TimeoutStopSec=45
+# The slowest stop: 30 s for the sessions (timeouts.shutdown), 10 s for cancelled sessions, 5 s for
+# the last write of the lists and 10 s for a database call that hangs. The rest is a margin.
+TimeoutStopSec=65
 Environment=MALLOC_ARENA_MAX=2 PYTHONPATH=/opt/assp-ng
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
