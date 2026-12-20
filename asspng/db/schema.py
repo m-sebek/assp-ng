@@ -95,6 +95,11 @@ list_entry = sa.Table(
 )
 
 
+# How long one read or write may wait for a server that does not answer. A stop of the service waits
+# for it, so it is part of TimeoutStopSec in packaging/systemd/assp-ng-proxy.service.
+IO_TIMEOUT_S = 10
+
+
 def make_engine(url: str) -> Engine:
     """Create an engine that survives stale connections and never hangs on a dead server."""
     if sa.engine.make_url(url).drivername.endswith("+pymysql"):
@@ -102,6 +107,7 @@ def make_engine(url: str) -> Engine:
             url,
             pool_pre_ping=True,
             pool_recycle=3600,
-            connect_args={"connect_timeout": 5, "read_timeout": 10, "write_timeout": 10},
+            connect_args={"connect_timeout": 5, "read_timeout": IO_TIMEOUT_S,
+                          "write_timeout": IO_TIMEOUT_S},
         )
     return sa.create_engine(url, pool_pre_ping=True, pool_recycle=3600)

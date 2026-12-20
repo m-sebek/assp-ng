@@ -629,13 +629,15 @@ domains and lists that it wrote earlier, stores nothing new and sends a `schema-
 | You want to | List | Entries |
 |---|---|---|
 | get a partner's mail in spite of a blocklist or an unlucky word | `whitelist` | addresses, domains |
-| never lose a sender's mail to the spam checks | `noprocessing` | addresses, domains |
+| cover a sender against more checks than `whitelist` does, such as your bank | `noprocessing` | addresses, domains |
 | refuse a sender | `blacklist` | addresses, domains |
 | keep an address out of the automatic whitelist | `redlist` | addresses, domains |
 | the same as `whitelist`, for a partner's server | `whitelistip` | networks |
-| get everything that one machine sends, such as an invoicing service | `noprocessingip` | networks |
+| get the mail of a machine that sends as your own domain, such as an invoicing service | `noprocessingip` | networks |
 | refuse a network | `blacklistip` | networks |
 | stop greylisting a network, and nothing else | `nodelayip` | networks |
+
+No list covers every check. [What trust covers](#what-trust-covers) has the table.
 
 One example for each:
 
@@ -704,8 +706,8 @@ a server-wide `blacklist add @spam.example`.
 ### Who is trusted
 
 A sender address is only text: anybody can write any address into a message. An entry for an
-address therefore helps only a sender who proves to be the owner of the address. Three standards
-give the proof:
+address therefore helps only a sender who proves to be the owner of the address (with one small
+exception, below). Three standards give the proof:
 
 - **SPF** is a DNS record in which a domain names the servers that may send its mail. It proves the
   *envelope address*: the one in `MAIL FROM`, to which bounces go.
@@ -743,8 +745,9 @@ What to do when a listed sender is not trusted:
   (`users@example.org`). It counts when the list sends from its usual bounce address, such as
   `users-bounces@example.org`, and SPF passes for it. An entry for the whole domain or an automatic
   entry does not work this way.
-- **The sender's domain has neither SPF nor DMARC nor a signature.** Nobody can tell the owner from
-  a forger, so the entry only takes 30 points off (`trust=bonus(…)`).
+- **The sender's domain has neither SPF nor DMARC nor a signature.** This is the exception. Nobody
+  can tell the owner from a forger, so the entry takes 30 points off for both, and gives nothing
+  else (`trust=bonus(…)`).
 - **A message to several recipients** gets the lowest trust that one of them gives.
 
 A proof has limits. Anyone who can send as any user of a domain can also use its listed addresses,

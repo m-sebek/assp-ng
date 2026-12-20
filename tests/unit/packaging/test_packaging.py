@@ -18,6 +18,7 @@ from asspng.config.docgen import render_default_toml
 from asspng.config.loader import load_config
 from asspng.config.registry import parse_duration
 from asspng.config.settings import REGISTRY
+from asspng.db.schema import IO_TIMEOUT_S
 from asspng.lists.refresher import FLUSH_S
 from asspng.service import app
 from tests.support.certs import make_cert
@@ -101,8 +102,7 @@ def test_unit_remaining_spec_directives() -> None:
 def test_the_stop_timeout_covers_the_slowest_stop() -> None:
     """systemd kills the service when its stop takes longer, and the last list entries are lost."""
     sessions = parse_duration(str(REGISTRY.get("timeouts.shutdown").default))
-    hung_database = 10  # read_timeout in asspng/db/schema.py: its thread is waited for
-    longest = sessions + app._CANCEL_WAIT_S + FLUSH_S + hung_database
+    longest = sessions + app._CANCEL_WAIT_S + FLUSH_S + IO_TIMEOUT_S  # of a hung database
     [timeout] = parse_unit(UNIT)["Service"]["TimeoutStopSec"]
     assert longest == 55 and int(timeout) == longest + 10
 

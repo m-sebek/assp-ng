@@ -71,7 +71,7 @@ this happens without trust, too (T7).
 - When the author is in another domain than the envelope and a network entry gives the same level,
 the hit is counted for the network entry (T9).
 - A single unsigned `Sender:` or `Cc:` that somebody adds to a genuine signed message leaves the
-author proved. This follows from ruling P27, which names only `Subject:` and `Reply-To:` (T8).
+author proved. Spec 4.1 demands only that a signature covers `Subject:` and `Reply-To:` (T8).
 - ⚠ `read_author_domains` does not see `ceo@ bank.sk` (a blank after the `@`) in a malformed
 `From:`, so DMARC and `local_spoof` do not know that author. Older than this branch (T8).
 - After a Redis failure between the two deletions of `pb remove`, the repeated command does not say
@@ -96,6 +96,8 @@ done by rspamd`, although nobody can know that (T13).
 server really waited (T3).
 - The helper `lookups()` in `tests/unit/lists/test_index.py` should assert that it counted
 something (T4).
+- `test_put_and_drop_equal_a_rebuild` (`tests/unit/lists/test_index.py`) compares the index with a
+rebuilt one only after the last step, not after each (T9).
 - `test_list_shows_one_scope_sorted_without_expired` sleeps for 1.2 s, and the assertion of
 `test_every_list_has_its_commands` is weak (T6).
 - One `ResourceWarning` was seen once under `-X dev` in Task 8 and not traced. The open connection

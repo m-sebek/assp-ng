@@ -12,7 +12,8 @@ What it does:
   names, word lists, spam traps and repeated subjects. Networks that misbehave go to a penalty box.
 - It keeps lists: whitelist, noprocessing, blacklist and redlist for addresses and domains, and four
   lists for networks. The whitelist fills itself with the people your users write to. A listed
-  sender is trusted only with a proof of identity, so a forged address gains nothing.
+  sender is trusted only with a proof of identity. A forged address gets no trust, at most some
+  points off when its domain publishes nothing to check.
 - Most checks can be set for the server, a domain or a mailbox. A test mode shows what would be
   refused before anything is.
 - An assistant moves an existing Postfix behind it, and back.

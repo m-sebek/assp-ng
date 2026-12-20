@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 import spf  # type: ignore[import-untyped]
@@ -32,12 +33,24 @@ JANO, EVA = "jano@example.com", "eva@example.com"
 PARTNER = "partner@firma.sk"
 PARTNER_IP = "1.2.3.4"  # in the partner's SPF record
 OTHER_IP = "5.6.7.8"
-QUEUED = Reply.of(250, "2.0.0 Ok: queued as FAKE1")
-GREYLISTED = Reply.of(451, "4.7.1 Please try again later")
-BLACKLISTED = Reply.of(554, "5.7.1 Sender rejected by policy")
 ALL_ON = ()  # for ``Env.off``: greylisting and SameSubject too
 
+
+class Answer(NamedTuple):
+    """The reply that decided about a message, and what it answered: ``RCPT`` or ``DATA``."""
+
+    to: str
+    reply: Reply
+
+
+QUEUED = Answer("DATA", Reply.of(250, "2.0.0 Ok: queued as FAKE1"))
+SCORED = Answer("DATA", R_SCORE)
+GREYLISTED = Answer("RCPT", Reply.of(451, "4.7.1 Please try again later"))
+BLACKLISTED = Answer("RCPT", Reply.of(554, "5.7.1 Sender rejected by policy"))
+AUTHOR_BLACKLISTED = Answer("DATA", BLACKLISTED.reply)
+
 AsspNg = Callable[..., Awaitable[str]]
+Submissions = Callable[..., Awaitable[Answer]]
 
 
 @functools.cache
@@ -115,34 +128,34 @@ def mail(author: str, rcpt: str = JANO, *, subject: str = "Order 2026/118",
 
 
 async def transaction(c: SmtpDialog, sender: str, message: bytes,
-                      rcpts: Sequence[str] = (JANO,)) -> Reply:
-    """One message in an open session: the reply that decided about it."""
+                      rcpts: Sequence[str] = (JANO,)) -> Answer:
+    """One message in an open session."""
     assert (await c.send(f"MAIL FROM:<{sender}>")).code == 250
     for rcpt in rcpts:
         reply = await c.send(f"RCPT TO:<{rcpt}>", timeout=10)
         if reply.code != 250:
             assert (await c.send("RSET")).code == 250
-            return reply
+            return Answer("RCPT", reply)
     assert await c.send("DATA") == R_DATA_GO
     await c.send_raw(message + b".\r\n")
-    return await c.reply(timeout=30)
+    return Answer("DATA", await c.reply(timeout=30))
 
 
 async def receive(env: Env, ip: str, sender: str, message: bytes,
-                  rcpts: Sequence[str] = (JANO,)) -> tuple[Reply, str]:
-    """One message from a client with the address ``ip``: the reply and the maillog line."""
+                  rcpts: Sequence[str] = (JANO,)) -> tuple[Answer, str]:
+    """One message from a client with the address ``ip``: the answer and the maillog line."""
     seen = len(env.maillog())
     async with serve_as(env, ip, "inbound") as (host, port), smtp_dialog(host, port) as c:
         await c.expect_banner()
         assert (await c.send(f"EHLO mail.{sender.rpartition('@')[2]}")).code == 250
-        reply = await transaction(c, sender, message, rcpts)
+        answer = await transaction(c, sender, message, rcpts)
         assert (await c.send("QUIT")).code == 221
     await wait_until(lambda: len(env.maillog()) > seen)
-    return reply, env.maillog()[seen]
+    return answer, env.maillog()[seen]
 
 
 @pytest.fixture
-def submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awaitable[Reply]]:
+def submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Submissions:
     """A second listener for users. ``await submissions(login, rcpts)`` sends one message as a
     user with a password; ``sender`` is the envelope sender when it is not the login."""
     monkeypatch.setattr(FakeMta, "_credentials_ok",
@@ -151,7 +164,7 @@ def submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Callable[..., Awai
     env.listeners.append({**env.listeners[0], "name": "submissions", "kind": "submissions"})
 
     async def send(login: str, rcpts: Sequence[str], sender: str = "",
-                   message: bytes = b"") -> Reply:
+                   message: bytes = b"") -> Answer:
         async with env.dialog("submissions", tls=True) as c:
             await c.expect_banner()
             assert (await c.send("EHLO laptop.example")).code == 250
@@ -179,8 +192,8 @@ async def test_partner_with_a_bad_server_gets_through(env: Env, assp_ng: AsspNg)
     assert await assp_ng("whitelist add partner@firma.sk") == (
         "partner@firma.sk added to whitelist (server)\n")
     await reaches(env, ("whitelist", PARTNER, "server"))
-    reply, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
-    assert reply == QUEUED
+    answer, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
+    assert answer == QUEUED
     # generic PTR 15, the word 40, SPF and DKIM -5 each, trust -30; the listing is gone
     assert (" score=15 untrusted=95 trust=whitelist(author,server) "
             "covered=dnsbl:50,regex_black ") in line
@@ -189,16 +202,16 @@ async def test_partner_with_a_bad_server_gets_through(env: Env, assp_ng: AsspNg)
     assert b"X-ASSP-NG-Warning" not in wire
 
     # his name on another server: no SPF, no signature, no help from the entry
-    reply, line = await receive(env, OTHER_IP, PARTNER, mail(PARTNER), [EVA])
-    assert reply == GREYLISTED
+    answer, line = await receive(env, OTHER_IP, PARTNER, mail(PARTNER), [EVA])
+    assert answer == GREYLISTED
     assert len(env.mta.messages) == 1 and "check_error" not in counters(env)
 
 
 async def test_the_same_partner_without_the_entry_is_refused(env: Env) -> None:
     env.ptr = "1-2-3-4.dyn.provider.example"
     await env.start()
-    reply, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
-    assert reply == R_SCORE and result_of(line) == "rejected"
+    answer, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
+    assert answer == SCORED and result_of(line) == "rejected"
     assert " score=55 " in line and " trust=" not in line
     assert env.mta.messages == []
 
@@ -207,8 +220,8 @@ async def test_a_forged_partner_is_refused_with_the_entry(env: Env, assp_ng: Ass
     await env.start()
     await assp_ng("whitelist add partner@firma.sk")
     await reaches(env, ("whitelist", PARTNER, "server"))
-    reply, line = await receive(env, OTHER_IP, PARTNER, mail(PARTNER))
-    assert reply == R_SCORE  # SPF fail 30, DMARC 30
+    answer, line = await receive(env, OTHER_IP, PARTNER, mail(PARTNER))
+    assert answer == SCORED  # SPF fail 30, DMARC 30
     assert " score=60 untrusted=60 trust=none(author:fail) " in line
     assert env.mta.messages == []
 
@@ -223,8 +236,8 @@ async def test_noprocessingip_invoicing_service(env: Env, assp_ng: AsspNg) -> No
     await env.start()
     await assp_ng("noprocessing add @example.com")
     await reaches(env, ("noprocessing", "@example.com", "server"))
-    reply, line = await receive(env, OTHER_IP, billing, mail(billing))
-    assert reply == R_SCORE and " trust=none(author:fail) " in line
+    answer, line = await receive(env, OTHER_IP, billing, mail(billing))
+    assert answer == SCORED and " trust=none(author:fail) " in line
     await env.stop()
 
     env.off = ALL_ON
@@ -232,8 +245,8 @@ async def test_noprocessingip_invoicing_service(env: Env, assp_ng: AsspNg) -> No
     await assp_ng("noprocessingip add 1.2.3.4 --note invoicing")
     await reaches(env, ("noprocessing", "@example.com", "server"),
                   ("noprocessingip", "1.2.3.4/32", "server"))
-    reply, line = await receive(env, PARTNER_IP, billing, mail(billing))
-    assert reply == QUEUED  # at the first attempt: greylisting is skipped, too
+    answer, line = await receive(env, PARTNER_IP, billing, mail(billing))
+    assert answer == QUEUED  # at the first attempt: greylisting is skipped, too
     assert " trust=noprocessing(network,server) " in line
     assert " covered=spf:30,dmarc:30,local_spoof:20,dnsbl:50 " in line
 
@@ -242,26 +255,26 @@ async def test_noprocessingip_invoicing_service(env: Env, assp_ng: AsspNg) -> No
 
 
 async def test_a_partner_can_answer_the_user_who_wrote_to_him(
-        env: Env, submissions: Callable[..., Awaitable[Reply]]) -> None:
+        env: Env, submissions: Submissions) -> None:
     env.ptr = "1-2-3-4.dyn.provider.example"
     await env.start()
     assert await submissions(JANO, [PARTNER]) == QUEUED
     assert entries(env) == {("whitelist", PARTNER, f"user:{JANO}")}
-    reply, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
-    assert reply == QUEUED and " trust=whitelist(author,user) " in line
-    reply, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server(), [EVA])
-    assert reply == R_SCORE and " trust=" not in line  # she never wrote to him
+    answer, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
+    assert answer == QUEUED and " trust=whitelist(author,user) " in line
+    answer, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server(), [EVA])
+    assert answer == SCORED and " trust=" not in line  # she never wrote to him
 
 
 async def test_web_form_confirmation_does_not_whitelist(
-        env: Env, assp_ng: AsspNg, submissions: Callable[..., Awaitable[Reply]]) -> None:
+        env: Env, assp_ng: AsspNg, submissions: Submissions) -> None:
     """A visitor types an address into a form, and the web site writes to it: from a trusted
     network without a login, or with the password of ``info@``, which is on the redlist."""
     info, typed = "info@example.com", "visitor@spam.example"
     (env.etc / "trusted-networks.txt").write_text("203.0.113.80\n", encoding="utf-8")
     await env.start()
-    reply, _ = await receive(env, "203.0.113.80", info, mail(info, typed), [typed])
-    assert reply == QUEUED and entries(env) == set()
+    answer, _ = await receive(env, "203.0.113.80", info, mail(info, typed), [typed])
+    assert answer == QUEUED and entries(env) == set()
 
     await assp_ng("redlist add info@example.com")
     listed = ("redlist", info, "server")
@@ -274,7 +287,7 @@ async def test_web_form_confirmation_does_not_whitelist(
 
 
 async def test_one_customer_cannot_feed_anothers_whitelist(
-        env: Env, assp_ng: AsspNg, submissions: Callable[..., Awaitable[Reply]]) -> None:
+        env: Env, assp_ng: AsspNg, submissions: Submissions) -> None:
     """The MTA lets a user send with any envelope sender; the whitelist does not follow."""
     await env.start()
     await assp_ng("domain add customer-b.example")
@@ -309,7 +322,7 @@ def database_outage(env: Env) -> Iterator[None]:
 
 
 async def test_database_outage_keeps_lists_and_mail_going(
-        env: Env, assp_ng: AsspNg, submissions: Callable[..., Awaitable[Reply]],
+        env: Env, assp_ng: AsspNg, submissions: Submissions,
         monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("asspng.service.app._LIST_REFRESH_S", 0.1)
     monkeypatch.setattr("asspng.service.app._LIST_FLUSH_S", 0.1)
@@ -321,10 +334,10 @@ async def test_database_outage_keeps_lists_and_mail_going(
     await reaches(env, *by_hand)
 
     async def mail_is_decided_as_before() -> None:
-        reply, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
-        assert reply == QUEUED and " trust=whitelist(author,server) " in line
-        reply, _ = await receive(env, OTHER_IP, "x@spam.example", mail("x@spam.example"))
-        assert reply == BLACKLISTED
+        answer, line = await receive(env, PARTNER_IP, PARTNER, from_bad_server())
+        assert answer == QUEUED and " trust=whitelist(author,server) " in line
+        answer, _ = await receive(env, OTHER_IP, "x@spam.example", mail("x@spam.example"))
+        assert answer == BLACKLISTED
 
     with database_outage(env):
         await wait_until(lambda: "loading the lists from the database failed" in env.log_text(
@@ -367,9 +380,9 @@ async def test_lists_change_while_mail_flows(env: Env, assp_ng: AsspNg) -> None:
             if not flowing and verb == "del":
                 return
 
-    async def session(number: int) -> list[Reply]:
+    async def session(number: int) -> list[Answer]:
         sender = PARTNER if number % 2 else "x@spam.example"
-        replies = []
+        answers = []
         async with (serve_as(env, f"1.3.{number}.4", "inbound") as (host, port),
                     smtp_dialog(host, port) as c):
             await c.expect_banner()
@@ -378,19 +391,20 @@ async def test_lists_change_while_mail_flows(env: Env, assp_ng: AsspNg) -> None:
                 if count % 5 == 4:  # not before the lists have changed again
                     before = changes
                     await wait_until(lambda: changes > before, timeout=30)
-                replies.append(await transaction(
+                answers.append(await transaction(
                     c, sender, mail(sender, subject=f"Order {number}/{count}")))
             assert (await c.send("QUIT")).code == 221
-        return replies
+        return answers
 
     env.dns.set("firma.sk", "TXT", ["v=spf1 ip4:1.3.0.0/16 -all"])
     async with asyncio.timeout(90):
         changing = asyncio.create_task(change_lists())
-        answers = [reply for replies in await asyncio.gather(*map(session, range(10)))
-                   for reply in replies]
+        answers = list(itertools.chain(*await asyncio.gather(*map(session, range(10)))))
         flowing = False
         await changing
-    assert len(answers) == 200 and set(answers) == {QUEUED, BLACKLISTED}
+    assert len(answers) == 200
+    # the last one: the sender was listed between the two commands, and the author is refused
+    assert {QUEUED, BLACKLISTED} <= set(answers) <= {QUEUED, BLACKLISTED, AUTHOR_BLACKLISTED}
     delivered = [line for line in env.maillog() if result_of(line) == "accepted"]
     assert len(env.mta.messages) == len(delivered) == answers.count(QUEUED) >= 100
     assert any(" trust=whitelist(author,server) " in line for line in delivered)

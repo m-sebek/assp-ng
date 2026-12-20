@@ -53,8 +53,11 @@ has an SPF record that ends with `-all`, DKIM, and a DMARC record with `p=reject
       `assp-ng whitelist list` shows that address with the scope `user:<the user's address>` and
       the source `auto`.
 - [ ] A message that a foreign server sends with the listed address in `MAIL FROM` and `From:` is
-      refused, and `maillog.log` shows `trust=none(author:fail)`. A genuine message of the same
-      sender shows `trust=whitelist(…)`.
+      refused. The server must not be on a DNS allowlist (`rwl.zones`): a forgery gets 60 points,
+      TLS takes 10 off, and the limit is 50. Greylisting answers the first attempt with `451`. Send
+      the message again after 5 minutes (`greylist.embargo`): now it gets
+      `554 5.7.1 Message score too high`, and `maillog.log` shows `trust=none(author:fail)`. A
+      genuine message of the same sender is delivered with `trust=whitelist(…)`.
 - [ ] After `assp-ng blacklist add` with another outside address, its mail is refused at `RCPT TO`
       with `554 5.7.1 Sender rejected by policy`.
 - [ ] The lists survive a restart without the database. Stop it with
