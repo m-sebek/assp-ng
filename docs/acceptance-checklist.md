@@ -42,6 +42,28 @@ Run against the public address of the test server.
       when Redis is back. Stopping Postfix gives `421` on new sessions.
 - [ ] `assp-ng debug on` works while Redis is down, and the debug log has no AUTH payload.
 
+## Lists and trust
+
+See [Lists and trust](installation.md#8-lists-and-trust). Use an outside mailbox whose domain
+has an SPF record that ends with `-all`, DKIM, and a DMARC record with `p=reject`.
+
+- [ ] `assp-ng whitelist add` with the outside address prints `added to whitelist (server)`,
+      `assp-ng whitelist show` prints the entry, and `assp-ng status` counts it.
+- [ ] A local user sends a message to another outside address through port 587. Some seconds later
+      `assp-ng whitelist list` shows that address with the scope `user:<the user's address>` and
+      the source `auto`.
+- [ ] A message that a foreign server sends with the listed address in `MAIL FROM` and `From:` is
+      refused, and `maillog.log` shows `trust=none(author:fail)`. A genuine message of the same
+      sender shows `trust=whitelist(…)`.
+- [ ] After `assp-ng blacklist add` with another outside address, its mail is refused at `RCPT TO`
+      with `554 5.7.1 Sender rejected by policy`.
+- [ ] The lists survive a restart without the database. Stop it with
+      `systemctl mask --runtime --now mariadb` (a plain `stop` is not enough: the restart would
+      start it again), then `systemctl restart assp-ng-proxy`. `assp-ng status` shows the lists with
+      `source snapshot`, the blacklisted sender is still refused, and other mail is delivered. After
+      `systemctl unmask --runtime mariadb` and `systemctl start mariadb` the source is `db` within
+      a minute.
+
 ## Real clients on 587 and 465
 
 - [ ] Thunderbird: account setup, sending and receiving on 587 with STARTTLS.

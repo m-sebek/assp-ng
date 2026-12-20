@@ -73,6 +73,23 @@ baseline 68.4 MiB, peak 109.5 MiB, and 102.7 and 102.9 MiB after the first and t
 Compare rounds only when they are long enough to reach the full concurrency. With 3000 messages
 per round (and a 65 s idle wait), the RSS after the second round was 7 MiB above the first.
 
+## Lists
+
+Every proxy keeps all list entries in memory. The size of an entry does not depend on the host, so
+this was measured on a development machine (2026-12-20): 200 000 automatic entries, five for each of
+40 000 mailboxes and each for another address, loaded from MariaDB by the code of the service.
+Growth of the resident memory:
+
+| | 200 000 entries | Per 100 000 entries |
+|---|---|---|
+| After the first load (3.5 s) | 75 MiB | 38 MiB |
+| After the first daily full read | 82 MiB | **41 MiB** |
+| Peak during that full read, when old and new entries exist side by side | 139 MiB | 70 MiB |
+
+Entries with equal addresses share the text: with 60 000 different addresses the first load took
+59 MiB. 10 000 lookups take about 35 ms. `tests/unit/lists/test_index_size.py` fails above 120 MiB
+for 200 000 entries or above 1 s for 10 000 lookups.
+
 ## Results
 
 | Run | Messages per round | Rounds | Sessions | Message size (bytes) | Messages/s | RSS baseline (MiB) | RSS peak (MiB) | RSS 90 s after round 1 (MiB) | RSS 90 s after the last round (MiB) |

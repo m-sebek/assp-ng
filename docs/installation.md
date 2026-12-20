@@ -67,6 +67,9 @@ assp-ng db upgrade
 `assp-ng config check` validates every file in `/etc/assp-ng`. `assp-ng config doc` writes the
 reference of all settings.
 
+After every update of the program run `assp-ng db upgrade` again, before you restart the service. It
+changes nothing when the tables are up to date.
+
 A database on another host must be reached over TLS with a password: the configuration is
 refused otherwise. Give the TLS options as `ssl_*` query parameters of the URL, for example
 `mysql+pymysql://asspng:PASSWORD@db.example.com/asspng?ssl_ca=/etc/ssl/certs/ca-certificates.crt`.
@@ -472,9 +475,9 @@ The packaged unit limits the whole service, workers included, with `MemoryHigh=1
         + checks.regex.processes x about 55 MiB peak per worker
 
 The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
-refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) count
-in it. The fork server (multiprocessing's, which starts the workers) holds about 40 MiB. With
-four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 55 = 1020 MiB at the full-load
+refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) and the
+lists (below) count in it. The fork server (multiprocessing's, which starts the workers) holds
+about 40 MiB. With four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 55 = 1020 MiB at the full-load
 peak, below `MemoryHigh` (the kernel would slow the service down above it, and late checks are
 tempfailed); `MemoryMax` leaves room above it before the kernel kills anything. A DKIM
 worker's peak grows with `max_message_size` (about `max_message_size` + 50 MiB). If you raise
@@ -482,6 +485,12 @@ worker's peak grows with `max_message_size` (about `max_message_size` + 50 MiB).
 `checks.regex.processes`, raise both limits by the same amount with
 `systemctl edit assp-ng-proxy`; on a small host lower `checks.dkim.processes` and
 `checks.regex.processes` instead.
+
+The lists (see [Lists and trust](#8-lists-and-trust)) need about 40 MiB per 100 000 entries in the
+proxy, and for a few seconds each day, while it reads them all again, about 30 MiB more. This was
+measured with automatic entries, each for another address, loaded from MariaDB. The defaults have
+room for about 100 000 entries. For each further 100 000 raise `memory.soft_limit_mb`,
+`MemoryHigh` and `MemoryMax` by 70 MiB.
 
 The relay networks that protect these checks from forwarding hosts are described above
 ([Trusted, exempt and relay networks](#trusted-exempt-and-relay-networks)).
@@ -503,9 +512,24 @@ a diff. Besides the public listeners, the plan removes what ASSP-NG now does its
 `postgrey` policy service (a `check_policy_service` entry whose target contains `10023` or
 `postgrey`) and the Postfix-level DNSBL (`reject_rbl_client`, `reject_rhsbl_*` and the
 `postscreen_dnsbl_sites` parameter) from `main.cf`. A restrictions value that becomes empty stays
-as an empty parameter, and comments and all other lines are kept. rspamd stays in place until
-the next subproject, amavis and clamav-milter until the one after it. When you agree, and the
-release-blocking items above are confirmed:
+as an empty parameter, and comments and all other lines are kept. amavis and clamav-milter stay
+until a later release.
+
+The plan also takes the milter of a local **rspamd** out of `smtpd_milters` and
+`non_smtpd_milters`, because ASSP-NG now does its spam checks. It does so only when rspamd does not
+sign your outgoing mail with DKIM. rspamd stays, and a note in the plan says why, when
+
+- it signs or may sign: there is an active setting for DKIM signing in its configuration, or a key
+  in `/var/lib/rspamd/dkim`;
+- it runs on another host;
+- its configuration cannot be read or is not on this host, for example because it runs in a
+  container.
+
+One case is not detected: a local rspamd that only passes the mail on to a scanner on another host,
+which signs it. So after `apply` send a test message to a mailbox outside, and check that it still
+has a `DKIM-Signature` of your domain. If it is missing, run `assp-ng postfix rollback`.
+
+When you agree, and the release-blocking items above are confirmed:
 
 ```
 assp-ng postfix apply
@@ -581,6 +605,356 @@ the command prints `suppressed (rate limit)` and exits 0; `--force` sends anyway
 `assp-ng debug` likewise need only `paths.run` and keep working while another configuration
 file is broken.
 
+## 8. Lists and trust
+
+Some senders must get through although their server is set up badly. Others must never get through.
+ASSP-NG has eight lists for this. You fill them with the `assp-ng` command, and your users fill the
+whitelist by writing mail.
+
+**After an update from a version without lists**, create the new table before you restart the
+service:
+
+```
+$ assp-ng db upgrade
+schema at revision 0002
+$ systemctl restart assp-ng-proxy
+```
+
+If you forget the upgrade, mail still flows. The proxy then works with the snapshot files of the
+domains and lists that it wrote earlier, stores nothing new and sends a `schema-mismatch` alert (if
+`alerts.email` is set). Run the upgrade and restart the service to end this.
+
+### The eight lists
+
+| You want to | List | Entries |
+|---|---|---|
+| get a partner's mail in spite of a blocklist or an unlucky word | `whitelist` | addresses, domains |
+| never lose a sender's mail to the spam checks | `noprocessing` | addresses, domains |
+| refuse a sender | `blacklist` | addresses, domains |
+| keep an address out of the automatic whitelist | `redlist` | addresses, domains |
+| the same as `whitelist`, for a partner's server | `whitelistip` | networks |
+| get everything that one machine sends, such as an invoicing service | `noprocessingip` | networks |
+| refuse a network | `blacklistip` | networks |
+| stop greylisting a network, and nothing else | `nodelayip` | networks |
+
+One example for each:
+
+```
+$ assp-ng whitelist add partner@example.net --note supplier
+partner@example.net added to whitelist (server)
+$ assp-ng noprocessing add @bank.example
+@bank.example added to noprocessing (server)
+$ assp-ng blacklist add @spam.example user:jano@example.com --expires 90d
+@spam.example added to blacklist (user:jano@example.com)
+$ assp-ng redlist add info@example.com --note form
+info@example.com added to redlist (server)
+$ assp-ng whitelistip add 203.0.113.0/24
+203.0.113.0/24 added to whitelistip (server)
+$ assp-ng noprocessingip add 198.51.100.25 --note invoicing
+198.51.100.25/32 added to noprocessingip (server)
+$ assp-ng blacklistip add 192.0.2.128/25
+192.0.2.128/25 added to blacklistip (server)
+$ assp-ng nodelayip add 198.51.100.64/26
+198.51.100.64/26 added to nodelayip (server)
+```
+
+The running proxy uses a new entry after about a second. You do not have to reload it. No list
+allows a client to relay mail through your server.
+
+An entry has three parts:
+
+- **What it covers.** `partner@example.net` is one address, `@example.net` is the domain,
+  `@.example.net` is the domain with all its subdomains. A network is one IP address or a range
+  such as `203.0.113.0/24`.
+- **For whom it counts.** Without a scope the entry counts for the whole server. Add
+  `domain:example.com` for one of your domains or `user:jano@example.com` for one mailbox.
+- **How long it lasts.** An entry that you add stays until you delete it, or ends by itself with
+  `--expires 90d`. `--note` keeps a remark of up to 255 characters.
+
+Every list has the same four commands: `add`, `del`, `list` and `show`. `show` prints everything
+that covers an address, also from the other address lists, with the strongest entry first. A `NOTE`
+column appears when an entry has a note:
+
+```
+$ assp-ng whitelist show partner@example.net
+LIST       ENTRY                SCOPE                  SOURCE  EXPIRES     HITS  LAST HIT    NOTE
+whitelist  partner@example.net  server                 manual  never       1     2026-12-20  supplier
+whitelist  partner@example.net  user:jano@example.com  auto    2027-12-20  0     -
+```
+
+`HITS` counts the messages that the entry decided about; it is a few seconds late. `del` removes
+exactly one entry, so give it the entry and the scope that `show` prints:
+
+```
+$ assp-ng whitelistip del 203.0.113.0/24
+203.0.113.0/24 removed from whitelistip (server)
+```
+
+**When several entries match**, one of them decides:
+
+1. An entry that you added wins over an automatic one.
+2. A mailbox entry wins over a domain entry, and that one over a server entry.
+3. An address wins over `@domain`, and that one over `@.domain`. A smaller network wins over a
+   larger one.
+4. If that is equal too, `blacklist` wins over `noprocessing`, and that one over `whitelist`.
+
+So `whitelist add partner@spam.example user:jano@example.com` is an exception for one mailbox from
+a server-wide `blacklist add @spam.example`.
+
+### Who is trusted
+
+A sender address is only text: anybody can write any address into a message. An entry for an
+address therefore helps only a sender who proves to be the owner of the address. Three standards
+give the proof:
+
+- **SPF** is a DNS record in which a domain names the servers that may send its mail. It proves the
+  *envelope address*: the one in `MAIL FROM`, to which bounces go.
+- **DKIM** is a signature that the sending domain puts on the message. It proves the *author*: the
+  address in `From:`, which your users see.
+- **DMARC** is a DNS record in which a domain says that one of the two must match the address in
+  `From:`. If DMARC fails, an entry for the envelope address or the author gives nothing.
+
+SPF proves the author only when the envelope address and the author are the same address. An entry
+for a network needs no proof, because a client cannot forge its IP address. For mail that comes
+through a host in `relay-networks.txt`, the address of the original client counts.
+
+This is a partner on the whitelist. Their server is on a blocklist and the text has a word from
+`black.txt`, but SPF and DKIM pass (a part of the line in `maillog.log`):
+
+```
+… from=<partner@example.net> rcpt=<jano@example.com> size=601 score=0 untrusted=130 trust=whitelist(author,server) covered=dnsbl:100,regex_black spf=pass dkim=pass(example.net) dmarc=pass(reject) dnsbl=bl.spamcop.net result=accepted …
+```
+
+And this is a stranger who uses the partner's address. The entry does not help:
+
+```
+… from=<partner@example.net> rcpt=<jano@example.com> size=196 score=60 untrusted=60 trust=none(author:fail) spf=fail dkim=none dmarc=fail(reject) result=rejected …
+```
+
+What to do when a listed sender is not trusted:
+
+- **Forwarded mail** is trusted only through a DKIM signature of the original author, because SPF
+  speaks for the forwarder. The signature must cover the subject, the reply address and the whole
+  text.
+- **The partner has no DKIM and uses another domain for bounces.** Add an entry for the domain of
+  the bounce address, which is `from=` in `maillog.log`. If the partner's own domain has a DMARC
+  record, that is not enough: add the partner's server to `noprocessingip`.
+- **Mailing lists** often break the author's signature. Add the exact address of the list
+  (`users@example.org`). It counts when the list sends from its usual bounce address, such as
+  `users-bounces@example.org`, and SPF passes for it. An entry for the whole domain or an automatic
+  entry does not work this way.
+- **The sender's domain has neither SPF nor DMARC nor a signature.** Nobody can tell the owner from
+  a forger, so the entry only takes 30 points off (`trust=bonus(…)`).
+- **A message to several recipients** gets the lowest trust that one of them gives.
+
+A proof has limits. Anyone who can send as any user of a domain can also use its listed addresses,
+and an old genuine message can be sent once more.
+
+### What trust covers
+
+Normally a message is refused when its score reaches 50 (`scoring.limit`) or when one check refuses
+it. Trust changes what the checks count:
+
+| Checks | not provable (`bonus`) | `whitelist`, `whitelistip` | `noprocessing` | `noprocessingip` |
+|---|---|---|---|---|
+| Blocklists and repeated subjects: `dnsbl`, `same_subject` | count | **taken back** | **taken back** | **taken back** |
+| Words: `regex_black`, `regex_bomb`, `regex_header` | count | **points only** | **taken back** | **taken back** |
+| A badly set up server: `ptr`, `helo_format`, `sender_domain`, `early_talker`, `droplist` | count | count | **taken back** | **taken back** |
+| A forged sender: `spf`, `dkim`, `dmarc`, `local_spoof` | count | count | count | **taken back** |
+| **Never covered:** `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, connection and message limits, the penalty box | count | count | count | count |
+| Points taken off at the end | 30 | 30 | 30 | 30 |
+
+- "Taken back" means that the check adds no points and cannot refuse the message. "Points only"
+  means that it adds its points but cannot refuse the message by itself.
+- The 30 points (`trust.bonus`) never pay for a forged sender or for a check that is never covered.
+  A failed DMARC check, for example, keeps its points.
+- `noprocessingip` is the only list that covers a forged sender. Use it for a machine that sends as
+  your own domain without being in its SPF record, and only for a machine that you trust
+  completely.
+
+**Before the message arrives** the author is not known yet, so less is possible:
+
+- Greylisting is skipped for a network on `whitelistip`, `noprocessingip` or `nodelayip`. It is
+  also skipped for an envelope address on `whitelist` or `noprocessing` when SPF passes. Other
+  listed senders are greylisted once, like any new sender.
+- A server-wide entry on `whitelistip` or `noprocessingip` lets the network connect although it is
+  on the Spamhaus DROP list or in the penalty box, and it never collects penalty points. This works
+  also with `trust.enabled = false`, because no recipient is known yet.
+- No list lifts the connection limits. Use `exempt-networks.txt` for that.
+
+Switch trust off for a domain or a mailbox with `trust.enabled`. Its blacklists still work:
+
+```
+assp-ng config set trust.enabled false user:jano@example.com
+```
+
+### Reading the log
+
+Three fields of `maillog.log` tell what the lists did. They never contain a listed address. Without
+them no entry could have helped the message.
+
+| Field | Meaning |
+|---|---|
+| `untrusted=130` | the score that the message would have had without the lists |
+| `covered=dnsbl:100,regex_black` | `dnsbl` was taken back with 100 points; `regex_black` would have refused the message and only added its points |
+| `trust=whitelist(author,server)` | trusted: the level, what was proved (`author`, `envelope`, `list` or `network`) and the scope of the entry |
+| `trust=bonus(author,user)` | the sender cannot be proved: 30 points off, nothing else |
+| `trust=none(author:fail)` | the sender is on a list, but the proof failed |
+| `trust=none(recipients)` | one of the recipients does not trust the sender |
+| `trust=none(blacklist)` | one of the recipients has the sender on the blacklist |
+| `trust=none(error)` | a fault in the trust code; please report it |
+
+### The automatic whitelist
+
+Whoever your users write to may answer. When a user sends a message, its outside recipients go to
+the whitelist of that mailbox:
+
+```
+$ assp-ng whitelist list
+LIST       ENTRY                SCOPE                  SOURCE  EXPIRES     HITS  LAST HIT    NOTE
+whitelist  friend@example.org   user:jano@example.com  auto    2027-12-20  0     -
+whitelist  other@example.org    user:jano@example.com  auto    2027-12-20  0     -
+whitelist  partner@example.net  server                 manual  never       1     2026-12-20  supplier
+whitelist  partner@example.net  user:jano@example.com  auto    2027-12-20  0     -
+```
+
+An automatic entry lasts 365 days after the last message to that address. Mail from that address
+does not extend it. A message adds its recipients only when all of this is true:
+
+- the user logged in with a password, and the envelope sender is in the domain of the login;
+- it has at most 50 recipients, and your mail server accepted it;
+- it is not automatic or bulk mail: no newsletter, no vacation reply, no receipt;
+- ASSP-NG did not mark it as suspicious, and it did not pass only because of test mode;
+- the sender is not on the redlist, and the recipient is neither on the redlist nor on the
+  blacklist.
+
+**Web forms.** A web site writes to whatever address a visitor types into a form. A spammer could
+get onto your whitelist that way. Mail from `trusted-networks.txt` therefore adds nothing. If a web
+application logs in with a password, put the address it sends from on the redlist: `assp-ng redlist
+add info@example.com`.
+
+**Webmail.** If your webmail sends from a trusted network without a login, its users fill no
+whitelist. Better let it log in with the user's password (SMTP authentication). If it cannot, allow
+the domain, and put the addresses of web forms of that domain on the redlist:
+
+```
+assp-ng config set whitelist.auto_trusted true domain:example.com
+```
+
+**Aliases.** A `user:` entry belongs to the address the user sends from. If `novak@example.com` is
+an alias of `jano@example.com`, an answer to `novak@example.com` does not match the entry of
+`jano@example.com`. Set `whitelist.auto_scope` to `domain` for such a domain, or add the partner by
+hand with the scope `domain:example.com`.
+
+**Stolen passwords.** Whoever has the password of one mailbox can fill the whitelists of all
+mailboxes in its domain, 50 recipients per message. With `whitelist.auto_scope = "server"` the
+entries would count for every customer. Leave it at `user` unless the server belongs to one
+organisation.
+
+**What you should tell your users.** A read receipt that the mail client signs or encrypts looks
+like normal mail, and so does an unsubscribe request sent by mail. Both put the other side on the
+whitelist. Read receipts should not be sent automatically.
+
+Switch the automatic whitelist off with `whitelist.auto = false`, for the server, a domain or a
+mailbox.
+
+### Blacklists
+
+`blacklist` is checked at `RCPT TO` against the envelope address, for each recipient, without any
+proof. The client gets `554 5.7.1 Sender rejected by policy`. After the message has arrived, the
+author in `From:` is checked too. The message is refused when the author is blacklisted for every
+recipient; otherwise it gets 20 points (`checks.blacklist.msg_score`), so that one user's blacklist
+cannot refuse another user's mail.
+
+`blacklistip` works on port 25 only, so your users can still log in from a listed network. A
+server-wide entry refuses the client at once with `554 5.7.1 Access denied`. If a domain or a
+mailbox has the address on `whitelistip` or `noprocessingip`, the decision waits for the recipient.
+
+A new blacklist entry removes the whitelist and noprocessing entries that it covers, and deleting
+it does not bring them back:
+
+```
+$ assp-ng blacklist add @example.net
+removed from whitelist: news@example.net (server)
+removed from whitelist: partner@example.net (server)
+removed from whitelist: partner@example.net (user:jano@example.com)
+@example.net added to blacklist (server)
+```
+
+- **Take care with mail providers.** Companies send newsletters and invoices through providers,
+  whose domain is then in the envelope address. If you blacklist `@mailer.example`, all its
+  customers are refused at `RCPT TO`, also those whose author address is on your whitelist. For one
+  mailbox you can allow it again: `assp-ng whitelist add @mailer.example user:jano@example.com`.
+  Such an exception also works when a mail system has rewritten the sender address (BATV, SRS).
+- **Finding a refusal.** When all recipients of a message are refused at `RCPT TO`, `maillog.log`
+  has only the line of the session, without the sender. The `HITS` of the entry count the refusal,
+  and `assp-ng debug on ip:198.51.100.7 --for 15m` shows the next ones in `debug.log`.
+- **Points instead of refusing.** Set the mode of the check to `score`. With
+  `checks.blacklist.mode` each recipient with an entry adds 20 points, and a blacklisted author
+  adds them once more. With `checks.blacklistip.mode` the client gets the points when it connects
+  and again for each recipient.
+
+### Trust and the penalty box
+
+A blocked network cannot connect at all, whoever writes. So that a stranger's spam does not lock
+out a partner on the same server, trusted mail protects its network from the penalty box for 30
+days (`trust.protect_days`). This happens only when SPF proves that the server may send for the
+sender. Spam from a protected network is still refused, one message at a time. Failed logins,
+address guessing and your own blocks still count.
+
+```
+$ assp-ng pb show 203.0.113.10
+network   203.0.113.10/32
+blocked   no
+score     0
+hits      0
+reason    
+history   0
+protected yes, 30d left
+```
+
+`assp-ng pb remove 203.0.113.10` ends the protection. Do this when a spammer to whom one of your
+users has written protects an own server this way.
+
+### Personal data
+
+The lists say who writes to whom. Only root, the service and members of the `assp-ng` group can
+read them. To erase a mailbox, delete its entries from the four address lists. `--all` works on one
+list at a time:
+
+```
+$ assp-ng whitelist del --all user:jano@example.com
+3 entries removed from whitelist (user:jano@example.com)
+$ assp-ng noprocessing del --all user:jano@example.com
+0 entries removed from noprocessing (user:jano@example.com)
+$ assp-ng blacklist del --all user:jano@example.com
+1 entry removed from blacklist (user:jano@example.com)
+$ assp-ng redlist del --all user:jano@example.com
+0 entries removed from redlist (user:jano@example.com)
+```
+
+- If the mailbox has entries on the IP lists, do the same with those lists.
+- If the user still sends mail, first set `whitelist.auto` to `false` for the mailbox. Run the
+  commands once more after ten seconds: an address learned in the last seconds is stored a moment
+  later.
+- To erase a correspondent, look them up with `assp-ng whitelist show partner@example.net` and
+  delete each entry.
+- A deleted entry leaves the memory and the snapshot file at once and the database after a week.
+  The audit log (the table `audit_log`) keeps the record of every change, with the address or
+  mailbox.
+
+### Operation
+
+- **Every proxy keeps all entries in memory** and reads the changes after each command and once a
+  minute. The row `lists` of `assp-ng status` shows the number of entries and where they come from
+  (`source db`). For the memory see the formula in [Configuration](#5-configuration).
+- **When the database is down**, the lists stay in effect and new automatic entries wait. A restart
+  then uses the snapshot `/var/lib/assp-ng/cache/lists.json` (`source snapshot`). Your own changes
+  are in it at once, automatic entries up to 10 minutes later. Entries that still wait when the
+  service stops are lost, and the log says how many. The list commands need the database.
+- **Clocks.** The hosts of the proxies and of the database need synchronised clocks (NTP). With a
+  difference of some seconds, a message sent just before you delete an entry can bring it back.
+
 ## DKIM signing
 
 ASSP-NG is the only spam filter on the host, so it is responsible for SPF, DKIM and DMARC
@@ -588,5 +962,6 @@ ASSP-NG is the only spam filter on the host, so it is responsible for SPF, DKIM 
 working. If rspamd signs your mail today (the usual ISPConfig setup), the planned replacement is
 OpenDKIM in sign-only mode as a Postfix milter, which also signs mail that never passes through
 ASSP-NG (local `sendmail`, PHP `mail()`). The Postfix assistant migrates it with the existing
-keys in a later release. Until then, **do not disable your current DKIM signer**. Hosts without
-ISPConfig are fully supported.
+keys in a later release. Until then, **do not disable your current DKIM signer**: the assistant
+leaves an rspamd that signs in place (see [Postfix](#6-postfix)). Hosts without ISPConfig are fully
+supported.

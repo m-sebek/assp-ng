@@ -131,8 +131,9 @@ list_entry(id, list, pattern, scope, source, note, expires_at NULL, created_by, 
   source   auto | manual | import | web | learn
 ```
 
-- Every proxy keeps all live entries in memory (about 15 MB per 100 000 entries; the memory
-  formula in the installation guide gets this term).
+- Every proxy keeps all live entries in memory (measured: about 40 MiB per 100 000 entries, and 30
+  MiB more for the seconds of the daily full read; the memory formula in the installation guide has
+  this term).
 - **Updates:** a Redis event after every change, plus an incremental read by `updated_at` every
   minute with a few seconds of overlap, on the database's clock. Deletion sets `deleted_at`, so
   the incremental read sees it; such rows are purged after 7 days.
