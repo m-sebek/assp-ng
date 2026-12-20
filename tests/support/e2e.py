@@ -42,10 +42,13 @@ AUTH_PLAIN = base64.b64encode(b"\0test\0secret").decode()  # FakeMta's valid cre
 
 
 class StaticResolver:
-    """PTR lookups without DNS: every client is ``client.test``."""
+    """PTR lookups without DNS: every client has the same name."""
+
+    def __init__(self, name: str = "client.test") -> None:
+        self._name = name
 
     async def lookup(self, addr: IPAddress) -> PtrResult:
-        return PtrResult("client.test", False)
+        return PtrResult(self._name, False)
 
 
 def toml_value(value: object) -> str:
@@ -97,16 +100,18 @@ class Env:
     listeners: list[dict[str, object]]
     certificates: list[dict[str, object]] = field(default_factory=list)
     default_toml: str = ""
+    off: tuple[str, ...] = ("greylist", "same_subject")  # checks a test is not about
+    dns: FakeDns = field(default_factory=FakeDns)  # the records outlive a restart
+    ptr: str = "client.test"  # the reverse name of every client
     app: Application | None = None
 
     def write(self) -> None:
         tables = [("listener", entry) for entry in self.listeners]
         tables += [("tls.certificate", entry) for entry in self.certificates]
         (self.etc / "assp-ng.toml").write_text(toml_text(self.system, tables), encoding="utf-8")
-        # greylisting is off unless a test turns it on (the dotted key precedes any table)
-        (self.etc / "default.toml").write_text(
-            'checks.greylist.mode = "off"\nchecks.same_subject.mode = "off"\n'
-            + self.default_toml, encoding="utf-8")
+        # the dotted keys precede any table
+        off = "".join(f'checks.{name}.mode = "off"\n' for name in self.off)
+        (self.etc / "default.toml").write_text(off + self.default_toml, encoding="utf-8")
 
     def use_tls(self) -> None:
         self.certificates = [{"name": "main", "hostnames": [HOSTNAME], "cert": str(self.cert),
@@ -119,7 +124,8 @@ class Env:
     async def start(self, write: bool = True) -> Application:
         if write:
             self.write()
-        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(), dns=FakeDns())
+        self.app = Application(self.etc / "assp-ng.toml", resolver=StaticResolver(self.ptr),
+                               dns=self.dns)
         await self.app.start()
         return self.app
 
