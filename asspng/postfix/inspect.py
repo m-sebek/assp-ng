@@ -101,6 +101,9 @@ class PostfixState:
     main_text: str = ""  # the text of main.cf (what the plan edits)
     # rspamd files that exist but could not be read; rspamd_dkim is then True (ruling P40)
     rspamd_unread: list[str] = field(default_factory=list)
+    # neither the configuration nor the key directory of rspamd exists here (a container?);
+    # with a local rspamd milter rspamd_dkim is then True (ruling P44)
+    rspamd_absent: bool = False
 
 
 @dataclass
@@ -209,9 +212,9 @@ def _parse_ss(text: str) -> set[int]:
 _RSPAMD_PORT = re.compile(r"inet:(?:.*:)?11332", re.I)
 
 
-def milter_entries(value: str) -> list[tuple[int, int]]:
-    """Where the entries of a milter list start and end. Like Postfix, split at commas and
-    whitespace, but not inside ``{ }``."""
+def list_entries(value: str) -> list[tuple[int, int]]:
+    """Where the entries of a restriction or milter list start and end. Like Postfix, split at
+    commas and whitespace, but not inside ``{ }``."""
     spans: list[tuple[int, int]] = []
     start, depth = -1, 0
     for pos, char in enumerate(value):
@@ -231,8 +234,13 @@ def milter_entries(value: str) -> list[tuple[int, int]]:
     return spans
 
 
-def _milter_address(entry: str) -> str:
-    """``inet:HOST:PORT`` or ``unix:PATH``, also when the entry is in ``{ }``."""
+def entry_texts(value: str) -> list[str]:
+    """The entries of a list, each on one line."""
+    return [" ".join(value[start:end].split()) for start, end in list_entries(value)]
+
+
+def entry_address(entry: str) -> str:
+    """``inet:HOST:PORT`` or ``unix:PATH`` of a milter or policy service, also in ``{ }``."""
     if entry.startswith("{"):
         entry = entry[1:].removesuffix("}")
     return re.split(r"[\s,]", entry.strip(), maxsplit=1)[0]
@@ -240,13 +248,13 @@ def _milter_address(entry: str) -> str:
 
 def is_rspamd_milter(entry: str) -> bool:
     """Whether the entry names rspamd or has its port (``inet:HOST:11332``)."""
-    return "rspamd" in entry.lower() or bool(_RSPAMD_PORT.fullmatch(_milter_address(entry)))
+    return "rspamd" in entry.lower() or bool(_RSPAMD_PORT.fullmatch(entry_address(entry)))
 
 
 def milter_place(entry: str) -> Literal["local", "remote", "unknown"]:
     """Where the milter runs: a unix socket, ``localhost`` and loopback addresses are local.
     Unknown: no host, or a ``$parameter`` in its place."""
-    kind, _, rest = _milter_address(entry).partition(":")
+    kind, _, rest = entry_address(entry).partition(":")
     if kind.lower() == "unix":
         return "local"
     host = rest.rpartition(":")[0].strip("[]").lower()
@@ -260,8 +268,12 @@ def milter_place(entry: str) -> Literal["local", "remote", "unknown"]:
 
 def rspamd_milters(value: str) -> list[str]:
     """The rspamd entries of a milter list, each on one line."""
-    entries = (" ".join(value[start:end].split()) for start, end in milter_entries(value))
-    return [entry for entry in entries if is_rspamd_milter(entry)]
+    return [entry for entry in entry_texts(value) if is_rspamd_milter(entry)]
+
+
+def _local_rspamd(main: dict[str, str]) -> bool:
+    return any(milter_place(entry) == "local" for name in MILTER_PARAMS
+               for entry in rspamd_milters(main.get(name, "")))
 
 
 _RSPAMD_ENABLED = re.compile(r"(?:^|[;,])\s*enabled\b\s*=?\s*(\w*)", re.M | re.I)
@@ -335,6 +347,17 @@ def _rspamd_signs(rspamd_dir: Path, key_dir: Path) -> tuple[bool, list[str]]:
     return signs or bool(unread), unread
 
 
+def _missing(path: Path) -> bool:
+    """Whether there is no such path (one that cannot be looked at is not missing)."""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def _amavis_dkim(amavis_dir: Path) -> bool:
     files = [amavis_dir / "amavisd.conf"]
     if (amavis_dir / "conf.d").is_dir():
@@ -359,10 +382,14 @@ def read_state(run: Run = subprocess.run, etc: Path = Path("/etc/postfix"), *,
     except OSError:
         main_text = ""  # nothing to edit; check_plan refuses an unreadable file when it matters
     rspamd_dkim, rspamd_unread = _rspamd_signs(rspamd_dir, rspamd_key_dir)
+    rspamd_absent = _missing(rspamd_dir) and _missing(rspamd_key_dir)
+    if rspamd_absent and _local_rspamd(main):
+        rspamd_dkim = True  # nothing here can tell, so in doubt it signs
     return PostfixState(main=main, master_text=master_text, services=parse_master(master_text),
                         ispconfig=ispconfig_dir.exists(), rspamd_dkim=rspamd_dkim,
                         amavis_dkim=_amavis_dkim(amavis_dir), ports_in_use=ports,
-                        main_text=main_text, rspamd_unread=rspamd_unread)
+                        main_text=main_text, rspamd_unread=rspamd_unread,
+                        rspamd_absent=rspamd_absent)
 
 
 def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
@@ -394,12 +421,10 @@ def detect(state: PostfixState, features: frozenset[str]) -> list[Finding]:
         add("postgrey", "postgrey policy service (port 10023 or postgrey socket) in "
             "the smtpd restrictions", "greylisting", {"greylisting"})
     milters = [main[k] for k in MILTER_PARAMS if k in main]
-    rspamd = [entry for value in milters for entry in rspamd_milters(value)]
-    if rspamd:
-        local = any(milter_place(entry) == "local" for entry in rspamd)
+    if any(rspamd_milters(value) for value in milters):
         findings.append(Finding(
             "rspamd", "rspamd milter in smtpd_milters/non_smtpd_milters", "spam checks",
-            "spam" in features and local and not state.rspamd_dkim))
+            "spam" in features and _local_rspamd(main) and not state.rspamd_dkim))
     if any("clamav" in value for value in milters):
         add("clamav-milter", "clamav-milter in the milters", "ClamAV check", {"antivirus"})
     amavis = _amavis_parts(state)

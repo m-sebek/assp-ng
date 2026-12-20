@@ -14,8 +14,11 @@ import subprocess
 from collections.abc import Callable, Iterator, Sequence
 from ipaddress import ip_network
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from asspng.cli.config_cmd import Deps
 from asspng.cli.main import main
@@ -32,7 +35,7 @@ from asspng.postfix.inspect import (DKIM_NOTE, FEATURES, Finding, PostfixError, 
                                     read_state)
 from asspng.postfix.inspect import (detect, parse_postconf_n,
                                     trusted_missing_from_mynetworks)
-from asspng.postfix.plan import Plan, build_plan, remove_restrictions, render_diff
+from asspng.postfix.plan import Plan, _remove, build_plan, remove_restrictions, render_diff
 
 FIXTURES = Path(__file__).parent / "fixtures"
 BACKENDS: list[tuple[str, int, bool]] = [("127.0.0.1", 10125, False), ("127.0.0.1", 10587, True)]
@@ -92,7 +95,7 @@ class FakeRun:
         elif argv == RESTART:
             self.units["postfix@-"] = self.after_restart
         if argv == ["postconf", "-n"]:
-            out = (self.dir / "postconf-n.txt").read_text()
+            out = self.simulate(self.etc or self.dir, "-n")
         elif argv == ["ss", "-Hltn"]:
             out = self.ss_text
         return subprocess.CompletedProcess(argv, 0, out, "")
@@ -1986,7 +1989,7 @@ def test_check_keeps_an_rspamd_on_another_host(plain: Setup) -> None:
     assert RSPAMD_REMOTE in plan.notes
     assert not any(n.startswith("keep for now: rspamd") for n in plan.notes)
     # a signer on this host and another one elsewhere: both reasons
-    state.rspamd_dkim = True
+    state.rspamd_dkim, state.rspamd_absent = True, False
     state.main["smtpd_milters"] += ", inet:localhost:11332"
     plan = build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS)
     assert RSPAMD_STAYS in plan.notes and RSPAMD_REMOTE in plan.notes
@@ -2000,6 +2003,7 @@ def test_apply_accepts_an_rspamd_on_another_host(rich: Setup) -> None:
     (rich.etc / "main.cf").write_text(
         RSPAMD_MAIN_CF.replace("smtpd_milters = inet:localhost:11332", f"smtpd_milters = {both}"))
     planned = rich.run.override[("planned", "-n")]
+    rich.run.override[("current", "-n")] = planned.replace("milters =\n", f"milters = {both}\n")
     rich.run.override[("planned", "-n")] = planned.replace(
         "milters =\n", "milters = inet:192.0.2.7:11332\n")
     run_apply(rich)
@@ -2062,4 +2066,376 @@ def test_cli_looks_at_the_rspamd_key_directory(rich: Setup, conf: Path,
     (rich.rspamd_keys / "example.org.dkim.key").write_text("not a key\n")
     assert cli(rich, conf, "plan") == 0
     out = capsys.readouterr().out
-    assert f"note: {RSPAMD_STAYS}\n" in out and "main.cf" not in out
+    assert f"note: {RSPAMD_STAYS}\n" in out and "+++ main.cf" not in out
+
+
+# --- Task 13, fix round 1 -------------------------------------------------------------------
+
+@pytest.mark.parametrize("before, after, notes", [
+    # a warn_if_reject that stays would turn the next restriction into a warning
+    ("permit_mynetworks, warn_if_reject reject_rbl_client zen.example.net, "
+     "reject_unauth_destination\n", "permit_mynetworks, reject_unauth_destination\n",
+     ["warn_if_reject reject_rbl_client zen.example.net"]),
+    ("Warn_If_Reject,WARN_IF_REJECT check_policy_service inet:127.0.0.1:10023 permit\n",
+     "permit\n", ["Warn_If_Reject WARN_IF_REJECT check_policy_service inet:127.0.0.1:10023"]),
+    ("permit_mynetworks, warn_if_reject\n"
+     "    # trial\n"
+     "    reject_rbl_client zen.example.net\n"
+     "    reject_unauth_destination\n",
+     "permit_mynetworks\n"
+     "    # trial\n"
+     "    reject_unauth_destination\n", ["warn_if_reject reject_rbl_client zen.example.net"]),
+    # the one of another restriction stays
+    ("warn_if_reject reject_unknown_client_hostname, reject_rbl_client zen.example.net\n",
+     "warn_if_reject reject_unknown_client_hostname\n", ["reject_rbl_client zen.example.net"]),
+    # a policy service with its own settings goes as a whole
+    ("check_policy_service {inet:127.0.0.1:10023, timeout=10s}, permit\n", "permit\n",
+     ["check_policy_service {inet:127.0.0.1:10023, timeout=10s}"]),
+    ("check_policy_service { unix:private/postgrey,\n"
+     "        default_action=DUNNO },\n"
+     "    permit\n", "\n    permit\n",
+     ["check_policy_service { unix:private/postgrey, default_action=DUNNO }"]),
+    ("check_policy_service { unix:private/spf, timeout=10023s }, "
+     "reject_rbl_client zen.example.net\n",
+     "check_policy_service { unix:private/spf, timeout=10023s }\n",
+     ["reject_rbl_client zen.example.net"]),
+])
+def test_remove_restrictions_takes_the_whole_entry(before: str, after: str, notes: list[str]
+                                                   ) -> None:
+    name = "smtpd_recipient_restrictions"
+    head = f"{name} =" if after.startswith("\n") else f"{name} = "
+    assert remove_restrictions(f"{name} = {before}") == (
+        head + after, [f"{name}: {note}" for note in notes])
+
+
+def test_half_a_policy_service_stays_and_is_named() -> None:
+    """The comment in the first column cuts the entry in two; Postfix reads on."""
+    text = ("smtpd_recipient_restrictions = permit_mynetworks,\n"
+            "    check_policy_service { inet:127.0.0.1:10023,\n"
+            "# slow host\n"
+            "        timeout=10s }, reject_unauth_destination\n")
+    plan = main_only_plan(text)
+    assert plan.main_text_new is None
+    assert ("main.cf: smtpd_recipient_restrictions keeps an entry that the plan cannot remove: "
+            "check_policy_service { inet:127.0.0.1:10023, timeout=10s }") in plan.notes
+
+
+@pytest.mark.parametrize("before, after", [
+    # CRLF: the comment keeps its one CR
+    ("=\r\n    # c\r\n    reject_rbl_client zen.example.net\r\n    permit\r\n",
+     "=\r\n    # c\r\n    permit\r\n"),
+    ("= permit\r\n    # c\r\n    reject_rbl_client zen.example.net\r\n",
+     "= permit\r\n    # c\r\n"),
+    # ... also without a line end at the end of the file
+    ("= permit\r\n    # c\r\n    reject_rbl_client zen.example.net", "= permit\r\n    # c\r\n"),
+    ("= reject_rbl_client zen.example.net,\r\n    permit\r\n    # c", "=\r\n    permit\r\n    # c"),
+    # the comma stays when a comment line follows it
+    ("= permit,\n    # c\n    reject_rbl_client zen.example.net\n", "= permit,\n    # c\n"),
+    # an entry keeps its own indentation, behind a comment and behind another entry
+    ("=\n    # c\n    reject_rbl_client zen.example.net,\n\tpermit\n", "=\n    # c\n\tpermit\n"),
+    ("= permit_mynetworks ,\n  reject_rbl_client zen.example.net, permit\n",
+     "= permit_mynetworks ,\n  permit\n"),
+    ("= reject_rbl_client zen.example.net,\n\tpermit\n", "=\n\tpermit\n"),
+])
+def test_lines_that_stay_keep_their_bytes(before: str, after: str) -> None:
+    name = "smtpd_client_restrictions "
+    assert remove_restrictions(name + before)[0] == name + after
+
+
+def test_a_parameter_goes_with_every_line_that_postfix_reads() -> None:
+    """Otherwise the rest would continue the parameter above: smtpd_milters = ... bl.example*1"""
+    text = ("smtpd_milters = unix:/run/clamav/milter\r\n"
+            "postscreen_dnsbl_sites = zen.example.net*2\r\n"
+            "# more\r\n"
+            "\r\n"
+            "    # and more\r\n"
+            "    bl.example.net*1\r\n"
+            "    # the threshold\r\n"
+            "\r\n"
+            "# of both\r\n"
+            "postscreen_dnsbl_threshold = 2\r\n")
+    assert remove_restrictions(text) == (
+        "smtpd_milters = unix:/run/clamav/milter\r\n"
+        "    # the threshold\r\n"
+        "\r\n"
+        "# of both\r\n"
+        "postscreen_dnsbl_threshold = 2\r\n",
+        ["postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)"])
+
+
+@pytest.mark.parametrize("planned", [
+    "smtpd_milters = inet:localhost:8891, bl.example.net*1",  # something moved in
+    "smtpd_milters =",                                        # an entry got lost
+    "smtpd_milters = inet:localhost:8891, inet:localhost:11332",
+    "",                                                       # the parameter got lost
+])
+def test_guard_compares_what_stays(rich: Setup, planned: str) -> None:
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    both = "smtpd_milters = inet:localhost:11332, inet:localhost:8891"
+    (rich.etc / "main.cf").write_text(both + "\n")
+    others = (FIXTURES / rich.fixture / "postconf-n.txt").read_text().replace(
+        "non_smtpd_milters = inet:localhost:11332\n", "")
+    old = "smtpd_milters = inet:localhost:11332"
+    assert others.count(old) == 1
+    rich.run.override[("current", "-n")] = others.replace(old, both)
+    rich.run.override[("planned", "-n")] = others.replace(old, planned)
+    with pytest.raises(PostfixRefused, match="main.cf.*: smtpd_milters;"):
+        run_apply(rich)
+    assert not rich.backup_root.exists()
+    rich.run.override[("planned", "-n")] = others.replace(
+        old, "smtpd_milters =   inet:localhost:8891")
+    run_apply(rich)
+
+
+def test_guard_refuses_when_an_emptied_parameter_is_gone(rich: Setup) -> None:
+    """Without it Postfix would use its default; ``postconf -n`` lists an empty parameter."""
+    rspamd_files(rich, {})
+    with_rspamd_milters(rich)
+    planned = rich.run.override[("planned", "-n")]
+    rich.run.override[("planned", "-n")] = planned.replace("\nsmtpd_milters =\n", "\n")
+    with pytest.raises(PostfixRefused, match="main.cf.*: smtpd_milters;"):
+        run_apply(rich)
+
+
+def test_guard_refuses_when_postscreen_dnsbl_sites_is_still_there(rich: Setup) -> None:
+    with_main_cf(rich)
+    rich.run.override[("planned", "-n")] += "postscreen_dnsbl_sites = bl.spamcop.net*1\n"
+    with pytest.raises(PostfixRefused, match="main.cf.*: postscreen_dnsbl_sites;"):
+        run_apply(rich)
+
+
+RSPAMD_ELSEWHERE = ("rspamd stays: its configuration is not on this host (a container?), so "
+                    "whether it signs outgoing mail (DKIM) cannot be checked here")
+
+
+def test_an_rspamd_without_configuration_on_this_host_stays(rich: Setup) -> None:
+    """Ruling P44: it runs in a container, for example."""
+    rich.rspamd = rich.tmp / "no-rspamd"
+    with_rspamd_milters(rich)
+    state = rich.state()
+    assert state.rspamd_dkim and state.rspamd_absent
+    (finding,) = by_kind(detect(state, FEATURES), "rspamd")
+    assert not finding.can_disable
+    plan = make_plan(rich)
+    assert plan.main_text_new is None
+    assert RSPAMD_ELSEWHERE in plan.notes and RSPAMD_STAYS not in plan.notes
+    # one of the two directories is enough to look at
+    rich.rspamd_keys.mkdir()
+    assert make_plan(rich).main_text_new == RSPAMD_MAIN_CF_NEW
+    rich.rspamd_keys.rmdir()
+    rich.rspamd.mkdir()
+    assert make_plan(rich).main_text_new == RSPAMD_MAIN_CF_NEW
+
+
+def test_a_host_without_rspamd_has_no_signer(plain: Setup) -> None:
+    state = plain.state()
+    assert state.rspamd_absent and not state.rspamd_dkim
+    assert not any("rspamd stays" in note for note in make_plan(plain).notes)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_the_refusal_names_what_could_not_be_read(rich: Setup) -> None:
+    rspamd_files(rich, {})
+    rich.rspamd_keys.chmod(0)
+    try:
+        state = rich_with_filter_override(rich)
+    finally:
+        rich.rspamd_keys.chmod(0o700)
+    with pytest.raises(ValueError, match=r"cannot read .*/rspamd-dkim \(Permission denied\)"):
+        build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS)
+
+
+def test_the_refusal_says_that_the_configuration_is_elsewhere(rich: Setup) -> None:
+    rich.rspamd = rich.tmp / "no-rspamd"
+    state = rich_with_filter_override(rich)
+    with pytest.raises(ValueError, match="rspamd.*configuration is not on this host"):
+        build_plan(state, detect(state, FEATURES), BACKENDS, listener_ports=PORTS)
+
+
+# The property: Postfix reads the edited main.cf as before, without the planned removals, and
+# every line that nothing is taken from keeps its bytes.
+
+class Piece(NamedTuple):
+    """One entry of a value: its tokens, and whether the plan removes it."""
+
+    tokens: tuple[str, ...]
+    goes: bool
+
+
+RESTRICTION_PIECES = [
+    Piece(("permit_mynetworks",), False), Piece(("reject_unauth_destination",), False),
+    Piece(("warn_if_reject", "reject_unknown_client_hostname"), False),
+    Piece(("check_client_access", "cidr:$config_directory/clients"), False),
+    Piece(("check_policy_service", "unix:private/spf"), False),
+    Piece(("check_policy_service", "{ unix:private/spf,~timeout=10s }"), False),
+    Piece(("reject_rbl_client", "zen.example.net=127.0.0.[2..11]"), True),
+    Piece(("Reject_RHSBL_Sender", "${dbl_zone}"), True),
+    Piece(("warn_if_reject", "reject_rbl_client", "bl.example.net"), True),
+    Piece(("Warn_If_Reject", "warn_if_reject", "check_policy_service", "$postgrey"), True),
+    Piece(("check_policy_service", "{inet:127.0.0.1:10023,~timeout=10s}"), True),
+    Piece(("check_policy_service", "{ unix:private/postgrey,~default_action=DUNNO }"), True),
+]
+MILTER_PIECES = [
+    Piece(("inet:localhost:8891",), False), Piece(("$clamav_milter",), False),
+    Piece(("{ unix:/run/clamav/milter,~connect_timeout=10s }",), False),
+    Piece(("inet:192.0.2.7:11332",), False), Piece(("inet:${filter_host}:11332",), False),
+    Piece(("inet:localhost:11332",), True), Piece(("unix:$data_directory/rspamd.sock",), True),
+    Piece(("{ inet:[::1]:11332,~connect_timeout=10s,~default_action=accept }",), True),
+]
+COMMENTS = ["# c", "#", "# was: reject_rbl_client old.example.net, {", "# } inet:localhost:11332"]
+OTHER_LINES = ["myhostname = mail.example.org", "milter_default_action = accept",
+               "smtpd_banner = reject_rbl_client zen.example.net", "# smtpd_milters = x",
+               "", "  ", "mydestination = a,~b"]
+
+
+class MainCf(NamedTuple):
+    text: str
+    removed: list[tuple[int, int]]  # offsets of what must go
+    notes: list[str]
+    reads: list[tuple[str, list[str]]]  # what Postfix must read afterwards
+
+
+@st.composite
+def main_cfs(draw: st.DrawFn) -> MainCf:
+    eol = draw(st.sampled_from(["\n", "\r\n"]))
+    text = ""
+    removed: list[tuple[int, int]] = []
+    notes: list[str] = []
+    reads: list[tuple[str, list[str]]] = []
+
+    def line_break(first_column: bool) -> tuple[str, bool]:
+        """A line end, comment and empty lines, and the indentation of the next entry; True
+        when a line is among them that ends what the assistant edits."""
+        out, cut = eol, False
+        for _ in range(draw(st.integers(0, 2))):
+            if first_column and draw(st.booleans()):
+                out += draw(st.sampled_from([*COMMENTS, "", "   "])) + eol
+                cut = True
+            else:
+                out += draw(st.sampled_from(["    ", "\t"])) + draw(
+                    st.sampled_from(COMMENTS)) + eol
+        return out + draw(st.sampled_from(["    ", "\t", " "])), cut
+
+    for _ in range(draw(st.integers(1, 5))):
+        kind = draw(st.sampled_from(["restrictions", "milters", "postscreen", "other"]))
+        first_column = draw(st.integers(0, 3)) == 0
+        if kind == "other":
+            line = draw(st.sampled_from(OTHER_LINES))
+            if "=" in line and line[0] != "#":
+                name, _, value = line.partition(" = ")
+                reads.append((name, value.replace(",~", " ").split()))
+            text += line.replace("~", eol + "    ") + eol
+            continue
+        name = draw(st.sampled_from({
+            "restrictions": ["smtpd_client_restrictions", "smtpd_recipient_restrictions"],
+            "milters": ["smtpd_milters", "non_smtpd_milters"],
+            "postscreen": ["postscreen_dnsbl_sites"]}[kind]))
+        pieces = draw(st.lists(st.sampled_from({
+            "restrictions": RESTRICTION_PIECES, "milters": MILTER_PIECES,
+            "postscreen": [Piece(("zen.example.net*2",), True), Piece(("$sites",), True)],
+        }[kind]), max_size=5))
+        start = len(text)
+        text += name + draw(st.sampled_from([" =", "="]))
+        end = len(text)  # of the last line with content
+        cut_at: int | None = None
+        cut_inside = False
+        spans: list[tuple[Piece, int, int, str]] = []
+        first = True
+        for piece in pieces:
+            piece_start, words = 0, []
+            for token in piece.tokens:
+                broken = draw(st.integers(0, 2)) == 0
+                if not first or not broken:
+                    text += draw(st.sampled_from(
+                        [" ", "", "\t"] if first else [", ", ",", " ", " , ", "\t"]))
+                if broken:
+                    gap, cut = line_break(first_column)
+                    if cut and cut_at is None:
+                        cut_at = len(text)
+                    text += gap
+                first = False
+                piece_start = piece_start or len(text)
+                parts = token.split("~")
+                for n, part in enumerate(parts):
+                    if n:
+                        gap, cut = (line_break(first_column) if draw(st.booleans())
+                                    else (" ", False))
+                        if cut and cut_at is None:
+                            cut_at, cut_inside = len(text), True
+                        text += gap
+                    text += part
+                words.append(" ".join(parts))
+                end = len(text)
+            spans.append((piece, piece_start, len(text), " ".join(words)))
+        tail = draw(st.sampled_from(["", "", ",", "  ", eol + "    # last"]))
+        if kind == "postscreen":
+            removed.append((start, end))
+            notes.append("postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)")
+        else:
+            kept: list[str] = []
+            for piece, piece_start, piece_end, shown in spans:
+                if piece.goes and not cut_inside and (cut_at is None or piece_end <= cut_at):
+                    removed.append((piece_start, piece_end))
+                    notes.append(f"{name}: {shown}")
+                else:
+                    kept += postfix_split(shown)
+            reads.append((name, kept))
+        text += tail + eol
+    if draw(st.booleans()):
+        text = text.removesuffix(eol)
+    return MainCf(text, removed, notes, reads)
+
+
+def postfix_split(value: str) -> list[str]:
+    """Split at commas and whitespace outside braces (the generated ones are not nested)."""
+    return [" ".join(m.group().split())
+            for m in re.finditer(r"(?:\{[^{}]*\}|[^,\s{}])+", value)]
+
+
+def postfix_reads(text: str) -> list[tuple[str, list[str]]]:
+    """postconf(5): comment and empty lines are skipped wherever they are, and a line that
+    starts with whitespace continues the logical line."""
+    logical: list[str] = []
+    for line in text.split("\n"):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        if line[0] in " \t":
+            logical[-1] += " " + line
+        else:
+            logical.append(line)
+    pairs = [line.partition("=") for line in logical]
+    return [(name.strip(), postfix_split(value)) for name, _, value in pairs]
+
+
+@settings(max_examples=1500, deadline=None)
+@given(main_cfs())
+def test_postfix_reads_the_edited_main_cf_without_the_removals_only(main_cf: MainCf) -> None:
+    new, notes, _changed = _remove(main_cf.text, milters=True)
+    assert notes == main_cf.notes
+    assert postfix_reads(new) == main_cf.reads
+    # line by line: a line without a removal is still there, in its place and byte for byte
+    left = new.split("\n")
+    start = 0
+    untouched: list[str] = []
+    for line in main_cf.text.split("\n"):
+        end = start + len(line)
+        if not any(s < end and e > start for s, e in main_cf.removed):
+            untouched.append(line)
+        start = end + 1
+    position = 0
+    for number, line in enumerate(untouched):
+        while position < len(left) and left[position] != line and not (
+                # the last entry loses the comma that separated it from what went
+                left[position] == line.rstrip("\r").rstrip(", \t") + "\r" * line.endswith("\r")):
+            position += 1
+        assert position < len(left) or (line == "" and number == len(untouched) - 1), line
+        position += 1
+    assert new.count("\r") == new.count("\r\n") + new.endswith("\r")
+
+
+def test_the_reader_of_the_property_test() -> None:
+    text = ("smtpd_milters = { unix:/a,\r\n# c\r\n\r\n  b=c }, $x\r\n"
+            "    # d\r\n\tinet:${h}:1\r\nx=1")
+    assert postfix_reads(text) == [("smtpd_milters", ["{ unix:/a, b=c }", "$x", "inet:${h}:1"]),
+                                   ("x", ["1"])]

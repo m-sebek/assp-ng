@@ -32,8 +32,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from asspng.postfix.inspect import (POSTFIX_UNIT, PostfixError, PostfixRefused, PostfixState, Run,
-                                    is_public_listener, parse_master, parse_postconf_n,
-                                    read_master, run_checked, service_host, service_port)
+                                    entry_texts, is_public_listener, parse_master,
+                                    parse_postconf_n, read_master, run_checked, service_host,
+                                    service_port)
 from asspng.postfix.plan import Plan, strip_value
 
 SERVICE = "assp-ng-proxy"
@@ -332,12 +333,18 @@ def _postconf_main(run: Run, directory: Path) -> dict[str, str]:
 
 def _check_main(plan: Plan, current: dict[str, str], planned: dict[str, str]) -> None:
     """``postconf -n`` of the planned main.cf may differ from the current one only in the
-    changed parameters, and those must no longer carry what the plan removes."""
+    changed parameters, and those must read as the current ones without what the plan removes:
+    nothing left of it, nothing else lost and nothing moved in."""
+    def wrong(key: str) -> bool:
+        if key == "postscreen_dnsbl_sites":
+            return key in planned
+        return key not in planned or (
+            entry_texts(planned[key]) != entry_texts(strip_value(key, current.get(key, ""))[0]))
+
     keys = set(plan.main_keys)
     odd = sorted(k for k in current.keys() | planned.keys()
                  if current.get(k) != planned.get(k) and k not in keys)
-    odd += sorted(k for k in keys if k in planned
-                  and (k == "postscreen_dnsbl_sites" or strip_value(k, planned[k])[1]))
+    odd += sorted(k for k in keys if wrong(k))
     if odd:
         raise PostfixRefused("postconf reads the planned main.cf differently from the plan: "
                              + ", ".join(odd[:4]) + "; nothing was changed")
@@ -349,7 +356,7 @@ def check_plan(plan: Plan, run: Run, etc: Path) -> None:
     ``postfix check`` does not catch a continuation line that folded into the wrong service,
     so compare ``postconf -M`` and ``-P`` of the current and the planned configuration: they
     may differ only in the disabled and the added services. When main.cf changes, ``postconf
-    -n`` must differ only in the changed parameters, and they must lose the removed entries.
+    -n`` must differ only in the changed parameters, and only by the removed entries.
     """
     allowed = {*plan.disabled, *plan.added}
     current = _postconf_lines(run, etc)

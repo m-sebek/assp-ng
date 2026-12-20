@@ -16,13 +16,14 @@ import difflib
 import ipaddress
 import re
 from collections import Counter
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 
 from asspng.postfix.inspect import (DKIM_NOTE, MARKER_ADDED, MARKER_DISABLED, Finding,
                                     MILTER_PARAMS, MasterService, PostfixState,
-                                    is_public_listener, is_rspamd_milter, milter_entries,
-                                    milter_place, rspamd_milters, service_port, split_lines)
+                                    entry_address, entry_texts, is_public_listener,
+                                    is_rspamd_milter, list_entries, milter_place,
+                                    rspamd_milters, service_port, split_lines)
 
 # Findings whose entries are removed from main.cf.
 _MAIN_KINDS = frozenset({"dnsbl", "postgrey", "postscreen", "rspamd"})
@@ -45,97 +46,116 @@ _RESTRICTION_PARAM = re.compile(r"smtpd_[a-z_]+_restrictions")
 _PARAM_BLOCK = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)([ \t]*=)(.*)\Z", re.S)
 _ZONE_ENTRY = re.compile(r"reject_(?:rbl_client|rhsbl_(?:client|sender|helo|recipient"
                          r"|reverse_client))")
-_ENTRY_TOKEN = re.compile(r"[^,\s]+")
 # A comment line inside a value; directly after the "=" a "#" is an ordinary character.
-_COMMENT_LINE = re.compile(r"(?<=\n)[ \t]*(#[^\n]*)")
+_COMMENT_LINE = re.compile(r"(?<=\n)[ \t]*#[^\n]*")
 _Span = tuple[int, int]
 POSTSCREEN_NOTE = "postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)"
 RSPAMD_STAYS = "rspamd stays: it signs outgoing mail (DKIM)"
 RSPAMD_REMOTE = ("rspamd stays: it runs on another host, so whether it signs outgoing mail "
                  "(DKIM) cannot be checked here")
+RSPAMD_ABSENT = ("rspamd stays: its configuration is not on this host (a container?), so "
+                 "whether it signs outgoing mail (DKIM) cannot be checked here")
 
 
 def _is_postgrey(target: str) -> bool:
     return "10023" in target or "postgrey" in target
 
 
-def _split_comments(value: str) -> tuple[str, list[_Span]]:
-    """The value with its comment lines blanked out (the length stays), and where they are."""
-    return (_COMMENT_LINE.sub(lambda m: " " * len(m.group()), value),
-            [m.span(1) for m in _COMMENT_LINE.finditer(value)])
+def _without(value: str, entries: list[_Span], removed: set[int]) -> str:
+    """The value without the ``removed`` entries (indexes).
 
-
-def _without(value: str, entries: list[_Span], removed: set[int], comments: list[_Span]) -> str:
-    """The value without the ``removed`` entries (indexes), keeping the layout of what stays.
-
-    An entry or comment line that stays keeps the separator that originally preceded it. After
-    a comment line it takes the one that followed the comment, which holds the line end:
-    otherwise an entry could end up inside the comment.
+    This works line by line, so that a line from which nothing goes keeps its bytes. A line
+    that loses all its entries goes (of the first one the line end stays). Within a line, an
+    entry that stays keeps the separator that preceded it. Only when nothing but removed
+    entries follows the last entry that stays, the separators behind that one go too.
     """
-    gone = {entries[n] for n in removed}
-    items: list[_Span] = []
-    for span in sorted([*entries, *comments]):
-        if not items or span[0] >= items[-1][1]:  # else a comment line inside { }
-            items.append(span)
-    kept = [n for n, span in enumerate(items) if span not in gone]
-    out = ""
-    for pos, n in enumerate(kept):
-        start, end = items[n]
-        gap = value[items[n - 1][1] if n else 0:start]
-        if pos and items[kept[pos - 1]] in comments:
-            last = kept[pos - 1]
-            gap = value[items[last][1]:items[last + 1][0]]
-        elif n and not pos:  # everything before it goes
-            gap = gap.lstrip(", \t") if items[n] in comments else value[:items[0][0]]
-        out += gap + value[start:end]
-    if kept and kept[-1] == len(items) - 1:
-        out += value[items[-1][1]:]
-    return out
+    last = max((n for n in range(len(entries)) if n not in removed), default=-1)
+    trailing = (0 <= last < len(entries) - 1
+                and not _COMMENT_LINE.search(value, entries[last][1]))
+    cuts: list[_Span] = []
+    start = end = 0
+    for line in split_lines(value):
+        end += len(line)
+        if any(entries[n][0] < end < entries[n][1] for n in removed):
+            continue  # a removed { } entry goes on in the next line: take them together
+        here = [n for n, span in enumerate(entries) if span[0] < end and span[1] > start]
+        line_end = end - len(line) + len(line.rstrip("\r\n"))
+        stay = [n for n in here if n not in removed]
+        if here and not stay:
+            cuts.append((start, end) if start else (start, line_end))
+        elif stay:
+            if here[0] != stay[0]:
+                cuts.append((entries[here[0]][0], entries[stay[0]][0]))
+            cuts += [(entries[n - 1][1], entries[n][1]) for n in here
+                     if n in removed and n > stay[0]]
+            if trailing and last == stay[-1] and entries[last][1] <= end:
+                cuts.append((entries[last][1], line_end))
+        start = end
+    out, position = "", 0
+    for cut_start, cut_end in cuts:
+        out += value[position:cut_start]
+        position = max(position, cut_end)
+    return out + value[position:]
 
 
-def strip_milters(name: str, value: str) -> tuple[str, list[str]]:
-    """Remove the entries of a local rspamd from one milter list, with the layout rules of
-    ``_without``."""
-    live, comments = _split_comments(value)
+def _strip(name: str, value: str, is_removed: Callable[[list[str]], list[_Span]]
+           ) -> tuple[str, list[str]]:
+    """Remove runs of entries from one value: ``is_removed`` gets the entries, each on one
+    line, and returns the first and the last index of each run. One note per run."""
+    # Blank out the comment lines; every offset stays.
+    live = _COMMENT_LINE.sub(lambda m: " " * len(m.group()), value)
     if live.count("{") > live.count("}"):
         return value, []  # a comment in the first column cuts an entry in two: leave both halves
-    entries = milter_entries(live)
-    removed = {n for n, (start, end) in enumerate(entries)
-               if is_rspamd_milter(live[start:end]) and milter_place(live[start:end]) == "local"}
-    if not removed:
+    texts = entry_texts(live)
+    runs = is_removed(texts)
+    if not runs:
         return value, []
-    notes = [f"{name}: " + " ".join(live[slice(*entries[n])].split()) for n in sorted(removed)]
-    return _without(value, entries, removed, comments), notes
+    removed = {n for first, last in runs for n in range(first, last + 1)}
+    return (_without(value, list_entries(live), removed),
+            [f"{name}: " + " ".join(texts[first:last + 1]) for first, last in runs])
 
 
-def strip_entries(name: str, value: str) -> tuple[str, list[str]]:
-    """Remove the DNSBL and postgrey entries from one restrictions value, with the layout
-    rules of ``_without``."""
-    live, comments = _split_comments(value)
-    tokens = list(_ENTRY_TOKEN.finditer(live))
-    removed: set[int] = set()
-    notes: list[str] = []
-    i = 0
-    while i < len(tokens):
-        word = tokens[i].group()
-        if i + 1 < len(tokens):
-            arg = tokens[i + 1].group()
-            keyword = word.lower()  # Postfix restriction names ignore case (review M2)
-            if _ZONE_ENTRY.fullmatch(keyword) or (keyword == "check_policy_service"
-                                                  and _is_postgrey(arg)):
-                removed.update((i, i + 1))
-                notes.append(f"{name}: {word} {arg}")
-                i += 2
-                continue
-        i += 1
-    if not removed:
-        return value, []
-    return _without(value, [token.span() for token in tokens], removed, comments), notes
+def _replaced_milters(entries: list[str]) -> list[_Span]:
+    return [(n, n) for n, entry in enumerate(entries)
+            if is_rspamd_milter(entry) and milter_place(entry) == "local"]
+
+
+def _replaced_restrictions(entries: list[str]) -> list[_Span]:
+    """The DNSBL and postgrey restrictions with their argument, and with a ``warn_if_reject``
+    before them: left behind, it would turn the next restriction into a mere warning."""
+    runs: list[_Span] = []
+    words = [entry.lower() for entry in entries]  # Postfix ignores the case of these names
+    n = 0
+    while n + 1 < len(entries):
+        if _ZONE_ENTRY.fullmatch(words[n]) or (words[n] == "check_policy_service"
+                                               and _is_postgrey(entry_address(entries[n + 1]))):
+            first = n
+            while first and words[first - 1] == "warn_if_reject":
+                first -= 1
+            runs.append((first, n + 1))
+            n += 1
+        n += 1
+    return runs
 
 
 def strip_value(name: str, value: str) -> tuple[str, list[str]]:
-    """What the plan makes of the value of one restrictions or milter parameter."""
-    return (strip_milters if name in MILTER_PARAMS else strip_entries)(name, value)
+    """What the plan makes of the value of one restrictions or milter parameter: it loses the
+    DNSBL and postgrey restrictions, or the milter of a local rspamd. With one note each."""
+    return _strip(name, value,
+                  _replaced_milters if name in MILTER_PARAMS else _replaced_restrictions)
+
+
+def _parameter_end(lines: list[str], start: int) -> int:
+    """The index behind the last line that Postfix reads as part of the parameter: comment and
+    blank lines inside it do not end it."""
+    end = start + 1
+    for n in range(end, len(lines)):
+        text = lines[n].strip()
+        if text and not text.startswith("#"):
+            if lines[n][0] not in " \t":
+                break
+            end = n + 1
+    return end
 
 
 def _remove(main_text: str, *, milters: bool) -> tuple[str, list[str], dict[str, list[str]]]:
@@ -152,25 +172,23 @@ def _remove(main_text: str, *, milters: bool) -> tuple[str, list[str], dict[str,
             out.append(first)
             i += 1
             continue
-        j = i + 1  # a comment or a blank line ends the parameter; only indented lines continue
+        # What is edited ends at a comment in the first column or a blank line.
+        j = i + 1
         while j < len(lines) and lines[j][0] in " \t" and lines[j].strip():
             j += 1
         block = "".join(lines[i:j])
-        i = j
-        body = block.rstrip("\r\n")
-        eol = block[len(body):]
-        match = _PARAM_BLOCK.match(body)
+        match = _PARAM_BLOCK.match(block)
         name = match.group(1) if match else ""
         if match and name == "postscreen_dnsbl_sites":
             notes.append(POSTSCREEN_NOTE)
             keys[name] = [POSTSCREEN_NOTE]
+            i = _parameter_end(lines, i)
             continue
+        i = j
         if match and (_RESTRICTION_PARAM.fullmatch(name) or milters and name in MILTER_PARAMS):
             value, found = strip_value(name, match.group(3))
-            if found:
-                head = name + (match.group(2) if value else match.group(2).rstrip())
-                block = head + value + eol
-                notes.extend(found)
+            block = name + match.group(2) + value
+            notes.extend(found)
             if found or name in keys:
                 keys[name] = found
         out.append(block)
@@ -183,9 +201,10 @@ def remove_restrictions(main_text: str) -> tuple[str, list[str]]:
 
     In ``smtpd_*_restrictions`` values (including continuation lines) it removes
     ``reject_rbl_client <zone>``, ``reject_rhsbl_* <zone>`` and ``check_policy_service
-    <target>`` where the target holds ``10023`` or ``postgrey``; a value that becomes empty
-    stays as an empty parameter. A ``postscreen_dnsbl_sites`` parameter goes entirely (ruling
-    R22). Comments and every other line stay byte-identical.
+    <target>`` where the target holds ``10023`` or ``postgrey``, each with a ``warn_if_reject``
+    before it; a value that becomes empty stays as an empty parameter. A
+    ``postscreen_dnsbl_sites`` parameter goes entirely (ruling R22). Comments and every other
+    line stay byte-identical.
     """
     text, notes, _keys = _remove(main_text, milters=False)
     return text, notes
@@ -193,7 +212,7 @@ def remove_restrictions(main_text: str) -> tuple[str, list[str]]:
 
 def _rspamd_notes(state: PostfixState, can_disable: bool, changed: dict[str, list[str]]
                   ) -> list[str]:
-    """Why rspamd entries are still there with the plan (rulings P40 and P41)."""
+    """Why rspamd entries are still there with the plan (rulings P40, P41 and P44)."""
     notes: list[str] = []
     signs = remote = False
     for name in MILTER_PARAMS:
@@ -207,7 +226,17 @@ def _rspamd_notes(state: PostfixState, can_disable: bool, changed: dict[str, lis
             elif can_disable or place == "unknown":
                 notes.append(f"main.cf: {name} keeps an rspamd entry that the plan cannot "
                              f"remove: {entry}")
-    return [RSPAMD_STAYS] * signs + [RSPAMD_REMOTE] * remote + notes
+    return ([RSPAMD_ABSENT if state.rspamd_absent else RSPAMD_STAYS] * signs
+            + [RSPAMD_REMOTE] * remote + notes)
+
+
+def _restriction_notes(state: PostfixState, changed: dict[str, list[str]]) -> list[str]:
+    """What Postfix still reads although it should go (a comment in the first column hides it
+    from the plan)."""
+    return [f"main.cf: {name} keeps an entry that the plan cannot remove: "
+            + note.removeprefix(f"{name}: ")
+            for name, value in state.main.items() if _RESTRICTION_PARAM.fullmatch(name)
+            for note in Counter(strip_value(name, value)[1]) - Counter(changed.get(name, []))]
 
 
 def _loopback(host: str) -> tuple[str, str]:
@@ -308,6 +337,7 @@ def build_plan(state: PostfixState, findings: Sequence[Finding],
         if removals:
             main_new = text
             notes.extend(f"main.cf: remove {r}" for r in removals)
+        notes.extend(_restriction_notes(state, changed))
     main_keys = list(changed)
     rspamd_notes = _rspamd_notes(state, "rspamd" in removable, changed)
     notes.extend(rspamd_notes)
@@ -322,10 +352,14 @@ def build_plan(state: PostfixState, findings: Sequence[Finding],
 
     risky = sorted({k for s in disable for k in s.options if k in _FILTER_KEYS})
     if risky and (state.rspamd_dkim or state.amavis_dkim) and not drop_overrides:
+        doubt = [f"cannot read {what}" for what in state.rspamd_unread]
+        if state.rspamd_dkim and state.rspamd_absent:
+            doubt.append("its configuration is not on this host")
         raise ValueError(
             "disabling the public services drops " + ", ".join(risky) + " while a DKIM "
             "signer (rspamd/amavis) is active, so mail may stop being signed or filtered; "
-            "review the plan and pass --drop-overrides to go ahead")
+            + (f"rspamd counts as a signer: {', '.join(doubt)}; " if doubt else "")
+            + "review the plan and pass --drop-overrides to go ahead")
     for svc in disable:
         if svc.options:
             notes.append(f"'{svc.name}' is disabled and its overrides are dropped: "
