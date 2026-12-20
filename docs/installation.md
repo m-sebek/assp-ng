@@ -477,9 +477,9 @@ The packaged unit limits the whole service, workers included, with `MemoryHigh=1
 The proxy plateau is at most `memory.soft_limit_mb` (default 360 MiB): above it the proxy
 refuses new connections, and its own message buffers (`buffer.memory_total`, 128 MiB) and the
 lists (below) count in it. The fork server (multiprocessing's, which starts the workers) holds
-about 40 MiB. With four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 55 = 1020 MiB at the full-load
-peak, below `MemoryHigh` (the kernel would slow the service down above it, and late checks are
-tempfailed); `MemoryMax` leaves room above it before the kernel kills anything. A DKIM
+about 40 MiB. With four workers of each kind that is 360 + 40 + 4 x 100 + 4 x 55 = 1020 MiB at
+the full-load peak, below `MemoryHigh` (the kernel would slow the service down above it, and late
+checks are tempfailed); `MemoryMax` leaves room above it before the kernel kills anything. A DKIM
 worker's peak grows with `max_message_size` (about `max_message_size` + 50 MiB). If you raise
 `max_message_size`, `memory.soft_limit_mb`, `checks.dkim.processes` or
 `checks.regex.processes`, raise both limits by the same amount with
