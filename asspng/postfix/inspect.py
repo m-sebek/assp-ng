@@ -101,8 +101,8 @@ class PostfixState:
     main_text: str = ""  # the text of main.cf (what the plan edits)
     # rspamd files that exist but could not be read; rspamd_dkim is then True (ruling P40)
     rspamd_unread: list[str] = field(default_factory=list)
-    # neither the configuration nor the key directory of rspamd exists here (a container?);
-    # with a local rspamd milter rspamd_dkim is then True (ruling P44)
+    # the configuration of rspamd is not on this host (a container?); with a local rspamd
+    # milter rspamd_dkim is then True, whatever the key directory holds (rulings P44, P45)
     rspamd_absent: bool = False
 
 
@@ -382,7 +382,7 @@ def read_state(run: Run = subprocess.run, etc: Path = Path("/etc/postfix"), *,
     except OSError:
         main_text = ""  # nothing to edit; check_plan refuses an unreadable file when it matters
     rspamd_dkim, rspamd_unread = _rspamd_signs(rspamd_dir, rspamd_key_dir)
-    rspamd_absent = _missing(rspamd_dir) and _missing(rspamd_key_dir)
+    rspamd_absent = _missing(rspamd_dir)
     if rspamd_absent and _local_rspamd(main):
         rspamd_dkim = True  # nothing here can tell, so in doubt it signs
     return PostfixState(main=main, master_text=master_text, services=parse_master(master_text),

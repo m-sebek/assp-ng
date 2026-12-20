@@ -16,7 +16,7 @@ import difflib
 import ipaddress
 import re
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 
 from asspng.postfix.inspect import (DKIM_NOTE, MARKER_ADDED, MARKER_DISABLED, Finding,
@@ -61,8 +61,9 @@ def _is_postgrey(target: str) -> bool:
     return "10023" in target or "postgrey" in target
 
 
-def _without(value: str, entries: list[_Span], removed: set[int]) -> str:
-    """The value without the ``removed`` entries (indexes).
+def _without(value: str, entries: list[_Span], removed: set[int]) -> str | None:
+    """The value without the ``removed`` entries (indexes). None when an entry like ``#old``
+    would come to the start of a line: Postfix would take the line for a comment.
 
     This works line by line, so that a line from which nothing goes keeps its bytes. A line
     that loses all its entries goes (of the first one the line end stays). Within a line, an
@@ -85,6 +86,8 @@ def _without(value: str, entries: list[_Span], removed: set[int]) -> str:
             cuts.append((start, end) if start else (start, line_end))
         elif stay:
             if here[0] != stay[0]:
+                if start and value[entries[stay[0]][0]] == "#":
+                    return None
                 cuts.append((entries[here[0]][0], entries[stay[0]][0]))
             cuts += [(entries[n - 1][1], entries[n][1]) for n in here
                      if n in removed and n > stay[0]]
@@ -98,21 +101,13 @@ def _without(value: str, entries: list[_Span], removed: set[int]) -> str:
     return out + value[position:]
 
 
-def _strip(name: str, value: str, is_removed: Callable[[list[str]], list[_Span]]
-           ) -> tuple[str, list[str]]:
-    """Remove runs of entries from one value: ``is_removed`` gets the entries, each on one
-    line, and returns the first and the last index of each run. One note per run."""
-    # Blank out the comment lines; every offset stays.
-    live = _COMMENT_LINE.sub(lambda m: " " * len(m.group()), value)
-    if live.count("{") > live.count("}"):
-        return value, []  # a comment in the first column cuts an entry in two: leave both halves
-    texts = entry_texts(live)
-    runs = is_removed(texts)
-    if not runs:
-        return value, []
-    removed = {n for first, last in runs for n in range(first, last + 1)}
-    return (_without(value, list_entries(live), removed),
-            [f"{name}: " + " ".join(texts[first:last + 1]) for first, last in runs])
+def _braces_match(value: str) -> bool:
+    depth = 0
+    for char in value:
+        depth += (char == "{") - (char == "}")
+        if depth < 0:
+            return False
+    return not depth
 
 
 def _replaced_milters(entries: list[str]) -> list[_Span]:
@@ -138,11 +133,27 @@ def _replaced_restrictions(entries: list[str]) -> list[_Span]:
     return runs
 
 
+def _replaced(name: str, value: str) -> tuple[set[int], list[str]]:
+    """The entries of one restrictions or milter parameter that ASSP-NG replaces (indexes), and
+    one note for each of them with its argument."""
+    texts = entry_texts(value)
+    runs = (_replaced_milters if name in MILTER_PARAMS else _replaced_restrictions)(texts)
+    return ({n for first, last in runs for n in range(first, last + 1)},
+            [f"{name}: " + " ".join(texts[first:last + 1]) for first, last in runs])
+
+
 def strip_value(name: str, value: str) -> tuple[str, list[str]]:
     """What the plan makes of the value of one restrictions or milter parameter: it loses the
-    DNSBL and postgrey restrictions, or the milter of a local rspamd. With one note each."""
-    return _strip(name, value,
-                  _replaced_milters if name in MILTER_PARAMS else _replaced_restrictions)
+    DNSBL and postgrey restrictions, or the milter of a local rspamd. With one note each. An
+    odd value that cannot be edited safely stays as it is, without a note."""
+    # Blank out the comment lines; every offset stays.
+    live = _COMMENT_LINE.sub(lambda m: " " * len(m.group()), value)
+    removed, notes = _replaced(name, live)
+    # Braces do not match, for example, when a comment in the first column cuts an entry in two.
+    if not removed or not _braces_match(live):
+        return value, []
+    new = _without(value, list_entries(live), removed)
+    return (value, []) if new is None else (new, notes)
 
 
 def _parameter_end(lines: list[str], start: int) -> int:
@@ -231,12 +242,12 @@ def _rspamd_notes(state: PostfixState, can_disable: bool, changed: dict[str, lis
 
 
 def _restriction_notes(state: PostfixState, changed: dict[str, list[str]]) -> list[str]:
-    """What Postfix still reads although it should go (a comment in the first column hides it
-    from the plan)."""
+    """What Postfix still reads although it should go: a comment in the first column hides it
+    from the plan, or the value is too odd to be edited."""
     return [f"main.cf: {name} keeps an entry that the plan cannot remove: "
             + note.removeprefix(f"{name}: ")
             for name, value in state.main.items() if _RESTRICTION_PARAM.fullmatch(name)
-            for note in Counter(strip_value(name, value)[1]) - Counter(changed.get(name, []))]
+            for note in Counter(_replaced(name, value)[1]) - Counter(changed.get(name, []))]
 
 
 def _loopback(host: str) -> tuple[str, str]:

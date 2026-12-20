@@ -1753,6 +1753,13 @@ RSPAMD_REMOTE = ("rspamd stays: it runs on another host, so whether it signs out
     ("smtpd_milters = inet:$filter_host:11332\n", "inet:$filter_host:11332"),
     ("smtpd_milters = {inet:${filter_host}:11332}\n", "{inet:${filter_host}:11332}"),
     ("smtpd_milters = inet:11332\n", "inet:11332"),
+    # at the start of the line "#old" would become a comment, with all that follows it
+    ("smtpd_milters = unix:/run/clamav/milter,\n"
+     "    inet:localhost:11332, #old, inet:localhost:8891\n", "inet:localhost:11332"),
+    # braces that do not match
+    ("smtpd_milters = unix:/run/clamav/milter }, { inet:localhost:11332,\n"
+     "    connect_timeout=10s\n", "{ inet:localhost:11332, connect_timeout=10s"),
+    ("smtpd_milters = inet:localhost:11332, unix:/run/clamav/milter }\n", "inet:localhost:11332"),
 ])
 def test_an_entry_that_cannot_be_removed_is_named(text: str, left: str) -> None:
     plan = main_only_plan(text)
@@ -1882,6 +1889,7 @@ def test_whether_rspamd_signs(plain: Setup, files: dict[str, str], keys: list[st
 def rspamd_files(setup: Setup, files: dict[str, str], keys: Sequence[str] = ()) -> None:
     """Give the host its own rspamd configuration and key directory."""
     setup.rspamd, setup.rspamd_keys = setup.tmp / "rspamd", setup.tmp / "rspamd-dkim"
+    setup.rspamd.mkdir()
     for name, text in files.items():
         (setup.rspamd / name).parent.mkdir(parents=True, exist_ok=True)
         (setup.rspamd / name).write_text(text)
@@ -2120,6 +2128,36 @@ def test_half_a_policy_service_stays_and_is_named() -> None:
             "check_policy_service { inet:127.0.0.1:10023, timeout=10s }") in plan.notes
 
 
+@pytest.mark.parametrize("value, left", [
+    ("permit_mynetworks,\n"
+     "    reject_rbl_client zen.example.net, #old, reject_unauth_destination",
+     ["reject_rbl_client zen.example.net"]),
+    ("permit_mynetworks,\n"
+     "    warn_if_reject check_policy_service { inet:127.0.0.1:10023,\n"
+     "        timeout=10s }, #old, reject_unauth_destination, reject_rbl_client zen.example.net",
+     ["warn_if_reject check_policy_service { inet:127.0.0.1:10023, timeout=10s }",
+      "reject_rbl_client zen.example.net"]),
+    ("permit_mynetworks }, check_policy_service { inet:127.0.0.1:10023,\n"
+     "    timeout=10s", ["check_policy_service { inet:127.0.0.1:10023, timeout=10s"]),
+    ("reject_rbl_client zen.example.net, permit_mynetworks }, { a, b",
+     ["reject_rbl_client zen.example.net"]),
+])
+def test_an_odd_restriction_value_stays_and_is_named(value: str, left: list[str]) -> None:
+    name = "smtpd_recipient_restrictions"
+    plan = main_only_plan(f"{name} = {value}\nmyhostname = mail.example.org\n")
+    assert plan.main_text_new is None
+    assert [note for note in plan.notes if note.startswith("main.cf: ")] == [
+        f"main.cf: {name} keeps an entry that the plan cannot remove: {entry}" for entry in left]
+
+
+def test_an_entry_with_a_hash_is_no_comment_elsewhere_in_a_line() -> None:
+    name = "smtpd_recipient_restrictions"
+    assert remove_restrictions(
+        f"{name} = reject_rbl_client zen.example.net, #old,\n"
+        "    permit, reject_rbl_client bl.example.net, #older\n")[0] == (
+        f"{name} = #old,\n    permit, #older\n")
+
+
 @pytest.mark.parametrize("before, after", [
     # CRLF: the comment keeps its one CR
     ("=\r\n    # c\r\n    reject_rbl_client zen.example.net\r\n    permit\r\n",
@@ -2210,7 +2248,7 @@ RSPAMD_ELSEWHERE = ("rspamd stays: its configuration is not on this host (a cont
 
 
 def test_an_rspamd_without_configuration_on_this_host_stays(rich: Setup) -> None:
-    """Ruling P44: it runs in a container, for example."""
+    """Rulings P44 and P45: it runs in a container, for example."""
     rich.rspamd = rich.tmp / "no-rspamd"
     with_rspamd_milters(rich)
     state = rich.state()
@@ -2220,10 +2258,12 @@ def test_an_rspamd_without_configuration_on_this_host_stays(rich: Setup) -> None
     plan = make_plan(rich)
     assert plan.main_text_new is None
     assert RSPAMD_ELSEWHERE in plan.notes and RSPAMD_STAYS not in plan.notes
-    # one of the two directories is enough to look at
+    # the key directory says nothing about it: a container may share only that one
     rich.rspamd_keys.mkdir()
-    assert make_plan(rich).main_text_new == RSPAMD_MAIN_CF_NEW
-    rich.rspamd_keys.rmdir()
+    assert make_plan(rich).main_text_new is None and RSPAMD_ELSEWHERE in make_plan(rich).notes
+    (rich.rspamd_keys / "example.org.dkim.key").write_text("not a key\n")
+    assert make_plan(rich).main_text_new is None and RSPAMD_ELSEWHERE in make_plan(rich).notes
+    shutil.rmtree(rich.rspamd_keys)
     rich.rspamd.mkdir()
     assert make_plan(rich).main_text_new == RSPAMD_MAIN_CF_NEW
 
@@ -2275,14 +2315,19 @@ RESTRICTION_PIECES = [
     Piece(("Warn_If_Reject", "warn_if_reject", "check_policy_service", "$postgrey"), True),
     Piece(("check_policy_service", "{inet:127.0.0.1:10023,~timeout=10s}"), True),
     Piece(("check_policy_service", "{ unix:private/postgrey,~default_action=DUNNO }"), True),
+    Piece(("#old",), False),
 ]
 MILTER_PIECES = [
     Piece(("inet:localhost:8891",), False), Piece(("$clamav_milter",), False),
     Piece(("{ unix:/run/clamav/milter,~connect_timeout=10s }",), False),
     Piece(("inet:192.0.2.7:11332",), False), Piece(("inet:${filter_host}:11332",), False),
     Piece(("inet:localhost:11332",), True), Piece(("unix:$data_directory/rspamd.sock",), True),
-    Piece(("{ inet:[::1]:11332,~connect_timeout=10s,~default_action=accept }",), True),
+    Piece(("{ inet:[::1]:11332,~{ connect_timeout = 10s },~default_action=accept }",), True),
+    Piece(("#old",), False),
 ]
+STRAY = Piece(("permit_auth_destination}",), False)  # its brace closes nothing
+UNCLOSED = {"restrictions": Piece(("check_policy_service", "{ inet:127.0.0.1:10023,~a=b"), True),
+            "milters": Piece(("{ inet:localhost:11332,~a=b",), True)}
 COMMENTS = ["# c", "#", "# was: reject_rbl_client old.example.net, {", "# } inet:localhost:11332"]
 OTHER_LINES = ["myhostname = mail.example.org", "milter_default_action = accept",
                "smtpd_banner = reject_rbl_client zen.example.net", "# smtpd_milters = x",
@@ -2291,9 +2336,8 @@ OTHER_LINES = ["myhostname = mail.example.org", "milter_default_action = accept"
 
 class MainCf(NamedTuple):
     text: str
-    removed: list[tuple[int, int]]  # offsets of what must go
+    removed: list[tuple[int, int]]  # offsets of the tokens that must go
     notes: list[str]
-    reads: list[tuple[str, list[str]]]  # what Postfix must read afterwards
 
 
 @st.composite
@@ -2302,7 +2346,6 @@ def main_cfs(draw: st.DrawFn) -> MainCf:
     text = ""
     removed: list[tuple[int, int]] = []
     notes: list[str] = []
-    reads: list[tuple[str, list[str]]] = []
 
     def line_break(first_column: bool) -> tuple[str, bool]:
         """A line end, comment and empty lines, and the indentation of the next entry; True
@@ -2321,11 +2364,7 @@ def main_cfs(draw: st.DrawFn) -> MainCf:
         kind = draw(st.sampled_from(["restrictions", "milters", "postscreen", "other"]))
         first_column = draw(st.integers(0, 3)) == 0
         if kind == "other":
-            line = draw(st.sampled_from(OTHER_LINES))
-            if "=" in line and line[0] != "#":
-                name, _, value = line.partition(" = ")
-                reads.append((name, value.replace(",~", " ").split()))
-            text += line.replace("~", eol + "    ") + eol
+            text += draw(st.sampled_from(OTHER_LINES)).replace("~", eol + "    ") + eol
             continue
         name = draw(st.sampled_from({
             "restrictions": ["smtpd_client_restrictions", "smtpd_recipient_restrictions"],
@@ -2335,17 +2374,24 @@ def main_cfs(draw: st.DrawFn) -> MainCf:
             "restrictions": RESTRICTION_PIECES, "milters": MILTER_PIECES,
             "postscreen": [Piece(("zen.example.net*2",), True), Piece(("$sites",), True)],
         }[kind]), max_size=5))
+        if kind in UNCLOSED and draw(st.integers(0, 5)) == 0:
+            if draw(st.booleans()):
+                pieces.insert(draw(st.integers(0, len(pieces))), STRAY)
+            if draw(st.booleans()):
+                pieces.append(UNCLOSED[kind])
         start = len(text)
         text += name + draw(st.sampled_from([" =", "="]))
         end = len(text)  # of the last line with content
         cut_at: int | None = None
-        cut_inside = False
-        spans: list[tuple[Piece, int, int, str]] = []
+        edited = ""  # the entries before the cut
+        placed: list[tuple[Piece, list[tuple[int, int]], str]] = []
         first = True
         for piece in pieces:
-            piece_start, words = 0, []
+            spans: list[tuple[int, int]] = []
+            words = []
             for token in piece.tokens:
-                broken = draw(st.integers(0, 2)) == 0
+                # at the start of a line a "#" begins a comment, so this entry is never there
+                broken = token[0] != "#" and draw(st.integers(0, 2)) == 0
                 if not first or not broken:
                     text += draw(st.sampled_from(
                         [" ", "", "\t"] if first else [", ", ",", " ", " , ", "\t"]))
@@ -2355,42 +2401,71 @@ def main_cfs(draw: st.DrawFn) -> MainCf:
                         cut_at = len(text)
                     text += gap
                 first = False
-                piece_start = piece_start or len(text)
+                token_start = len(text)
                 parts = token.split("~")
                 for n, part in enumerate(parts):
                     if n:
                         gap, cut = (line_break(first_column) if draw(st.booleans())
                                     else (" ", False))
                         if cut and cut_at is None:
-                            cut_at, cut_inside = len(text), True
+                            cut_at = len(text)
                         text += gap
                     text += part
+                    edited += part if cut_at is None else ""
                 words.append(" ".join(parts))
                 end = len(text)
-            spans.append((piece, piece_start, len(text), " ".join(words)))
+                spans.append((token_start, end))
+            placed.append((piece, spans, " ".join(words)))
         tail = draw(st.sampled_from(["", "", ",", "  ", eol + "    # last"]))
-        if kind == "postscreen":
-            removed.append((start, end))
-            notes.append("postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)")
-        else:
-            kept: list[str] = []
-            for piece, piece_start, piece_end, shown in spans:
-                if piece.goes and not cut_inside and (cut_at is None or piece_end <= cut_at):
-                    removed.append((piece_start, piece_end))
-                    notes.append(f"{name}: {shown}")
-                else:
-                    kept += postfix_split(shown)
-            reads.append((name, kept))
         text += tail + eol
+        if kind == "postscreen":
+            removed.append((start, text.index(eol, end)))
+            notes.append("postscreen_dnsbl_sites (DNSBL is done by ASSP-NG)")
+            continue
+        goes = [(spans, shown) for piece, spans, shown in placed
+                if piece.goes and (cut_at is None or spans[-1][1] <= cut_at)]
+        gone = [span for spans, _shown in goes for span in spans]
+        if braces_match(edited) and not any(
+                piece.tokens == ("#old",) and starts_a_line(text[start:], gone, start, spans[0][0])
+                for piece, spans, _shown in placed):
+            removed += gone
+            notes += [f"{name}: {shown}" for _spans, shown in goes]
     if draw(st.booleans()):
         text = text.removesuffix(eol)
-    return MainCf(text, removed, notes, reads)
+    return MainCf(text, removed, notes)
+
+
+def without(text: str, spans: Sequence[tuple[int, int]], offset: int = 0) -> str:
+    """Only the spans are cut out; the separators around them stay."""
+    for start, end in reversed(spans):
+        text = text[:start - offset] + text[end - offset:]
+    return text
+
+
+def starts_a_line(text: str, gone: list[tuple[int, int]], offset: int, at: int) -> bool:
+    """Whether only separators are left between the start of a continuation line and ``at``."""
+    before = without(text[:at - offset], [span for span in gone if span[1] <= at], offset)
+    return "\n" in before and not before.rpartition("\n")[2].strip(", \t")
+
+
+def braces_match(text: str) -> bool:
+    while "{" in text and (shorter := re.sub(r"\{[^{}]*\}", "", text)) != text:
+        text = shorter
+    return "{" not in text and "}" not in text
 
 
 def postfix_split(value: str) -> list[str]:
-    """Split at commas and whitespace outside braces (the generated ones are not nested)."""
-    return [" ".join(m.group().split())
-            for m in re.finditer(r"(?:\{[^{}]*\}|[^,\s{}])+", value)]
+    """mystrtokq() of Postfix: split at commas and whitespace outside braces; a brace that
+    closes nothing is an ordinary character."""
+    words, word, level = [], "", 0
+    for char in value:
+        if level == 0 and char in ", \t\r\n":
+            words.append(word)
+            word = ""
+            continue
+        word += char
+        level += (char == "{") - (char == "}" and level > 0)
+    return [" ".join(word.split()) for word in [*words, word] if word]
 
 
 def postfix_reads(text: str) -> list[tuple[str, list[str]]]:
@@ -2413,7 +2488,7 @@ def postfix_reads(text: str) -> list[tuple[str, list[str]]]:
 def test_postfix_reads_the_edited_main_cf_without_the_removals_only(main_cf: MainCf) -> None:
     new, notes, _changed = _remove(main_cf.text, milters=True)
     assert notes == main_cf.notes
-    assert postfix_reads(new) == main_cf.reads
+    assert postfix_reads(new) == postfix_reads(without(main_cf.text, main_cf.removed))
     # line by line: a line without a removal is still there, in its place and byte for byte
     left = new.split("\n")
     start = 0
