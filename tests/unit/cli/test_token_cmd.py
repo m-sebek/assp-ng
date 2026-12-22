@@ -112,6 +112,43 @@ def test_rotate_reloads_the_service(etc_dir: Path, run: Callable[..., int], fake
     assert run("token", "rotate") == 1
 
 
+def test_rotate_without_a_reload(etc_dir: Path, run: Callable[..., int], fakes: Fakes,
+                                 monkeypatch: pytest.MonkeyPatch,
+                                 capsys: pytest.CaptureFixture[str]) -> None:
+    """Several proxies that share mail: none may sign with a key that the others lack."""
+    monkeypatch.setattr("asspng.cli.config_cmd.DEFAULT_DIR", etc_dir)
+    path = etc_dir / "token-keys"
+    (etc_dir / "assp-ng.toml").write_text(
+        (etc_dir / "assp-ng.toml").read_text() + DB_TOML)
+    assert run("token", "rotate", "--no-reload") == 0
+    assert fakes.commands == []
+    added = load_token_keys(path).keys[0].id
+    assert capsys.readouterr().out.splitlines() == [
+        f"added key {added}, dropped 0 old keys",
+        f"Copy {path} to every other proxy that shares this mail, then reload each of them: "
+        "systemctl reload assp-ng-proxy"]
+    assert [audit["action"] for audit in fakes.audits] == ["token.rotate"]
+
+
+def test_rotate_refuses_a_clock_behind_the_newest_key(
+        etc_dir: Path, run: Callable[..., int], fakes: Fakes, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    path = etc_dir / "token-keys"
+    created = 1_797_933_600  # 2026-12-22T10:00:00Z
+    path.write_text(render_token_keys(TokenKeys((TokenKey("0000000a", created, b"a" * 32),))))
+    before = path.read_bytes()
+    monkeypatch.setattr("time.time", lambda: created - 0.5)
+    assert run("token", "rotate") == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == (
+        f"error: {path}: the clock says 2026-12-22T09:59:59Z, but the newest key is of "
+        "2026-12-22T10:00:00Z; nothing was written\n")
+    assert path.read_bytes() == before and not fakes.audits and not fakes.commands
+    monkeypatch.setattr("time.time", lambda: float(created))
+    assert run("token", "rotate") == 0
+    assert len(load_token_keys(path).keys) == 2
+
+
 @pytest.mark.parametrize("command", ["init", "rotate"])
 def test_the_system_directory_needs_root(command: str, fakes: Fakes,
                                          capsys: pytest.CaptureFixture[str]) -> None:

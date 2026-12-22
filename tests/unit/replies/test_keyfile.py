@@ -68,6 +68,7 @@ def test_comments_and_blank_lines_are_skipped(tmp_path: Path) -> None:
     f"0123ABCD 2026-12-22T10:00:00Z {SECRET}",
     f"{'a' * 17} 2026-12-22T10:00:00Z {SECRET}",
     f"0123abcd 2026-13-22T10:00:00Z {SECRET}",
+    f"0123abcd 0999-12-22T10:00:00Z {SECRET}",  # would be written back as "999-..."
     f"0123abcd 2026-12-22 {SECRET}",
     f"0123abcd 2026-12-22T10:00:00Z {SECRET[:-2]}",
     f"0123abcd 2026-12-22T10:00:00Z {SECRET[:-1]}g",
@@ -108,6 +109,18 @@ def test_a_successor_exactly_at_the_limit_keeps_the_key() -> None:
     keys = TokenKeys((key("0000000b", T0), key("0000000a", T0 - DAY)))
     assert len(rotated(keys, T0 + KEEP_S).keys) == 3
     assert len(rotated(keys, T0 + KEEP_S + 1).keys) == 2
+
+
+def test_the_earliest_year_survives_a_round_trip(tmp_path: Path) -> None:
+    keys = load(tmp_path, line(created="1000-01-01T00:00:00Z"))
+    assert keys and load(tmp_path, render_token_keys(keys)) == keys
+
+
+def test_a_clock_that_went_back_drops_no_key_whose_successor_may_be_new() -> None:
+    keys = TokenKeys((key("0000000c", T0 + 40 * DAY), key("0000000b", T0 + 20 * DAY),
+                      key("0000000a", T0)))
+    assert rotated(keys, T0 + 30 * DAY).keys[1:] == keys.keys  # the successors: -10, 10 days old
+    assert rotated(keys, T0 - DAY).keys[1:] == keys.keys
 
 
 def test_a_new_key(monkeypatch: pytest.MonkeyPatch) -> None:

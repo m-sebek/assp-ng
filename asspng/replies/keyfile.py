@@ -19,8 +19,9 @@ KEEP_S = (VALID_DAYS + 1) * 86400  # the validity of a token and one day of marg
 _ID_BYTES = 4
 _SECRET_BYTES = 32
 _TIME = "%Y-%m-%dT%H:%M:%SZ"
+# No year below 1000: strftime would write it back without the leading zeros.
 _LINE = re.compile(r"([a-z0-9]{1,16})[ \t]+"
-                   r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)[ \t]+"
+                   r"([1-9][0-9]{3}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)[ \t]+"
                    r"([0-9a-fA-F]{64})")
 _HEADER = """\
 # ASSP-NG token keys. They sign the thread token of outbound mail, which proves to a bounce
@@ -69,16 +70,24 @@ def _parse(line: str) -> TokenKey | None:
     return TokenKey(match.group(1), int(created.timestamp()), bytes.fromhex(match.group(3)))
 
 
+def time_text(seconds: int) -> str:
+    """A time as the key file writes it."""
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime(_TIME)
+
+
 def render_token_keys(keys: TokenKeys) -> str:
     """The file content. The newest key is written last, so equal times keep their order."""
-    lines = [f"{k.id} {datetime.fromtimestamp(k.created, timezone.utc).strftime(_TIME)} "
-             f"{k.secret.hex()}\n" for k in reversed(keys.keys)]
+    lines = [f"{k.id} {time_text(k.created)} {k.secret.hex()}\n" for k in reversed(keys.keys)]
     return _HEADER + "".join(lines)
 
 
 def rotated(keys: TokenKeys, now: int) -> TokenKeys:
     """A new key first, then the old ones without those whose successor is older than
-    KEEP_S: no token that such a key signed is still valid."""
+    KEEP_S: no token that such a key signed is still valid.
+
+    ``now`` must not be before the date of the newest key: the new key would get that date
+    instead of its own, and a later rotation could drop its predecessor too early.
+    """
     old = keys.keys
     kept = tuple(key for n, key in enumerate(old)
                  if n == 0 or now - old[n - 1].created <= KEEP_S)
@@ -86,6 +95,6 @@ def rotated(keys: TokenKeys, now: int) -> TokenKeys:
     key_id = secrets.token_hex(_ID_BYTES)
     while key_id in taken:
         key_id = secrets.token_hex(_ID_BYTES)
-    # A clock that went back must not leave an older key as the signing one.
+    # Even then no older key may stay the signing one.
     created = max(now, old[0].created) if old else now
     return TokenKeys((TokenKey(key_id, created, secrets.token_bytes(_SECRET_BYTES)), *kept))

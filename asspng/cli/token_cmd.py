@@ -9,10 +9,12 @@ from __future__ import annotations
 import argparse
 import time
 
-from asspng.cli.config_cmd import (CliError, Deps, _etc, _load, _require_dir, _require_root,
-                                   audit_change, create_token_keys, reload_service)
+from asspng.cli.config_cmd import (SERVICE, CliError, Deps, _etc, _load, _require_dir,
+                                   _require_root, audit_change, create_token_keys,
+                                   reload_service)
 from asspng.config import editor
-from asspng.replies.keyfile import KEY_FILE, load_token_keys, render_token_keys, rotated
+from asspng.replies.keyfile import (KEY_FILE, load_token_keys, render_token_keys, rotated,
+                                    time_text)
 from asspng.replies.tokens import TokenKeys
 
 
@@ -38,15 +40,24 @@ def cmd_rotate(args: argparse.Namespace, deps: Deps) -> int:
             keys = TokenKeys()
         elif keys.problem:
             raise CliError(1, f"{path}: {keys.problem}; nothing was written")
-        new = rotated(keys, int(time.time()))
+        now = int(time.time())
+        if keys and now < keys.keys[0].created:
+            # the new key would get a wrong date, and a later rotation drop a key too early
+            raise CliError(1, f"{path}: the clock says {time_text(now)}, but the newest key is "
+                              f"of {time_text(keys.keys[0].created)}; nothing was written")
+        new = rotated(keys, now)
         editor.write_secret(path, render_token_keys(new))
     added = new.keys[0].id
     kept = {key.id for key in new.keys}
     removed = [key.id for key in keys.keys if key.id not in kept]
     print(f"added key {added}, dropped {len(removed)} old key{'' if len(removed) == 1 else 's'}")
-    print(f"Copy {path} to every other proxy that shares this mail and reload it there.")
+    if args.no_reload:
+        print(f"Copy {path} to every other proxy that shares this mail, then reload each of "
+              f"them: systemctl reload {SERVICE}")
+    else:
+        print(f"Copy {path} to every other proxy that shares this mail and reload it there.")
     audit_change(deps, snap, "token.rotate", KEY_FILE, {"added": added, "removed": removed})
-    return reload_service(etc, deps)
+    return 0 if args.no_reload else reload_service(etc, deps)
 
 
 def add_parser(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]") -> None:
@@ -57,4 +68,8 @@ def add_parser(subparsers: "argparse._SubParsersAction[argparse.ArgumentParser]"
     p.set_defaults(func=cmd_init)
 
     p = sub.add_parser("rotate", help="add a new key and drop the keys that are no longer needed")
+    p.add_argument("--no-reload", action="store_true",
+                   help=f"do not reload {SERVICE}, which would sign with the new key at once. Use "
+                        "it when several proxies share mail: copy the key file to all of them "
+                        "first, then reload them all, this one too")
     p.set_defaults(func=cmd_rotate)
