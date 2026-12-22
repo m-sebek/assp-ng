@@ -23,6 +23,7 @@ import pytest
 from asspng.auth.dkim import header_signatures, signature_order
 from asspng.auth.psl import PublicSuffixList
 from asspng.checks.authchecks import _signature_priority
+from asspng.checks.blacklist import _author_keys
 from asspng.checks.message import author_addresses, read_author_domains
 from asspng.checks.sender import local_domains_of, malformed_local_author, signer_covers
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -136,5 +137,42 @@ def test_one_huge_malformed_domain_stays_under_50_ms() -> None:
     for _ in range(3):
         started = time.perf_counter()
         on_the_loop(header, index)
+        best = min(best, time.perf_counter() - started)
+    assert best < scaled(0.05), best
+
+
+@pytest.mark.parametrize("domain", [
+    ".".join(["\u00e4"] * 60_000),  # every label costs an IDNA conversion
+    "\u00ad" * 60_000 + "example.com",
+], ids=["labels", "padding"])
+def test_one_huge_domain_costs_no_idna_work(domain: str) -> None:
+    """Final review I3: 60 000 labels took 257 ms in the reader and 244 ms in ``blacklist``."""
+    index = DomainIndex([DomainEntry(name, True) for name in LOCAL])
+    header = f"From: a@{domain}\r\n".encode()
+    addresses = author_addresses(header)
+    assert len(addresses) == 1
+    best = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        on_the_loop(header, index)
+        assert _author_keys(addresses) == ()
+        best = min(best, time.perf_counter() - started)
+    assert best < scaled(0.05), best
+
+
+def test_ten_long_domains_stay_under_50_ms() -> None:
+    """The longest names that are still normalised, as many as a message may have."""
+    size = 2 * 253
+    header = ("From: " + ", ".join(
+        f"a@{chr(0xe0 + n)}" + (".\u00e4" * size)[:size - 1] for n in range(10))
+        + "\r\n").encode()
+    index = DomainIndex([DomainEntry(name, True) for name in LOCAL])
+    addresses = author_addresses(header)
+    assert len(addresses) == 10
+    best = float("inf")
+    for _ in range(3):
+        started = time.perf_counter()
+        on_the_loop(header, index)
+        _author_keys(addresses)
         best = min(best, time.perf_counter() - started)
     assert best < scaled(0.05), best

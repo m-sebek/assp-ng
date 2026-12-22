@@ -337,11 +337,18 @@ _TOO_LONG = "a domain too long for DMARC"
 # ``_dmarc.`` and a longer author domain exceed 253 characters: no record can exist there
 # (dnspython refuses the query; ruling R38a: such an author is malformed, never temperror)
 _DMARC_DOMAIN_MAX = 253 - len("_dmarc.")
+_RAW_DOMAIN_MAX = 2 * 253
 
 
 def usable_domain(name: str) -> str:
     """``name`` normalised when it is a usable sender domain (LDH labels, every ``xn--``
-    label a valid A-label: review R37 C2), else ""."""
+    label a valid A-label: review R37 C2), else "".
+
+    Also "" for a raw name far longer than any domain, before any IDNA work: the sender chooses
+    it, and 60 000 labels held up the event loop for a quarter of a second. The bound leaves
+    room for names whose letters are written with separate accents."""
+    if len(name) > _RAW_DOMAIN_MAX:
+        return ""
     try:
         domain = normalize_domain(name)
     except AddressError:

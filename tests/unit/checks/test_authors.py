@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import io
 import time
+import unicodedata
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -25,7 +26,10 @@ from asspng.checks.message import (
     MAX_AUTHOR_DOMAINS,
     parse_message,
     read_author_domains,
+    usable_domain,
 )
+from asspng.checks.sender import malformed_local_author
+from asspng.domains.index import DomainEntry, DomainIndex
 
 ORDINARY = (b"Received: from a (a [1.2.3.4]) by mx.example.com; Thu, 19 Nov 2026\r\n"
             b"From: Service <Service@Bank.Example.NET>\r\nTo: bob@example.com\r\n",
@@ -297,6 +301,20 @@ def test_an_author_whose_dmarc_name_cannot_exist_makes_the_set_malformed() -> No
     assert len(ok) == 246 and len(long) == 247
     assert read_author_domains([f"a@{ok}"]).malformed == ""
     assert read_author_domains([f"a@{long}"]).malformed == "a domain too long for DMARC"
+
+
+def test_a_name_far_longer_than_a_domain_is_unusable() -> None:
+    """Final review I3. ``local_spoof`` reads the raw name and still finds the local domain."""
+    longest = ".".join(["\u00e4" * 20] * 9) + ".example"  # 9 x "xn--" and 24 characters: 250
+    assert usable_domain(longest)
+    assert usable_domain(unicodedata.normalize("NFD", longest)) == usable_domain(longest)
+    padded = "\u00ad" * 60_000 + "example.com"
+    assert usable_domain(padded) == ""
+    found = read_author_domains([f"a@{padded}"])
+    assert (found.domains, found.raw) == ((), (padded,))
+    assert found.malformed == "a domain that does not normalise"
+    index = DomainIndex([DomainEntry("example.com", False)])
+    assert malformed_local_author(index, found) == "example.com"
 
 
 @pytest.mark.parametrize("domain", ["xn--bank-676a.example.net", "xn--bank-176a.example.net",
