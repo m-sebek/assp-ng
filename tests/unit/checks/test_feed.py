@@ -96,8 +96,9 @@ class Sent:
         txn.would_reject.extend(would_reject)
 
     def feed(self) -> list[Call]:
-        count = feed_whitelist(self.ctx, self.policies)
-        assert count == sum(len(addresses) for _, addresses, _ in self.lists.calls)
+        handed_on = feed_whitelist(self.ctx, self.policies)
+        assert handed_on == tuple(
+            address for _, addresses, _ in self.lists.calls for address in addresses)
         assert self.health == []
         return self.lists.calls
 
@@ -119,9 +120,9 @@ def test_without_a_transaction_or_services_nothing_is_fed(etc_dir: Path) -> None
     sent = Sent(etc_dir)
     services, txn = sent.ctx.services, sent.ctx.txn
     sent.ctx.services = None
-    assert feed_whitelist(sent.ctx, sent.policies) == 0
+    assert feed_whitelist(sent.ctx, sent.policies) == ()
     sent.ctx.services, sent.ctx.txn = services, None
-    assert feed_whitelist(sent.ctx, sent.policies) == 0
+    assert feed_whitelist(sent.ctx, sent.policies) == ()
     sent.ctx.txn = txn
     assert sent.feed() == FED
 
@@ -437,7 +438,7 @@ def test_an_error_feeds_nothing_and_names_no_address(
         monkeypatch.setattr(sent.policies, "for_recipient", fail)
     else:
         monkeypatch.setattr(sent.ctx.services, "domains", fail)
-    assert feed_whitelist(sent.ctx, sent.policies) == 0
+    assert feed_whitelist(sent.ctx, sent.policies) == ()
     assert sent.health == ["check_error"]
     [record] = caplog.records
     assert record.levelno == logging.WARNING
@@ -445,7 +446,7 @@ def test_an_error_feeds_nothing_and_names_no_address(
     assert PARTNER not in caplog.text
 
     monkeypatch.setattr(sent.ctx.services, "health", fail)  # not even then
-    assert feed_whitelist(sent.ctx, sent.policies) == 0
+    assert feed_whitelist(sent.ctx, sent.policies) == ()
 
 
 def feed_time(etc_dir: Path, *rcpts: str, header: str = "") -> float:

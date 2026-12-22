@@ -105,6 +105,21 @@ def test_strip_empty_header():
     assert strip_fields(b"", "x-assp-ng-") == b""
 
 
+@pytest.mark.parametrize("kept", [
+    b"X-ASSP-NG-Token: v1\r\n", b"x-assp-ng-TOKEN \t:v1\r\n",
+    b"X-ASSP-NG-Token:\r\n\tv1.\r\n  x-assp-ng-id: \xff\r\n"])
+def test_strip_keeps_the_field_to_keep(kept):
+    header = b"X-ASSP-NG-ID: 1\r\n\t2\r\n" + kept + b"X-ASSP-NG-Score: 1\r\nTo: t\r\n" + kept
+    assert strip_fields(header, "x-assp-ng-", "X-ASSP-NG-Token") == (
+        kept + b"To: t\r\n" + kept)
+    assert strip_fields(header, "x-assp-ng-") == b"To: t\r\n"
+
+
+def test_strip_keeps_only_the_whole_name():
+    header = b"X-ASSP-NG-Token-2: 1\r\nX-ASSP-NG-Toke: 1\r\nX-ASSP-NG-Token 2: 1\r\nTo: t\r\n"
+    assert strip_fields(header, "x-assp-ng-", "X-ASSP-NG-Token") == b"To: t\r\n"
+
+
 # --- format_field -------------------------------------------------------------------------
 
 

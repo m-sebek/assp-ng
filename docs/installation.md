@@ -382,7 +382,8 @@ whose evidence had a temporary error. The proxy also watches its own event loop:
 answer or a wait that a stall made late shows in the maillog field `late` and the counter
 `dns_late`. Before DATA (greylisting, the HELO and rate checks) a check that ran out of time
 is only logged and counted. A slow or failing state store (Redis) never tempfails:
-`same_subject` is then neutral and counts `same_subject_state`. A message whose `From:`
+`same_subject` is then neutral and counts `same_subject_state`, and an outgoing message that
+was delivered but could not be remembered counts `sent_state`. A message whose `From:`
 names no usable author (none, `From: root`, an address literal, a domain with invisible or
 direction characters or written as an invalid `xn--` label, a domain too long for DMARC, an
 underscore in a domain, more than ten domains) fails DMARC with the reject policy
@@ -576,7 +577,7 @@ Each `debug.log` line carries the time, the session id and a direction: the SMTP
 `origin ip=…` line per message, `-` when no originating address was read), `CHK` for each
 check decision (phase, check, outcome, scores and duration in ms), `DNS` for the PTR lookup
 and the checks' DNS queries, and `STATE` for the state mode at connect and on each change.
-AUTH payloads and message bodies are never written.
+AUTH payloads, thread tokens and message bodies are never written.
 
 Warnings and errors of the libraries ASSP-NG uses (Redis, SQLAlchemy, asyncio) also go to
 `assp-ng.log`, with the same redaction. If the disk stalls, at most 10 000 log records and

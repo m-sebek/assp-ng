@@ -31,7 +31,8 @@ its own maillog record; one session record is written at the end only if there w
 
 Shutdown: the application calls ``notify_shutdown()`` and then cancels the task. A session that
 was waiting for a client command answers 421 first; any other one closes without a word, so a
-reply or a message in progress is never cut into. The session's maillog result is "shutdown".
+reply or a message in progress is never cut into. Only a message that the MTA has just accepted
+is still confirmed (``session_data``). The session's maillog result is "shutdown".
 """
 
 from __future__ import annotations

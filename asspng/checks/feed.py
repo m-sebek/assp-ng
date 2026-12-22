@@ -43,13 +43,13 @@ _MAX_VALUE = 998  # so much of a field value is read (RFC 5322 line length)
 _PART = re.compile(r"\\.?|[();]|[^\\();]+", re.DOTALL)
 
 
-def feed_whitelist(ctx: CheckContext, policies: PolicyResolver) -> int:
+def feed_whitelist(ctx: CheckContext, policies: PolicyResolver) -> tuple[str, ...]:
     """Whitelist the external recipients of ``ctx.txn``, a message that the MTA just accepted,
-    if it is one that counts; returns how many were handed on. Never raises: an error is logged
-    by its type and counted as ``check_error``."""
+    if it is one that counts; returns the addresses that were handed on. Never raises: an error
+    is logged by its type and counted as ``check_error``."""
     txn, services = ctx.txn, ctx.services
     if txn is None or services is None:
-        return 0
+        return ()
     try:
         return _feed(ctx, txn, services, policies)
     except Exception as exc:  # the type only: the message may carry an address
@@ -57,37 +57,37 @@ def feed_whitelist(ctx: CheckContext, policies: PolicyResolver) -> int:
                      type(exc).__name__)
         with contextlib.suppress(Exception):
             services.health("check_error")
-        return 0
+        return ()
 
 
 def _feed(ctx: CheckContext, txn: TransactionInfo, services: CheckServices,
-          policies: PolicyResolver) -> int:
+          policies: PolicyResolver) -> tuple[str, ...]:
     # A message that only test mode let through counts as refused (ruling P37).
     if txn.mail_from is None or txn.warn or txn.would_reject:
-        return 0
+        return ()
     domains = services.domains()
-    sender = _mailbox(txn.mail_from)
+    sender = mailbox_of(txn.mail_from)
     if not domains.available or not sender or not _is_local(domains, sender):
-        return 0
+        return ()
     # The sender's own settings: the transaction's policy is that of the recipients.
     settings = policies.for_recipient(txn.mail_from).values
     if (not settings["whitelist.auto"] or not _authentic(ctx.session, sender, settings)
             or len(txn.recipients) > cast(int, settings["whitelist.auto_max_recipients"])):
-        return 0
+        return ()
     index, now = services.lists.index, ctx.clock()
     if index.redlisted(sender, sender, now) or _is_automatic(txn.header):
-        return 0
+        return ()
     # Who will trust the recipients, as the index asks about it (``ListIndex.effective``)
-    trusting = {"user": sender, "domain": f"@{_domain(sender)}", "server": ""}[
+    trusting = {"user": sender, "domain": f"@{domain_of(sender)}", "server": ""}[
         cast(str, settings["whitelist.auto_scope"])]
     addresses = list(dict.fromkeys(
-        address for address in map(_mailbox, txn.recipients)
+        address for address in map(mailbox_of, txn.recipients)
         if address and not _is_local(domains, address)
         and not _is_barred(index, address, trusting, now)))
     if addresses:
         services.lists.note_sent(scopes_of(trusting)[0], addresses,
                                  cast(int, settings["whitelist.auto_days"]))
-    return len(addresses)
+    return tuple(addresses)
 
 
 def _authentic(session: SessionInfo, sender: str, settings: Mapping[str, object]) -> bool:
@@ -99,7 +99,7 @@ def _authentic(session: SessionInfo, sender: str, settings: Mapping[str, object]
     if not local or "@" in domain:
         return False
     try:
-        return normalize_domain(domain) == _domain(sender)
+        return normalize_domain(domain) == domain_of(sender)
     except AddressError:
         return False
 
@@ -116,23 +116,24 @@ def _is_barred(index: ListIndex, address: str, trusting: str, now: float) -> boo
 # --- addresses --------------------------------------------------------------------------------
 
 
-def _mailbox(address: Address) -> str:
+def mailbox_of(address: Address) -> str:
     """``Address.key``, or "" for what names no mailbox in a domain: the bare postmaster, an
     address literal and a domain that cannot be normalised."""
     try:
         key = address.key
     except AddressError:
         return ""
-    domain = _domain(key)
+    domain = domain_of(key)
     return "" if not domain or domain.startswith("[") else key
 
 
-def _domain(key: str) -> str:
+def domain_of(key: str) -> str:
+    """The domain of an ``Address.key``."""
     return key.rpartition("@")[2]
 
 
 def _is_local(domains: DomainIndex, key: str) -> bool:
-    return domains.local_name(_domain(key)) is not None
+    return domains.local_name(domain_of(key)) is not None
 
 
 # --- the header -------------------------------------------------------------------------------

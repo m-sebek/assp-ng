@@ -13,8 +13,11 @@ PIPELINING is not offered: bytes a client sends after the end of data in the sam
 discarded unanswered (only their count is logged). The message is still handled as usual,
 and after its reply the leftover counts as one protocol error.
 
-The recipients of a message that the MTA accepted may enter the automatic whitelist
-(``feed_whitelist``). That happens before the client gets the reply and cannot change it.
+An outbound message gets a signed token and, when it has none, a Message-ID (``outgoing``). The
+recipients of a message that the MTA accepted may enter the automatic whitelist
+(``feed_whitelist``), and an outbound one is remembered in the state store (``remember_sent``).
+That happens before the client gets the reply, cannot change it and holds it up for at most a
+second.
 
 Every message that reached DATA gets its own maillog record: accepted, accepted-test,
 rejected, tempfailed, disconnected or timeout. The session then writes no session record.
@@ -25,6 +28,7 @@ lines as they are sent to the MTA.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
 from collections.abc import Iterator
@@ -36,12 +40,14 @@ from asspng.checks.base import CheckContext, Phase, TransactionInfo
 from asspng.checks.engine import R_REJECT, Decision, Outcome
 from asspng.checks.feed import feed_whitelist
 from asspng.checks.greylist import expire_on_spam
+from asspng.checks.outgoing import Outgoing, outgoing, remember_sent
 from asspng.checks.relay import note_origin
 from asspng.checks.engine import R_TEMPFAIL as R_CHECK_TEMPFAIL
 from asspng.log.debug import SES
 from asspng.proxy.backend import BackendClosed, BackendError
 from asspng.proxy.buffer import MessageBuffer
 from asspng.proxy.session_util import message_record, sanitized_text
+from asspng.replies.tokens import TOKEN_FIELD
 from asspng.smtp.commands import Command
 from asspng.smtp.datacodec import DataReceiver
 from asspng.smtp.headers import format_field, split_header, strip_auth_results, strip_fields
@@ -69,12 +75,15 @@ HEADER_LIMIT = 256 * 1024
 R_HEADER_TOO_LARGE = Reply.of(552, "5.3.4 Message header too large")
 
 _READ_SIZE = 65536
+_STOP_REPLY_TIMEOUT_S = 1.0  # for the client to take the reply when the service stops
 _OWN_PREFIX = "X-ASSP-NG-"
 _MAX_LINE = 998  # RFC 5322 line length limit, without the CRLF
 _SUBJECT = re.compile(rb"^(subject:)([ \t]*)", re.IGNORECASE | re.MULTILINE)
-# Header fields whose values are credentials: the debug log shows only their names.
+# Header fields whose values are credentials: the debug log shows only their names. With a token
+# anyone could forge a bounce.
 _CREDENTIAL_FIELD = re.compile(
-    rb"^(authorization|proxy-authorization|cookie)[ \t]*:", re.IGNORECASE)
+    rb"^(authorization|proxy-authorization|cookie|" + re.escape(TOKEN_FIELD.encode())
+    + rb")[ \t]*:", re.IGNORECASE)
 # Per-message health events (consumed by the health endpoint) by maillog result.
 _HEALTH_EVENTS = {"accepted": "accepted", "accepted-test": "accepted",
                   "rejected": "rejected", "tempfailed": "tempfailed"}
@@ -181,8 +190,9 @@ async def _process(session: Session, txn: TransactionInfo, buffer: MessageBuffer
     elif decision.outcome is Outcome.TEMPFAIL:
         await _refuse(session, txn, "tempfailed", decision.reply or R_CHECK_TEMPFAIL, sink.size)
     else:
-        await _deliver(session, txn, buffer, _outgoing_head(session, txn, header), len(header),
-                       sink.size)
+        out = outgoing(session._check_context(), header)
+        await _deliver(session, txn, buffer, _outgoing_head(session, txn, header, out),
+                       len(header), sink.size, out)
 
 
 async def _receive(session: Session, receiver: DataReceiver) -> str | None:
@@ -260,17 +270,25 @@ async def _rset_backend(session: Session) -> None:
 # --- header fields -------------------------------------------------------------------------
 
 
-def _outgoing_head(session: Session, txn: TransactionInfo, header: bytes) -> bytes:
+def _outgoing_head(session: Session, txn: TransactionInfo, header: bytes, out: Outgoing | None
+                   ) -> bytes:
     """ASSP-NG's fields, then the client's header without X-ASSP-NG-* fields and, in the
-    warning band, with the Subject tagged."""
+    warning band, with the Subject tagged.
+
+    The token of incoming mail stays: it is that of the sender's own ASSP-NG, which looks for
+    it in the bounce of this message."""
     ctx = session._check_context()
-    header = strip_fields(header, _OWN_PREFIX)
+    ours = session._info.trusted or session._info.auth_user
+    header = strip_fields(header, _OWN_PREFIX, "" if ours else TOKEN_FIELD)
     header = _without_leading_continuations(
         strip_auth_results(header, session._text("hostname")))
     tag = sanitized_text(str(ctx.setting("scoring.warn_subject_tag"))).strip()
     if txn.warn and tag:
         header = _tag_subject(header, tag)
-    return _own_fields(session, txn, ctx) + _auth_results_field(session, txn) + header
+    own = _own_fields(session, txn, ctx, out) + _auth_results_field(session, txn)
+    if out is not None and out.added:
+        own += _field("Message-ID", f"<{out.message_id}>")
+    return own + header
 
 
 def _without_leading_continuations(header: bytes) -> bytes:
@@ -282,9 +300,12 @@ def _without_leading_continuations(header: bytes) -> bytes:
     return b"".join(lines[first:])
 
 
-def _own_fields(session: Session, txn: TransactionInfo, ctx: CheckContext) -> bytes:
-    """The fields of spec 4.8, in the order of its table."""
+def _own_fields(session: Session, txn: TransactionInfo, ctx: CheckContext, out: Outgoing | None
+                ) -> bytes:
+    """The fields of spec 4.8, in the order of its table, with the token after the first."""
     fields = [_field("X-ASSP-NG-ID", f"{session._text('instance')}-{session.id}-{txn.number}")]
+    if out is not None and out.token:
+        fields.append(_field(TOKEN_FIELD, out.token))
     if txn.score != 0 and ctx.setting("scoring.add_header"):
         # A reason note is "<check name>: <reason>".
         details = "; ".join(f"{note.split(':', 1)[0]}={points}" for note, points in txn.reasons)
@@ -332,7 +353,7 @@ def _tag_subject(header: bytes, tag: str) -> bytes:
 
 
 async def _deliver(session: Session, txn: TransactionInfo, buffer: MessageBuffer, head: bytes,
-                   body_start: int, size: int) -> None:
+                   body_start: int, size: int, out: Outgoing | None) -> None:
     """Send the message to the MTA and relay its final (or non-354) reply."""
     backend = session._backend
     if backend is None:
@@ -360,11 +381,27 @@ async def _deliver(session: Session, txn: TransactionInfo, buffer: MessageBuffer
     if accepted:
         session._info.messages += 1
         # Before the reply: the message is delivered, also when the client is gone by now.
-        feed_whitelist(session._check_context(), session._deps.policies)
+        await _note_sent(session, out, reply)
     session._reset_transaction()
     await session._reply(reply)
     if not accepted:
         await _rset_backend(session)  # after a refused DATA the MTA keeps the transaction
+
+
+async def _note_sent(session: Session, out: Outgoing | None, reply: Reply) -> None:
+    """What a message that the MTA just accepted with ``reply`` leaves behind."""
+    ctx = session._check_context()
+    addresses = feed_whitelist(ctx, session._deps.policies)
+    if out is None:
+        return
+    try:
+        await remember_sent(ctx, out, addresses)
+    except asyncio.CancelledError:
+        # The service stops during the only wait between the MTA's reply and ours. The message
+        # is delivered: a client that does not hear so sends it again.
+        with contextlib.suppress(Exception):
+            await session._reply(reply, _STOP_REPLY_TIMEOUT_S)
+        raise
 
 
 def _content(session: Session, head: bytes, buffer: MessageBuffer, body_start: int

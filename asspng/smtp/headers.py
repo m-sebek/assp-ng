@@ -53,18 +53,20 @@ def fields_named(header: bytes, names: Sequence[str]) -> Iterator[str]:
             for match in pattern.finditer(b"\n" + header))
 
 
-def strip_fields(header: bytes, prefix: str) -> bytes:
-    """Remove every field whose name starts with ``prefix`` (case-insensitive).
+def strip_fields(header: bytes, prefix: str, keep: str = "") -> bytes:
+    """Remove every field whose name starts with ``prefix``, except those called ``keep``
+    (both case-insensitive).
 
-    A field's continuation lines (starting with a space or a tab) are removed with it.
+    A field's continuation lines (starting with a space or a tab) are removed or kept with it.
     """
-    wanted = prefix.encode("ascii").lower()
+    wanted, spared = prefix.encode("ascii").lower(), keep.encode("ascii").lower()
     kept: list[bytes] = []
     dropping = False
     for line in header.splitlines(keepends=True):
         if not line.startswith((b" ", b"\t")):
             name, colon, _ = line.partition(b":")
-            dropping = bool(colon) and name.lower().startswith(wanted)
+            name = name.rstrip(b" \t").lower()
+            dropping = bool(colon) and name.startswith(wanted) and name != spared
         if not dropping:
             kept.append(line)
     return b"".join(kept)
