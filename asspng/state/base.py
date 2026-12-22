@@ -43,13 +43,18 @@ class StateStore(Protocol):
         ...
 
     async def update_hash(self, key: str, *, add: Mapping[str, int], values: Mapping[str, str],
-                          defaults: Mapping[str, str], ttl_s: int | None) -> dict[str, int]:
+                          defaults: Mapping[str, str], ttl_s: int | None,
+                          max_fields: int | None = None) -> dict[str, int]:
         """Atomically update a hash, creating it if missing, and return the fields in ``add``.
 
         Adds to the integer fields in ``add`` (a missing field counts as 0), sets ``values``,
         sets the fields of ``defaults`` that are missing, and sets the expiry (``ttl_s=None``:
         no expiry). ``add`` may be empty. On a key of another type, or a field in ``add`` that is
         not an integer, it raises ``StateTypeError`` and changes nothing.
+
+        ``max_fields`` limits ``values`` only, not ``add`` or ``defaults``: taken in their
+        order, a field that the hash does not hold yet is not added while the hash has that
+        many fields or more. Fields that exist are set, and the expiry is set as without it.
         """
         ...
 

@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from asspng.state.base import StateStore
 
 _MARK_BYTES = 16
+# Software that gives all its messages one Message-ID must not grow a hash without end.
+_MAX_MARKS = 1000
 _DAY_S = 86400
 
 
@@ -26,10 +28,17 @@ def mark(*parts: str) -> str:
     Every mark of an address starts with a Message-ID, which the store does not hold in any
     other form than its own mark. So the marks cannot be tried against a list of addresses:
     whoever reads the store lacks the other part of the hashed text.
+
+    Never raises, whatever characters an id holds.
     """
-    # No part holds "\0"; surrogateescape gives back the bytes of an id that is not UTF-8.
-    text = "\0".join(parts).encode("utf-8", "surrogateescape")
-    digest = hashlib.sha256(text).digest()[:_MARK_BYTES]
+    # An id may hold "\0", but the key fixes the id of a hash, and mailboxes and domains hold
+    # none: the parts of its marks cannot be read in two ways.
+    text = "\0".join(parts)
+    try:
+        data = text.encode("utf-8", "surrogateescape")  # the bytes of an id that is not UTF-8
+    except UnicodeEncodeError:  # surrogates that stand for no byte, as utf-7 decodes them
+        data = text.encode("utf-8", "surrogatepass")
+    digest = hashlib.sha256(data).digest()[:_MARK_BYTES]
     return base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
@@ -40,10 +49,11 @@ def _key(message_id: str) -> str:
 async def remember(state: StateStore, message_id: str, sender: str, domains: Collection[str],
                    days: int) -> None:
     """Remember for ``days`` from now that ``sender`` sent ``message_id``, and to which
-    ``domains`` a person wrote it."""
+    ``domains`` a person wrote it. One id holds ``_MAX_MARKS`` marks; further ones are not
+    stored."""
     marks = [mark(message_id, sender), *(mark(message_id, sender, domain) for domain in domains)]
     await state.update_hash(_key(message_id), add={}, values=dict.fromkeys(marks, "1"),
-                            defaults={}, ttl_s=days * _DAY_S)
+                            defaults={}, ttl_s=days * _DAY_S, max_fields=_MAX_MARKS)
 
 
 @dataclass(frozen=True)

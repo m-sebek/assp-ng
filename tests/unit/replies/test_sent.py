@@ -21,6 +21,36 @@ def test_marks() -> None:
     assert mark("1@example.sk", "jano@example.sk", "firma.sk") == "eWUtyDBK23GjVng_9y3wNg"
 
 
+def test_a_mark_of_any_surrogates() -> None:
+    # Decoding with another charset (utf-7) gives surrogates that stand for no byte.
+    ids = ["\ud800@x", "\ud800\udcff@x", "\udcff@x"]
+    marks = [mark(message_id) for message_id in ids]
+    assert [len(m) for m in marks] == [22] * 3 and len(set(marks)) == 3
+    assert len(mark("\ud800\udcff@x", "jano@example.sk", "firma.sk")) == 22
+
+
+async def test_one_odd_id_does_not_lose_the_others(state: MemoryStore) -> None:
+    await remember(state, "1@x", "jano@example.sk", [], 90)
+    assert (await find(state, ["\ud800@x", "1@x"])).by("jano@example.sk")
+
+
+async def test_one_id_holds_a_thousand_marks(state: MemoryStore) -> None:
+    domains = [f"d{n}.sk" for n in range(999)]
+    await remember(state, "1@x", "jano@example.sk", domains, 90)
+    await remember(state, "1@x", "eva@example.sk", [], 90)  # the 1001st mark
+    sent = await find(state, ["1@x"])
+    assert len(sent.found["1@x"]) == 1000
+    assert sent.by("jano@example.sk") and not sent.by("eva@example.sk")
+
+
+async def test_the_sender_is_the_last_mark_to_be_lost(state: MemoryStore) -> None:
+    domains = [f"d{n}.sk" for n in range(1000)]
+    await remember(state, "1@x", "jano@example.sk", domains, 90)
+    sent = await find(state, ["1@x"])
+    assert sent.by("jano@example.sk")
+    assert sent.to("jano@example.sk", "d998.sk") and not sent.to("jano@example.sk", "d999.sk")
+
+
 async def test_senders_and_recipients_add_up(state: MemoryStore) -> None:
     await remember(state, "1@x", "jano@example.sk", ["firma.sk"], 90)
     await remember(state, "1@x", "jano@example.sk", ["other.sk"], 90)

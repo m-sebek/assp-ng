@@ -177,6 +177,9 @@ class StateController(StateStore):
         return await self._run("get_hash", lambda s: s.get_hash(key))
 
     async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        if not keys:
+            return [], True  # nothing to ask: no store's answer, and nothing that could miss
+
         async def op(store: StateStore) -> tuple[list[dict[str, str]], bool]:
             hashes, complete = await store.find_hashes(keys)
             # What the fallback lacks may well be in the primary.
@@ -188,9 +191,10 @@ class StateController(StateStore):
         await self._run("set_hash", lambda s: s.set_hash(key, values, ttl_s))
 
     async def update_hash(self, key: str, *, add: Mapping[str, int], values: Mapping[str, str],
-                          defaults: Mapping[str, str], ttl_s: int | None) -> dict[str, int]:
+                          defaults: Mapping[str, str], ttl_s: int | None,
+                          max_fields: int | None = None) -> dict[str, int]:
         return await self._run("update_hash", lambda s: s.update_hash(
-            key, add=add, values=values, defaults=defaults, ttl_s=ttl_s))
+            key, add=add, values=values, defaults=defaults, ttl_s=ttl_s, max_fields=max_fields))
 
     async def delete(self, *keys: str) -> int:
         return await self._run("delete", lambda s: s.delete(*keys))

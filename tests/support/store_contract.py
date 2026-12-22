@@ -221,3 +221,37 @@ class StoreContract:
         await s.incr("c", None)
         with pytest.raises(StateTypeError):
             await s.find_hashes(["a", "c"])
+
+    async def test_update_hash_stops_adding_values_at_max_fields(
+            self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        await s.update_hash("h", add={}, values={"a": "1", "b": "1"}, defaults={}, ttl_s=10,
+                            max_fields=3)
+        await s.update_hash("h", add={}, values={"c": "1", "d": "1", "a": "2"}, defaults={},
+                            ttl_s=10, max_fields=3)
+        assert await s.get_hash("h") == {"a": "2", "b": "1", "c": "1"}
+        await s.update_hash("h", add={}, values={"e": "1", "b": "2"}, defaults={}, ttl_s=10,
+                            max_fields=2)  # already above the limit
+        assert await s.get_hash("h") == {"a": "2", "b": "2", "c": "1"}
+        await s.update_hash("h", add={}, values={"e": "1"}, defaults={}, ttl_s=10)
+        assert len(await s.get_hash("h")) == 4
+
+    async def test_update_hash_at_max_fields_renews_the_ttl(self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        await s.update_hash("h", add={}, values={"a": "1"}, defaults={}, ttl_s=2, max_fields=1)
+        await store_env.advance(1.2)
+        await s.update_hash("h", add={}, values={"b": "1"}, defaults={}, ttl_s=2, max_fields=1)
+        await store_env.advance(1.2)
+        assert await s.get_hash("h") == {"a": "1"}
+
+    async def test_max_fields_limits_values_only(self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        await s.set_hash("h", {"a": "1"}, None)
+        assert await s.update_hash("h", add={"n": 1}, values={"b": "1"}, defaults={"f": "1"},
+                                   ttl_s=None, max_fields=1) == {"n": 1}
+        assert await s.get_hash("h") == {"a": "1", "n": "1", "f": "1"}
+
+    async def test_max_fields_zero_creates_no_key(self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        await s.update_hash("h", add={}, values={"a": "1"}, defaults={}, ttl_s=10, max_fields=0)
+        assert await s.keys("*") == []

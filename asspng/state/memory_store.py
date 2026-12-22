@@ -138,7 +138,8 @@ class MemoryStore(StateStore):
         self._store(key, dict(values), self._expiry(ttl_s))
 
     async def update_hash(self, key: str, *, add: Mapping[str, int], values: Mapping[str, str],
-                          defaults: Mapping[str, str], ttl_s: int | None) -> dict[str, int]:
+                          defaults: Mapping[str, str], ttl_s: int | None,
+                          max_fields: int | None = None) -> dict[str, int]:
         # No await inside: atomic within the event loop.
         entry = self._live(key)
         current: dict[str, str] = {}
@@ -153,9 +154,13 @@ class MemoryStore(StateStore):
             except ValueError:
                 raise StateTypeError(f"hash field {field!r} of key {key!r} is not an integer")
         current.update({field: str(value) for field, value in added.items()})
-        current.update(values)
+        for field, value in values.items():
+            if max_fields is None or field in current or len(current) < max_fields:
+                current[field] = value
         for field, value in defaults.items():
             current.setdefault(field, value)
+        if max_fields is not None and not current:  # Redis: an empty hash does not exist
+            return added
         self._store(key, current, self._expiry(ttl_s))
         return added
 

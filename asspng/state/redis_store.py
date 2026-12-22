@@ -35,14 +35,15 @@ return v
 
 
 # Atomic hash update (StateStore.update_hash) that fails with no side effects on a key of
-# another type or a non-integer field. ARGV: ttl ('' = none), then three counted lists of
-# field/value pairs: the additions, the values to set and the defaults.
+# another type or a non-integer field. ARGV: ttl ('' = none), max_fields ('' = none), then
+# three counted lists of field/value pairs: the additions, the values to set and the defaults.
 _UPDATE_HASH_SCRIPT = """
 local t = redis.call('TYPE', KEYS[1]).ok
 if t ~= 'none' and t ~= 'hash' then
   return redis.error_reply('WRONGTYPE Operation against a key holding the wrong kind of value')
 end
-local i = 2
+local max_fields = tonumber(ARGV[2])
+local i = 3
 local function pairs_at()
   local n = tonumber(ARGV[i])
   local list = {}
@@ -66,7 +67,10 @@ for j, pair in ipairs(adds) do
   redis.call('HSET', KEYS[1], pair[1], results[j])
 end
 for _, pair in ipairs(sets) do
-  redis.call('HSET', KEYS[1], pair[1], pair[2])
+  if max_fields == nil or redis.call('HEXISTS', KEYS[1], pair[1]) == 1
+      or redis.call('HLEN', KEYS[1]) < max_fields then
+    redis.call('HSET', KEYS[1], pair[1], pair[2])
+  end
 end
 for _, pair in ipairs(defaults) do
   redis.call('HSETNX', KEYS[1], pair[1], pair[2])
@@ -180,9 +184,11 @@ class RedisStore(StateStore):
         await self._pipeline("set_hash", *commands)
 
     async def update_hash(self, key: str, *, add: Mapping[str, int], values: Mapping[str, str],
-                          defaults: Mapping[str, str], ttl_s: int | None) -> dict[str, int]:
-        args = ["" if ttl_s is None else str(ttl_s), *_pair_args(add), *_pair_args(values),
-                *_pair_args(defaults)]
+                          defaults: Mapping[str, str], ttl_s: int | None,
+                          max_fields: int | None = None) -> dict[str, int]:
+        args = ["" if ttl_s is None else str(ttl_s),
+                "" if max_fields is None else str(max_fields),
+                *_pair_args(add), *_pair_args(values), *_pair_args(defaults)]
         results: list[int] = await self._run(
             "update_hash",
             lambda: self._redis.eval(_UPDATE_HASH_SCRIPT, 1, self._prefix + key, *args))

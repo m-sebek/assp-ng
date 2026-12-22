@@ -52,10 +52,11 @@ class FlakyStore(MemoryStore):
         await super().set_hash(key, values, ttl_s)
 
     async def update_hash(self, key: str, *, add: Mapping[str, int], values: Mapping[str, str],
-                          defaults: Mapping[str, str], ttl_s: int | None) -> dict[str, int]:
+                          defaults: Mapping[str, str], ttl_s: int | None,
+                          max_fields: int | None = None) -> dict[str, int]:
         self._hit()
         return await super().update_hash(key, add=add, values=values, defaults=defaults,
-                                         ttl_s=ttl_s)
+                                         ttl_s=ttl_s, max_fields=max_fields)
 
     async def delete(self, *keys: str) -> int:
         self._hit()
@@ -354,7 +355,8 @@ async def test_find_hashes_of_a_failing_primary_is_incomplete(fake_clock: FakeCl
     for _ in range(2):
         assert await rig.ctl.find_hashes(["h", "missing"]) == ([{"a": "2"}, {}], False)
     assert rig.ctl.mode is N
-    await rig.ctl.find_hashes(["h"])  # it counts as a failure like any operation
+    # It counts as a failure like any operation, and the switching call is answered.
+    assert await rig.ctl.find_hashes(["h"]) == ([{"a": "2"}], False)
     assert rig.changes == [(N, D, "3 consecutive redis failures")]
 
 
@@ -388,6 +390,66 @@ async def test_find_hashes_type_error_passes_through(fake_clock: FakeClock) -> N
         await rig.ctl.find_hashes(["c"])
     assert rig.ctl.mode is N
     assert rig.fallback.calls == 0
+
+
+async def test_find_hashes_that_was_waiting_when_another_call_degraded(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make(fake_clock)
+    await rig.fallback.set_hash("h", {"a": "2"}, None)
+    gate = asyncio.Event()
+
+    async def slow_failing_find(keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        await gate.wait()
+        raise StateError("redis timeout")
+
+    monkeypatch.setattr(rig.primary, "find_hashes", slow_failing_find)
+    task = asyncio.create_task(rig.ctl.find_hashes(["h"]))
+    await asyncio.sleep(0)  # the operation now waits on primary
+    await rig.degrade()
+    gate.set()
+    assert await task == ([{"a": "2"}], False)
+    assert rig.changes == [(N, D, "3 consecutive redis failures")]
+
+
+@pytest.mark.parametrize("mode", [N, D, T])
+async def test_find_hashes_of_no_keys_asks_no_store(
+    fake_clock: FakeClock, mode: StateMode
+) -> None:
+    rig = make(fake_clock)
+    if mode is D:
+        await rig.degrade()
+    elif mode is T:
+        rig.ctl.force_tempfail("test")
+    before = (rig.primary.calls, rig.fallback.calls)
+    assert await rig.ctl.find_hashes([]) == ([], True)
+    assert (rig.primary.calls, rig.fallback.calls) == before
+
+
+async def test_find_hashes_of_no_keys_keeps_the_failure_count(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+    rig.primary_down()
+    await rig.ctl.incr("k", None)
+    await rig.ctl.incr("k", None)
+    await rig.ctl.find_hashes([])
+    await rig.ctl.incr("k", None)
+    assert rig.ctl.mode is D
+
+
+async def test_max_fields_reaches_both_stores(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+
+    async def write(name: str) -> None:
+        await rig.ctl.update_hash("h", add={}, values={name: "1"}, defaults={}, ttl_s=60,
+                                  max_fields=1)
+
+    await write("a")
+    await write("b")
+    assert await rig.primary.get_hash("h") == {"a": "1"}
+    await rig.degrade()
+    await write("c")
+    await write("d")
+    assert await rig.fallback.get_hash("h") == {"c": "1"}
 
 
 async def test_in_flight_failure_does_not_leave_tempfail(
