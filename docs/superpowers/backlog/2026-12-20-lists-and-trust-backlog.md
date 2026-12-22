@@ -42,6 +42,8 @@ end of the name. `_parse_address_pattern` has an unused `domain` in the branch f
 (T2).
 - C1 control characters in a note pass `sanitized_text`. A note of blanks only gives an empty
 `NOTE` column (T6).
+- `asspng/cli/lists_cmd.py` imports eight private helpers of `asspng/cli/ops_cmd.py` (`_actor`,
+`_config`, `_db_call` and others). They belong in a module that both use (final review).
 - The order of the imports in `asspng/cli/config_cmd.py` and `asspng/cli/lists_cmd.py` (T6).
 - The `trust.*` and `whitelist.*` settings stand between `spamtrap` and `regex.*` in
 `asspng/config/settings.py`. Move them behind `regex.*` and write `docs/configuration.md` again
@@ -49,8 +51,11 @@ end of the name. `_parse_address_pattern` has an unused `domain` in the branch f
 
 ## 3. Trust and the check engine
 
-- `asspng/checks/engine.py` has 620 lines. `_take_back`, `_cover` and `_sum_up_trust` could move to
-a module of their own (T7).
+- `asspng/checks/engine.py` has over 630 lines. Split it before stage 2 adds more: `_take_back`,
+`_cover` and `_sum_up_trust` could move to a module of their own (T7, final review).
+- The BATV pattern exists twice, with different rules: `_BATV` in `asspng/checks/greylist.py`
+accepts an empty tag and works on a lower-case address, the one in `asspng/checks/identity.py`
+needs a tag and a local part (final review).
 - `_take_back` also subtracts points that were added after the peak that set the warning. Only a
 future check that gives a bonus before HEADER could reach this; one sentence in the docstring is
 enough (T7).
