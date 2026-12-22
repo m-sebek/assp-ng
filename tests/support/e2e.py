@@ -184,6 +184,9 @@ async def env(tmp_path: Path, redis_server: RedisServer, db_template: Path
         "redis.url": redis_server.url,
         "redis.key_prefix": f"e2e:{uuid.uuid4().hex}:",
         "redis.op_timeout_ms": 200,
+        # The proxy runs in the test process, which also holds what the tests before it left (over
+        # 400 MB after the 50 MiB messages): at the default of 360 every connection got a 421.
+        "memory.soft_limit_mb": 8192,
         "state.probe_interval_s": 1,
         "paths.spool": str(tmp_path / "spool"),
         "paths.cache": str(tmp_path / "cache"),
