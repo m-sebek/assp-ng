@@ -145,7 +145,9 @@ def _author_keys(addresses: Iterable[str]) -> tuple[str, ...]:
     seen: dict[str, None] = {}
     for address in addresses:
         local, _, domain = address.rpartition("@")
-        seen.setdefault(f"{Address(local, domain).plain.local.lower()}@{domain}", None)
+        if local[:1] == '"':  # rare: a header can repeat 64 000 addresses
+            local = Address(local, domain).plain.local
+        seen.setdefault(f"{local.lower()}@{domain}", None)
         if len(seen) >= MAX_AUTHOR_DOMAINS:
             break
     keys: list[str] = []
