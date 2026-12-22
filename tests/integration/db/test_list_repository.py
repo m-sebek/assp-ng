@@ -476,6 +476,17 @@ def test_a_value_the_table_cannot_take_is_skipped_and_counted(
         "@other.example": 3, "@spam.example": 0}
 
 
+def test_a_change_the_server_refuses_does_not_block_the_batch(
+        repo: ListRepository, migrated_url: str) -> None:
+    """Here the server says no, not the conversion; SQLite takes any number."""
+    add(repo, ListName.BLACKLIST, "@spam.example")
+    huge = hits((ListName.BLACKLIST, "@spam.example", SERVER), count=2**40, at=time.time())
+    assert repo.write(Batch(sent(time.time(), "a@firma.sk", PARTNER).sent, huge.hits)) == 2
+    assert repo.skipped == (0 if migrated_url.startswith("sqlite") else 1)
+    assert {entry.pattern for entry in repo.load().entries} == {
+        "@spam.example", "a@firma.sk", PARTNER}
+
+
 def test_long_names_of_instance_and_actor_are_cut(migrated_url: str) -> None:
     """MySQL refuses what is longer than the column; ``instance`` has no limit of its own."""
     repo = ListRepository(migrated_url, "i" * 100)
