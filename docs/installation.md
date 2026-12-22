@@ -669,7 +669,9 @@ An entry has three parts:
   `@.example.net` is the domain with all its subdomains. A network is one IP address or a range
   such as `203.0.113.0/24`.
 - **For whom it counts.** Without a scope the entry counts for the whole server. Add
-  `domain:example.com` for one of your domains or `user:jano@example.com` for one mailbox.
+  `domain:example.com` for one of your domains or `user:jano@example.com` for one mailbox. The
+  entries of a mailbox do not match its address extensions: write another entry for
+  `jano+shop@example.com`.
 - **How long it lasts.** An entry that you add stays until you delete it, or ends by itself with
   `--expires 90d`. `--note` keeps a remark of up to 255 characters.
 
@@ -894,8 +896,9 @@ removed from whitelist: partner@example.net (user:jano@example.com)
   If other recipients got the message, the field is in the line of the message. If all recipients
   were refused, it is in the line of the session (`from=- rcpt=-`), which has the client's address
   but neither the sender nor the recipient. That line shows the last attempt of the session, and it
-  is missing when the same session sent a message to somebody else. The `HITS` of the entry count every
-  refusal, and `assp-ng debug on ip:198.51.100.7 --for 15m` shows the next ones in `debug.log`.
+  is missing when the same session sent a message to somebody else. The `HITS` of the entry count
+  every refusal, and `assp-ng debug on ip:198.51.100.7 --for 15m` shows the next ones in
+  `debug.log`.
 - **Points instead of refusing.** Set the mode of the check to `score`. With
   `checks.blacklist.mode` each recipient with an entry adds 20 points, and a blacklisted author
   adds them once more. With `checks.blacklistip.mode` the client gets the points when it connects
