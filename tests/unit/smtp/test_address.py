@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import time
+
 import pytest
 
 from asspng.smtp.address import (
@@ -47,6 +49,32 @@ def test_str_and_key():
     a = parse_path("<Joe@Example.COM>")
     assert str(a) == "Joe@Example.COM"
     assert a.key == "joe@example.com"
+
+
+@pytest.mark.parametrize("local, plain", [
+    ('"Jano"', "jano"), (r'"J\ano"', "jano"), ('"jano.novak+x=1"', "jano.novak+x=1"),
+    ('"j\u00e4no"', "j\u00e4no"), ('"prvs=12=jano"', "prvs=12=jano"),
+])
+def test_needless_quotes_are_not_in_the_key(local, plain):
+    """Ruling P47: one mailbox (RFC 5321 4.1.2), and the client chooses the spelling."""
+    address = parse_path(f"<{local}@Example.com>")
+    assert address.key == f"{plain}@example.com"
+    assert str(address) == f"{local}@Example.com"  # what the MTA gets
+    assert parse_path(f"<{plain}@example.com>").key == address.key
+
+
+@pytest.mark.parametrize("local", [
+    '"john doe"', '"a@b"', '"a..b"', '".a"', '"a."', '""', r'"a\"b"', r'"a\\b"', '"a,b"',
+    '"a\u00a0b"'])
+def test_needed_quotes_stay_in_the_key(local):
+    assert parse_path(f"<{local}@example.com>").key == f"{local}@example.com"
+
+
+def test_unquoting_a_long_local_part_is_linear():
+    started = time.perf_counter()
+    for body in ("a" * 100_000, "a." * 50_000, "\\a" * 50_000, "\\" * 100_000):
+        assert Address(f'"{body}"', "example.com").key
+    assert time.perf_counter() - started < 1
 
 
 def test_utf8_local_part():

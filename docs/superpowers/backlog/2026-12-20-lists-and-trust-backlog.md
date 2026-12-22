@@ -37,9 +37,6 @@ The number of unwritten changes would be a good health field, too (T5).
 - `write_snapshot` is shared by domains and lists but lives in `asspng/domains/index.py` (T5).
 - A refresh that returned early, because another one was waiting, is served only by the next event
 or the 60 s refresh when the waiting call is cancelled. This can happen only during shutdown (T5).
-- ⚠ `"partner"@firma.sk` and `partner@firma.sk` are different keys, because `Address.key` keeps the
-quotes. A sender who writes a listed address with quotes passes an address entry of the blacklist
-or redlist (T12).
 - `address_patterns("@example.sk")` returns its first pattern twice. `ListName.is_ip` goes by the
 end of the name. `_parse_address_pattern` has an unused `domain` in the branch for full addresses
 (T2).

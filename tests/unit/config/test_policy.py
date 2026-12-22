@@ -36,6 +36,13 @@ def test_user_over_domain_over_default(etc_dir: Path) -> None:
     assert (dflt.values["scoring.limit"], dflt.sources["scoring.limit"]) == (60, "default")
 
 
+def test_quotes_do_not_change_the_users_settings(etc_dir: Path) -> None:
+    """Ruling P47: the client chooses the spelling of the recipient."""
+    write(etc_dir, "user.d", "jano@example.com", "scoring.limit = 99\n")
+    policy = resolver(etc_dir).for_recipient(rcpt('"jano"@example.com'))
+    assert policy.values["scoring.limit"] == 99
+
+
 def test_builtin_source(etc_dir: Path) -> None:
     p = resolver(etc_dir).for_recipient(rcpt("a@example.com"))
     assert p.values["scoring.limit"] == 50

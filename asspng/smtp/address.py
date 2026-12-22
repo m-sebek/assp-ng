@@ -24,13 +24,30 @@ class AtSignInLocalPart(AddressError):
     """An unquoted ``@`` in the local part (``a@b@c``): routing syntax, never accepted."""
 
 
+# An RFC 5322 dot-atom, with the non-ASCII characters of RFC 6531
+_ATOM = r"""[^\s\x00-\x1f\x7f"(),.:;<>@\[\\\]]+"""
+_DOT_ATOM = re.compile(rf"{_ATOM}(?:\.{_ATOM})*")
+_QUOTED_PAIR = re.compile(r"\\(.)", re.DOTALL)
+
+
+def _unquoted(local: str) -> str:
+    """``local`` without its quotes and backslashes when they change nothing: ``"jano"`` and
+    ``"j\\ano"`` are the mailbox ``jano`` (RFC 5321 4.1.2, ruling P47). The remote client
+    chooses the spelling, so it must not decide which list entries and settings apply."""
+    if len(local) < 3 or local[0] != '"' or local[-1] != '"':
+        return local
+    content = _QUOTED_PAIR.sub(r"\1", local[1:-1])
+    return content if _DOT_ATOM.fullmatch(content) else local
+
+
 @dataclass(frozen=True)
 class Address:
     """A mailbox. ``local`` keeps its original case and quoting.
 
     ``str(addr)`` is ``local@domain``, or just ``postmaster`` when the domain is
-    empty. ``key`` is the lowercase local part, ``@`` and the normalized domain;
-    for the bare postmaster address it is ``postmaster@``.
+    empty. ``key`` is the lowercase local part of ``plain``, ``@`` and the normalized
+    domain; for the bare postmaster address it is ``postmaster@``. ``plain`` is the same
+    mailbox without quotes that it does not need.
     """
 
     local: str
@@ -40,8 +57,13 @@ class Address:
         return f"{self.local}@{self.domain}" if self.domain else self.local
 
     @property
+    def plain(self) -> Address:
+        local = _unquoted(self.local)
+        return self if local == self.local else Address(local, self.domain)
+
+    @property
     def key(self) -> str:
-        return f"{self.local.lower()}@{normalize_domain(self.domain)}"
+        return f"{_unquoted(self.local).lower()}@{normalize_domain(self.domain)}"
 
 
 # A name that is already normalised: lower-case ASCII letters, digits and hyphens in labels

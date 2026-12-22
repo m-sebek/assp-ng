@@ -31,8 +31,9 @@ class SpamtrapCheck:
         txn = ctx.txn
         if txn is None or txn.current_rcpt is None:
             return NEUTRAL
-        rcpt = f"{txn.current_rcpt.local}@{txn.current_rcpt.domain}".lower()
-        if rcpt not in self._traps(ctx):
+        written, traps = txn.current_rcpt, self._traps(ctx)
+        if not any(f"{rcpt.local}@{rcpt.domain}".lower() in traps
+                   for rcpt in (written, written.plain)):
             return NEUTRAL
         txn.log["trap"] = "hit"
         return CheckResult(True, reply=_UNKNOWN, reason="spam trap")

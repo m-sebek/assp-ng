@@ -32,6 +32,7 @@ from asspng.checks.relay import ip_for
 from asspng.config.model import ListenerKind
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
+from asspng.smtp.address import Address
 from asspng.smtp.replies import Reply
 
 R_BLACKLISTED = Reply.of(554, "5.7.1 Sender rejected by policy")
@@ -144,7 +145,7 @@ def _author_keys(addresses: Iterable[str]) -> tuple[str, ...]:
     seen: dict[str, None] = {}
     for address in addresses:
         local, _, domain = address.rpartition("@")
-        seen.setdefault(f"{local.lower()}@{domain}", None)
+        seen.setdefault(f"{Address(local, domain).plain.local.lower()}@{domain}", None)
         if len(seen) >= MAX_AUTHOR_DOMAINS:
             break
     keys: list[str] = []

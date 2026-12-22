@@ -119,7 +119,8 @@ def envelope_identity(sender: Address | None) -> tuple[str, str]:
     checks at RCPT use this and never ``identities``."""
     if sender is None:
         return "", ""
-    return sender.key, _normalised(decode_sender(f"{sender.local}@{sender.domain}"))
+    plain = sender.plain
+    return sender.key, _normalised(decode_sender(f"{plain.local}@{plain.domain}"))
 
 
 def envelope_entry(index: ListIndex, envelope: str, raw_envelope: str, mailbox: str,

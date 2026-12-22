@@ -526,7 +526,7 @@ async def test_spf_of_another_sender_proves_no_author(
     "SRS1=hh=evil.example==garbage@p.sk", "SRS0=h=t=p.sk=partner@p.sk", "srs0+x@p.sk",
     "Srs1-x@p.sk", "prvs=1234abcdef=SRS0=h=t=a_b.evil.example=x@p.sk",
     "prvs=1234abcdef=SRS0=h=t=p.sk=partner@p.sk",
-    '"prvs=12=SRS0=h=t=partner.sk=jan"@p.sk', '"prvs=12=SRS0=h=t=partner.sk=jan novak"@p.sk',
+    '"prvs=12=SRS0=h=t=p.sk=jan"@p.sk', '"prvs=12=SRS0=h=t=partner.sk=jan novak"@p.sk',
     r'"prvs=12=\SRS0=h=t=partner.sk=jan novak"@p.sk', r'"\srs0=h=t=partner.sk=x y"@p.sk',
     '"SRS0=h=t=evil.example=x y"@p.sk',
 ])

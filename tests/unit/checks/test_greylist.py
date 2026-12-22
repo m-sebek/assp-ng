@@ -181,6 +181,15 @@ async def test_verp_and_batv_variants_share_a_key(etc_dir: Path, fake_clock: Fak
     assert e.txn.log["grey"] == "passed"
 
 
+async def test_quotes_do_not_start_a_new_triplet(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock, sender="alice@remote.example")
+    await run(e)
+    fake_clock.advance(360)
+    set_envelope(e, '"alice"@remote.example', '"bob"@example.com')
+    assert await run(e) == NEUTRAL
+    assert e.txn.log["grey"] == "passed"
+
+
 async def test_null_sender_is_greylisted(etc_dir: Path, fake_clock: FakeClock) -> None:
     e = env(etc_dir, fake_clock, sender="")
     assert (await run(e)).hit and e.txn.log["grey"] == "new"

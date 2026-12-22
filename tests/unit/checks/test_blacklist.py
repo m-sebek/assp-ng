@@ -173,6 +173,22 @@ async def test_the_spelling_of_the_sender_does_not_matter(etc_dir: Path) -> None
     assert (await env.rcpt(JANO)).hit
 
 
+@pytest.mark.parametrize("sender", [
+    '"partner"@firma.sk', r'"par\tner"@firma.sk', '"prvs=1234abcdef=partner"@firma.sk',
+    '"SRS0=ab=cd=firma.sk=partner"@fwd.sk'])
+async def test_quotes_do_not_hide_the_sender(etc_dir: Path, sender: str) -> None:
+    """Ruling P47."""
+    env = Env(etc_dir, "blacklist partner@firma.sk server", sender=sender)
+    assert (await env.rcpt(JANO)).hit
+
+
+async def test_quotes_do_not_hide_the_author_or_the_recipient(etc_dir: Path) -> None:
+    env = Env(etc_dir, f"blacklist {SPAM} user:{JANO}",
+              header='From: Offer <"x"@spam.example>\r\n')
+    assert await env.header('"jano"@example.com') == refused("author on the blacklist (user)")
+    assert (await env.rcpt('"jano"@example.com')).hit
+
+
 async def test_a_mailbox_exception_lets_its_copy_through(etc_dir: Path) -> None:
     env = Env(etc_dir, "blacklist @firma.sk server", f"whitelist partner@firma.sk user:{JANO}",
               sender="partner@firma.sk")

@@ -346,6 +346,15 @@ def test_a_redlisted_sender_feeds_nothing(etc_dir: Path, redlisted: str, scope: 
                 ).feed() == []
 
 
+def test_quotes_do_not_pass_the_redlist(etc_dir: Path) -> None:
+    """Ruling P47, for the sender and for the recipient."""
+    assert Sent(etc_dir, sender='"jano"@example.sk', entries=[f"redlist {JANO} server"]
+                ).feed() == []
+    assert Sent(etc_dir, '"partner"@firma.sk', entries=[f"redlist {PARTNER} server"]
+                ).feed() == []
+    assert Sent(etc_dir, '"partner"@firma.sk').feed() == FED
+
+
 @pytest.mark.parametrize("other", [
     f"redlist {EVA} server", f"redlist {JANO} user:{EVA}", "redlist @example.sk domain:other.sk",
     "redlist @other.sk server", f"whitelist {JANO} server", f"blacklist {JANO} server"])

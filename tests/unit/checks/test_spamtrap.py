@@ -61,6 +61,11 @@ async def test_match_is_case_insensitive_and_entries_are_stripped(
         assert d.outcome is Outcome.REJECT and d.reply == UNKNOWN
 
 
+async def test_quotes_do_not_hide_a_trap(etc_dir: Path, fake_clock: FakeClock) -> None:
+    d, _ = await decide(env(etc_dir, fake_clock, '"trap"@example.com'))
+    assert d.reply == UNKNOWN
+
+
 async def test_other_recipients_are_unaffected(etc_dir: Path, fake_clock: FakeClock) -> None:
     e = env(etc_dir, fake_clock, "bob@example.com")
     d, scores = await decide(e)

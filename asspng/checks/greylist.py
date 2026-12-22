@@ -62,12 +62,12 @@ def greylist_key(ip: IPAddress, sender: str, recipient: str, v4: int, v6: int) -
 
 
 def _sender_text(mail_from: Address | None) -> str:
-    return "" if mail_from is None else f"{mail_from.local}@{mail_from.domain}"
+    return "" if mail_from is None else f"{mail_from.plain.local}@{mail_from.domain}"
 
 
 def _key(ctx: CheckContext, mail_from: Address | None, rcpt: Address) -> str:
     return greylist_key(
-        ctx.session.client_ip, _sender_text(mail_from), str(rcpt),
+        ctx.session.client_ip, _sender_text(mail_from), str(rcpt.plain),
         cast(int, ctx.config.get("greylist.ipv4_prefix")),
         cast(int, ctx.config.get("greylist.ipv6_prefix")))
 
