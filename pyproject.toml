@@ -17,7 +17,8 @@ python_version = "3.12"
 
 [[tool.mypy.overrides]]
 module = ["asspng.smtp.*", "asspng.proxy.*", "asspng.checks.*", "asspng.state.*", "asspng.service.*",
-          "asspng.cli.*", "asspng.postfix.*", "asspng.lists.*", "asspng.config.editor",
+          "asspng.cli.*", "asspng.postfix.*", "asspng.lists.*", "asspng.replies.*",
+          "asspng.config.editor",
           "asspng.config.docgen"]
 strict = true
 
