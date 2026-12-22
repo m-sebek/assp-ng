@@ -13,9 +13,11 @@ from asspng.cli.main import main
 from asspng.cli.probes import Probes, ProbeError
 from asspng.cli.scope import ScopeError, parse_scope
 from asspng.config.loader import load_config
-from asspng.config.model import CertificateConfig, ListenerConfig
+from asspng.config.model import CertificateConfig, ConfigSnapshot, ListenerConfig
 from asspng.domains.index import DomainEntry
 from asspng.net.ipnet import load_network_file
+from asspng.replies.keyfile import load_token_keys, render_token_keys
+from asspng.replies.tokens import TokenKey, TokenKeys
 from asspng.service.app_build import SNAPSHOT_FILE
 
 # Remote: needs TLS and a password (ruling R66).
@@ -431,8 +433,61 @@ def test_check_all_ok(etc_dir: Path, run: Callable[..., int],
         "OK   database: not configured",
         "OK   redis: ping ok",
         "OK   backend inbound (127.0.0.1:1): banner and EHLO ok",
+        "WARN token-keys: missing: run 'assp-ng token init'",
     ]
     assert calls == ["redis", "backend:inbound"]
+
+
+@pytest.mark.parametrize(("ids", "text"), [(["aaaa"], "1 key"), (["bbbb", "aaaa"], "2 keys")])
+def test_check_reports_the_token_keys(etc_dir: Path, run: Callable[..., int],
+                                      capsys: pytest.CaptureFixture[str], ids: list[str],
+                                      text: str) -> None:
+    newest = 1_797_933_600  # 2026-12-22
+    keys = tuple(TokenKey(key_id, newest - n * 86400 * 30, b"k" * 32)
+                 for n, key_id in enumerate(ids))
+    (etc_dir / "token-keys").write_text(render_token_keys(TokenKeys(keys)))
+    assert run("config", "check", probes=good_probes()) == 0
+    out = capsys.readouterr().out
+    assert f"OK   token-keys: {text}, the newest of 2026-12-22" in out.splitlines()
+    assert (b"k" * 32).hex() not in out
+
+
+def test_check_fails_for_unusable_token_keys(etc_dir: Path, run: Callable[..., int],
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+    (etc_dir / "token-keys").write_text("nonsense\n")
+    assert run("config", "check", probes=good_probes()) == 1
+    assert "FAIL token-keys: line 1 is malformed" in capsys.readouterr().out.splitlines()
+
+
+def test_init_creates_the_token_keys_and_keeps_them(
+        tmp_path: Path, fakes: Fakes, capsys: pytest.CaptureFixture[str]) -> None:
+    target = tmp_path / "fresh"
+    target.mkdir()
+    (target / "default.toml").write_text("testmode = true\n")
+    argv = ["--config-dir", str(target), "config", "init"]
+    assert main(argv, deps=fakes.deps()) == 1  # stops at default.toml, the keys exist
+    path = target / "token-keys"
+    assert f"wrote {path}\n" in capsys.readouterr().out
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640 and load_token_keys(path)
+    before = path.read_bytes()
+    assert main([*argv, "--force"], deps=fakes.deps()) == 0
+    assert path.read_bytes() == before
+    assert f"wrote {path}" not in capsys.readouterr().out
+
+
+def test_the_validation_copy_does_not_hold_the_token_keys(
+        etc_dir: Path, run: Callable[..., int], monkeypatch: pytest.MonkeyPatch) -> None:
+    (etc_dir / "token-keys").write_text("secret")
+    (etc_dir / ".token-keys.x1.tmp").write_text("secret")
+    copied: list[str] = []
+
+    def load(path: Path) -> ConfigSnapshot:
+        copied.extend(p.name for p in path.iterdir())
+        return load_config(path)
+
+    monkeypatch.setattr("asspng.cli.config_cmd.load_config", load)
+    assert run("config", "set", "testmode", "true") == 0
+    assert "assp-ng.toml" in copied and not [n for n in copied if "token-keys" in n]
 
 
 def test_check_failures_exit_1_and_never_print_urls(etc_dir: Path, run: Callable[..., int],
@@ -610,6 +665,7 @@ def test_check_reports_regex_errors_as_fail(etc_dir: Path, run: Callable[..., in
 def _spamtrap_check(etc_dir: Path, fakes: Fakes, snapshot: list[DomainEntry] | None,
                     addresses: str) -> tuple[int, list[Path]]:
     path = etc_dir / "assp-ng.toml"
+    assert main(["--config-dir", str(etc_dir), "token", "init"], deps=fakes.deps()) == 0
     path.write_text(path.read_text() + f"\n[spamtrap]\naddresses = {addresses}\n")
     seen: list[Path] = []
 

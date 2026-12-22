@@ -14,8 +14,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from typing import cast
@@ -44,6 +46,8 @@ from asspng.db.repository import DomainRepository, write_audit
 from asspng.domains.index import DomainEntry, DomainIndex, load_snapshot
 from asspng.net.lookup import AsyncDns, Dns
 from asspng.postfix.env import PostfixEnv
+from asspng.replies.keyfile import KEY_FILE, load_token_keys, render_token_keys, rotated
+from asspng.replies.tokens import TokenKeys
 from asspng.service.alerts import Alerter
 from asspng.service.control import control_request
 from asspng.state.base import StateStore
@@ -276,6 +280,15 @@ def _install_relay_networks(etc: Path) -> Path | None:
     return target
 
 
+def create_token_keys(etc: Path) -> Path | None:
+    """Create ``<etc>/token-keys`` with one key unless it exists; call under the lock."""
+    target = etc / KEY_FILE
+    if os.path.lexists(target):
+        return None
+    editor.write_secret(target, render_token_keys(rotated(TokenKeys(), int(time.time()))))
+    return target
+
+
 def cmd_init(args: argparse.Namespace, deps: Deps) -> int:
     etc = _etc(args)
     _require_root(etc, deps)
@@ -286,6 +299,10 @@ def cmd_init(args: argparse.Namespace, deps: Deps) -> int:
     relay = _install_relay_networks(etc)
     if relay is not None:
         print(f"wrote {relay}")
+    with editor.locked(etc):
+        keys = create_token_keys(etc)
+    if keys is not None:
+        print(f"wrote {keys}")
     target = etc / "default.toml"
     if target.exists() and not args.force:
         raise CliError(1, f"{target} already exists; use --force to replace it "
@@ -353,6 +370,15 @@ def cmd_check(args: argparse.Namespace, deps: Deps) -> int:
               partial(deps.probes.backend, listener, connect_s, banner_s))
     for cert in snap.certificates:
         probe(f"certificate {cert.name}", partial(deps.probes.certificate, cert))
+    keys = load_token_keys(_etc(args) / KEY_FILE)
+    if keys:
+        count = len(keys.keys)
+        newest = datetime.fromtimestamp(keys.keys[0].created, timezone.utc).date()
+        report(True, KEY_FILE, f"{count} key{'' if count == 1 else 's'}, the newest of {newest}")
+    elif keys.problem == "missing":
+        print(f"WARN {KEY_FILE}: missing: run 'assp-ng token init'")
+    else:
+        report(False, KEY_FILE, keys.problem)
     _check_spamtraps(snap, deps)
     return 1 if failed else 0
 
@@ -446,7 +472,8 @@ def _validated_copy(etc: Path, target: Path, mutate: Callable[[Path], bool]
         copy = Path(tmp) / "etc"
         try:
             shutil.copytree(etc, copy, symlinks=False,
-                            ignore=shutil.ignore_patterns("*.bak", editor.LOCK_NAME))
+                            ignore=shutil.ignore_patterns(  # secrets are not copied
+                                "*.bak", editor.LOCK_NAME, KEY_FILE, f".{KEY_FILE}.*"))
         except shutil.Error as exc:
             broken = [src for src, _, _ in exc.args[0]
                       if os.path.islink(src) and not os.path.exists(src)]
@@ -465,19 +492,22 @@ def _validated_copy(etc: Path, target: Path, mutate: Callable[[Path], bool]
     return changed, snap
 
 
-def _finish(etc: Path, deps: Deps, snap: ConfigSnapshot, action: str, scope: Scope, key: str,
-            value: str | None) -> int:
+def audit_change(deps: Deps, snap: ConfigSnapshot, action: str, target: str,
+                 details: dict[str, object]) -> None:
+    """Write one audit log entry, when a database is configured."""
     url = str(snap.get("database.url"))
-    if url:
-        details: dict[str, object] = {"key": key, "scope": scope.text}
-        if value is not None:
-            details["value"] = "***" if key in _SECRET_KEYS else value
-        try:
-            deps.audit(url, instance=str(snap.get("instance")), actor=deps.actor(),
-                       action=action, target=f"{scope.text}:{key}", details=details)
-        except Exception as exc:  # the change stays; never print the error text (URL)
-            print(f"warning: the audit log entry was not written ({type(exc).__name__})",
-                  file=sys.stderr)
+    if not url:
+        return
+    try:
+        deps.audit(url, instance=str(snap.get("instance")), actor=deps.actor(),
+                   action=action, target=target, details=details)
+    except Exception as exc:  # the change stays; never print the error text (URL)
+        print(f"warning: the audit log entry was not written ({type(exc).__name__})",
+              file=sys.stderr)
+
+
+def reload_service(etc: Path, deps: Deps) -> int:
+    """Reload a running service after a change in the system directory; 1 when that fails."""
     if etc.resolve() != DEFAULT_DIR.resolve():
         return 0  # only the system directory is read by the service
     if deps.runner(["systemctl", "is-active", "--quiet", SERVICE]) != 0:
@@ -489,6 +519,15 @@ def _finish(etc: Path, deps: Deps, snap: ConfigSnapshot, action: str, scope: Sco
         return 1
     print(f"reloaded {SERVICE}")
     return 0
+
+
+def _finish(etc: Path, deps: Deps, snap: ConfigSnapshot, action: str, scope: Scope, key: str,
+            value: str | None) -> int:
+    details: dict[str, object] = {"key": key, "scope": scope.text}
+    if value is not None:
+        details["value"] = "***" if key in _SECRET_KEYS else value
+    audit_change(deps, snap, action, f"{scope.text}:{key}", details)
+    return reload_service(etc, deps)
 
 
 def cmd_set(args: argparse.Namespace, deps: Deps) -> int:

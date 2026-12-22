@@ -1,0 +1,145 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+from asspng.config import editor
+from asspng.replies.keyfile import (KEEP_S, KEY_FILE, load_token_keys, render_token_keys,
+                                    rotated)
+from asspng.replies.tokens import TokenKey, TokenKeys
+
+DAY = 86400
+T0 = 1_797_933_600  # 2026-12-22T10:00:00Z
+SECRET = "5ec4e7" + "ab" * 29
+
+
+def key(key_id: str, created: int) -> TokenKey:
+    return TokenKey(key_id, created, bytes.fromhex(SECRET))
+
+
+def load(tmp_path: Path, text: str) -> TokenKeys:
+    path = tmp_path / KEY_FILE
+    path.write_text(text)
+    return load_token_keys(path)
+
+
+def line(key_id: str = "0123abcd", created: str = "2026-12-22T10:00:00Z",
+         secret: str = SECRET) -> str:
+    return f"{key_id} {created} {secret}\n"
+
+
+@pytest.mark.parametrize("keys", [
+    (key("0000000b", T0 + DAY), key("0000000a", T0)),
+    (key("0000000b", T0), key("0000000a", T0)),  # the same second keeps its order
+])
+def test_round_trip(tmp_path: Path, keys: tuple[TokenKey, ...]) -> None:
+    text = render_token_keys(TokenKeys(keys))
+    assert text.startswith("#") and "secret" in text and "same file" in text
+    assert load(tmp_path, text) == TokenKeys(keys)
+
+
+def test_the_written_line_has_the_documented_form() -> None:
+    text = render_token_keys(TokenKeys((key("0123abcd", T0),)))
+    assert [ln for ln in text.splitlines() if not ln.startswith("#")] == [line().rstrip()]
+
+
+def test_the_newest_key_comes_first_whatever_the_order_of_the_lines(tmp_path: Path) -> None:
+    old = line("aaaa", "2026-01-01T00:00:00Z")
+    mid = line("bbbb", "2026-06-01T00:00:00Z")
+    new = line("cccc", "2026-12-01T00:00:00Z")
+    for text in (old + mid + new, new + old + mid, mid + new + old):
+        assert [k.id for k in load(tmp_path, text).keys] == ["cccc", "bbbb", "aaaa"]
+
+
+def test_of_equal_times_the_later_line_is_newer(tmp_path: Path) -> None:
+    assert [k.id for k in load(tmp_path, line("aaaa") + line("bbbb")).keys] == ["bbbb", "aaaa"]
+
+
+def test_comments_and_blank_lines_are_skipped(tmp_path: Path) -> None:
+    keys = load(tmp_path, "# c\n\n  # d\r\n" + line())
+    assert keys.problem == "" and keys.keys[0] == key("0123abcd", T0)
+
+
+@pytest.mark.parametrize("bad", [
+    f"0123abcd {SECRET}",
+    f"0123abcd 2026-12-22T10:00:00Z {SECRET} extra",
+    f"0123ABCD 2026-12-22T10:00:00Z {SECRET}",
+    f"{'a' * 17} 2026-12-22T10:00:00Z {SECRET}",
+    f"0123abcd 2026-13-22T10:00:00Z {SECRET}",
+    f"0123abcd 2026-12-22 {SECRET}",
+    f"0123abcd 2026-12-22T10:00:00Z {SECRET[:-2]}",
+    f"0123abcd 2026-12-22T10:00:00Z {SECRET[:-1]}g",
+    f"0123abcd 2026-12-22T10:00:00Z {SECRET} # trailing",
+])
+def test_one_malformed_line_makes_the_file_unusable(tmp_path: Path, bad: str) -> None:
+    keys = load(tmp_path, "# c\n" + line("ffff") + bad + "\n")
+    assert keys == TokenKeys((), "line 3 is malformed")
+    assert not keys
+
+
+def test_a_repeated_id(tmp_path: Path) -> None:
+    keys = load(tmp_path, line("aaaa") + line("aaaa", "2026-01-01T00:00:00Z"))
+    assert keys == TokenKeys((), "line 2 repeats a key id")
+
+
+def test_no_key(tmp_path: Path) -> None:
+    assert load(tmp_path, "# only a comment\n") == TokenKeys((), "it holds no key")
+
+
+def test_missing_and_unreadable_files(tmp_path: Path) -> None:
+    assert load_token_keys(tmp_path / KEY_FILE) == TokenKeys((), "missing")
+    assert load_token_keys(tmp_path) == TokenKeys((), "cannot be read (IsADirectoryError)")
+    (tmp_path / KEY_FILE).write_bytes(b"\xff\xfe\n")
+    assert load_token_keys(tmp_path / KEY_FILE) == TokenKeys(
+        (), "cannot be read (UnicodeDecodeError)")
+
+
+def test_rotation_keeps_keys_while_their_tokens_live() -> None:
+    keys = TokenKeys((key("0000000b", T0 + 10 * DAY), key("0000000a", T0)))
+    later = rotated(keys, T0 + 24 * DAY)
+    assert later.keys[1:] == keys.keys and later.keys[0].created == T0 + 24 * DAY
+    later = rotated(keys, T0 + 26 * DAY)
+    assert later.keys[1:] == keys.keys[:1]  # its successor is 16 days old
+
+
+def test_a_successor_exactly_at_the_limit_keeps_the_key() -> None:
+    keys = TokenKeys((key("0000000b", T0), key("0000000a", T0 - DAY)))
+    assert len(rotated(keys, T0 + KEEP_S).keys) == 3
+    assert len(rotated(keys, T0 + KEEP_S + 1).keys) == 2
+
+
+def test_a_new_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    ids = iter(["0000000a", "0000000b"])
+    monkeypatch.setattr("secrets.token_hex", lambda n: next(ids))
+    keys = rotated(TokenKeys((key("0000000a", T0),)), T0 + DAY)
+    assert keys.keys[0].id == "0000000b"  # never one the file holds already
+    assert len(keys.keys[0].secret) == 32 and keys.keys[0].secret != keys.keys[1].secret
+
+
+def test_a_clock_that_went_back_still_makes_the_new_key_the_newest(tmp_path: Path) -> None:
+    keys = rotated(TokenKeys((key("0000000a", T0),)), T0 - DAY)
+    assert load(tmp_path, render_token_keys(keys)).keys == keys.keys
+    assert keys.keys[1].id == "0000000a"
+
+
+def test_write_secret_is_private_and_keeps_no_backup(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / KEY_FILE
+    path.write_text("old")
+    path.chmod(0o666)
+    modes: list[int] = []
+    real = os.fsync
+
+    def fsync(fd: int) -> None:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            modes.append(stat.S_IMODE(os.fstat(fd).st_mode))
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    editor.write_secret(path, "new")
+    assert path.read_text() == "new" and modes == [0o640]
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert path.stat().st_gid == tmp_path.stat().st_gid
+    assert [p.name for p in tmp_path.iterdir()] == [KEY_FILE]

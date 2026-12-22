@@ -125,6 +125,13 @@ def write_text(path: Path, text: str) -> None:
     _write_atomic(path, text.encode("utf-8"), mode, like)
 
 
+def write_secret(path: Path, text: str) -> None:
+    """Atomically write a file that holds keys: mode 0640 and the group of its directory, also
+    when it existed with others, and no ``.bak``."""
+    ensure_dir(path.parent)
+    _write_atomic(path, text.encode("utf-8"), NEW_FILE_MODE)
+
+
 def set_value(path: Path, key: str, value: object) -> None:
     """Set the dotted ``key`` to ``value`` (already typed for TOML), creating the file."""
     doc, _ = _load(path)

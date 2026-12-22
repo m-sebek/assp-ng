@@ -406,6 +406,13 @@ def test_install_script_static_content() -> None:
     assert re.search(r'if \[ ! -e "\$target" \]', text)
 
 
+def test_install_script_creates_the_token_keys_also_on_an_update() -> None:
+    lines = INSTALL.read_text().splitlines()
+    step = lines.index('"$WRAPPER" token init')  # not indented: outside every "if"
+    assert step > lines.index('    echo "    kept the existing $ETC/default.toml"')
+    assert step > lines.index('    "$WRAPPER" config init')
+
+
 # --- documentation ---------------------------------------------------------------------
 
 def _doc_commands(path: Path) -> list[list[str]]:

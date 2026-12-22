@@ -5,7 +5,8 @@ from __future__ import annotations
 import argparse
 import sys
 
-from asspng.cli import config_cmd, dnsbl_cmd, droplist_cmd, lists_cmd, ops_cmd, postfix_cmd
+from asspng.cli import (config_cmd, dnsbl_cmd, droplist_cmd, lists_cmd, ops_cmd, postfix_cmd,
+                        token_cmd)
 from asspng.cli.config_cmd import DEFAULT_DIR, CliError, Deps
 
 
@@ -20,6 +21,7 @@ def build_parser() -> argparse.ArgumentParser:
     droplist_cmd.add_parser(sub)
     dnsbl_cmd.add_parser(sub)
     lists_cmd.add_parser(sub)
+    token_cmd.add_parser(sub)
     return parser
 
 

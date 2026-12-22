@@ -102,6 +102,8 @@ if [ ! -e "$ETC/default.toml" ]; then
 else
     echo "    kept the existing $ETC/default.toml"
 fi
+# The secret keys of the thread tokens; an existing file is kept (hosts installed earlier get one).
+"$WRAPPER" token init
 
 echo "==> Default regex files"
 install -d -m 0755 -o root -g root "$ETC/regex"
