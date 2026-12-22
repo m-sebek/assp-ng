@@ -624,6 +624,11 @@ If you forget the upgrade, mail still flows. The proxy then works with the snaps
 domains and lists that it wrote earlier, stores nothing new and sends a `schema-mismatch` alert (if
 `alerts.email` is set). Run the upgrade and restart the service to end this.
 
+**Several proxies on one database:** install the new version on all hosts first, run
+`assp-ng db upgrade` once, then restart the service on every host. Do not restart a proxy of the old
+version after the upgrade: it finds a schema that it does not know and works only with its domain
+snapshot, so it misses changes of the domains until you update it.
+
 ### The eight lists
 
 | You want to | List | Entries |
