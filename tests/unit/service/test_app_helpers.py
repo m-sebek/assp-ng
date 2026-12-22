@@ -41,6 +41,8 @@ from asspng.domains.index import DomainIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
 from asspng.lists.refresher import load_list_snapshot, save_list_snapshot
+from asspng.replies.keyfile import KEY_FILE, render_token_keys
+from asspng.replies.tokens import TokenKey, TokenKeys, Tokens
 from asspng.service import app_build
 from asspng.service.app_build import (
     LocalDomains,
@@ -50,6 +52,7 @@ from asspng.service.app_build import (
     build_services,
     host_port,
     journal_wanted,
+    open_tokens,
 )
 from asspng.service.app_tasks import (
     AlertingHealth,
@@ -309,6 +312,17 @@ def test_config_changes(etc_dir: Path) -> None:
     assert config_changes(new, new) == []
 
 
+def test_changed_token_keys_are_reported_without_a_detail(etc_dir: Path) -> None:
+    old = load_config(etc_dir)
+    keys = TokenKeys((TokenKey("0123abcd", 1_797_933_600, b"\x5e" * 32),))
+    new = dataclasses.replace(old, token_keys=keys)
+    # the same id and date: only the secret differs
+    other = dataclasses.replace(old, token_keys=TokenKeys((
+        dataclasses.replace(keys.keys[0], secret=b"\x5f" * 32),)))
+    assert config_changes(old, new) == config_changes(new, other) == [("token-keys changed", "")]
+    assert config_changes(new, new) == []
+
+
 def test_spool_change_needs_a_restart(etc_dir: Path) -> None:
     """C8: the spool directory is created (0700) and emptied only at start."""
     old = load_config(etc_dir)
@@ -382,14 +396,15 @@ def check_pool() -> Iterator[CheckPool]:
 
 def check_services(config: ConfigSnapshot, pool: CheckPool,
                    ptr: FakePtrResolver | None = None,
-                   spf_pool: CheckPool | None = None) -> CheckServices:
+                   spf_pool: CheckPool | None = None,
+                   tokens: Tokens | None = None) -> CheckServices:
     return build_services(config, dns=FakeDns(), pool=pool, spf_pool=spf_pool or pool,
                           dkim=cast(DkimPool, None), regex_pool=cast(RegexPool, None),
                           psl=PublicSuffixList.parse("com\n"),
                           domains=lambda: DomainIndex([]), alert=lambda event, message: None,
                           health=lambda event: None,
                           dnsbl_alerts=DnsblAlerts(lambda event, message: None, time.time),
-                          ptr=ptr or FakePtrResolver())
+                          ptr=ptr or FakePtrResolver(), tokens=tokens)
 
 
 def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: CheckPool) -> None:
@@ -414,6 +429,55 @@ def test_built_services_follow_the_configuration(etc_dir: Path, check_pool: Chec
     assert services.listener_addresses == {ipaddress.ip_address("192.0.2.25"),
                                            ipaddress.ip_address("2001:db8::25")}
     assert services.pool is check_pool
+
+
+def tokens_config(etc_dir: Path, tmp_path: Path) -> tuple[ConfigSnapshot, Path]:
+    """The configuration with its cache directory, and the grace record in it."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    config = load_config(etc_dir)
+    return (dataclasses.replace(config, system={**config.system, "paths.cache": str(cache)}),
+            cache / "tokens.json")
+
+
+def test_open_tokens(etc_dir: Path, tmp_path: Path, check_pool: CheckPool,
+                     caplog: pytest.LogCaptureFixture) -> None:
+    keys = TokenKeys((TokenKey("0123abcd", 1_797_933_600, b"\x5e" * 32),))
+    (etc_dir / KEY_FILE).write_text(render_token_keys(keys))
+    config, record = tokens_config(etc_dir, tmp_path)
+    tokens = open_tokens(config, 1_797_933_700.5)
+    assert tokens == Tokens(keys, 1_797_933_700.5)
+    assert open_tokens(config, 1_797_999_999.0) == tokens  # from the record
+    assert record.is_file() and caplog.records == []
+    assert check_services(config, check_pool).tokens == Tokens()
+    assert check_services(config, check_pool, tokens=tokens).tokens is tokens
+
+
+@pytest.mark.parametrize("content,problem", [
+    (None, "missing"), ("nonsense-secret\n", "line 1 is malformed")])
+def test_open_tokens_without_a_usable_key(
+        etc_dir: Path, tmp_path: Path, content: str | None, problem: str,
+        caplog: pytest.LogCaptureFixture) -> None:
+    if content is not None:
+        (etc_dir / KEY_FILE).write_text(content)
+    config, record = tokens_config(etc_dir, tmp_path)
+    record.write_text('{"since": 1, "keys": ["0123abcd"]}')
+    for _ in range(2):  # the second time there is no record to remove
+        caplog.clear()
+        assert open_tokens(config, 1_797_933_700.0) == Tokens()
+        assert not record.exists()
+        assert [(r.levelno, r.getMessage()) for r in caplog.records] == [(
+            logging.WARNING, f"no usable token keys ({problem}): outgoing mail gets no token and "
+                             "bounces are not judged")]
+
+
+def test_open_tokens_never_raises(etc_dir: Path, tmp_path: Path,
+                                  caplog: pytest.LogCaptureFixture) -> None:
+    config, record = tokens_config(etc_dir, tmp_path)
+    record.mkdir()  # cannot be unlinked
+    assert open_tokens(config, 1_797_933_700.0) == Tokens()
+    assert len(caplog.records) == 2
+    assert "cannot remove" in caplog.text and str(record) in caplog.text
 
 
 async def test_built_engine_scores_the_penalty_box(etc_dir: Path,

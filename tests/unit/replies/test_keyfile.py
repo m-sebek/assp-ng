@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import json
+import logging
 import os
 import stat
 from pathlib import Path
@@ -6,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from asspng.config import editor
-from asspng.replies.keyfile import (KEEP_S, KEY_FILE, load_token_keys, render_token_keys,
-                                    rotated)
+from asspng.replies.keyfile import (KEEP_S, KEY_FILE, first_enabled, load_token_keys,
+                                    render_token_keys, rotated)
 from asspng.replies.tokens import TokenKey, TokenKeys
 
 DAY = 86400
@@ -156,3 +158,79 @@ def test_write_secret_is_private_and_keeps_no_backup(
     assert stat.S_IMODE(path.stat().st_mode) == 0o640
     assert path.stat().st_gid == tmp_path.stat().st_gid
     assert [p.name for p in tmp_path.iterdir()] == [KEY_FILE]
+
+
+# --- the grace record ---------------------------------------------------------------------------
+
+
+def test_the_first_start_begins_the_grace_period(tmp_path: Path) -> None:
+    record = tmp_path / "tokens.json"
+    keys = TokenKeys((key("0000000a", T0),))
+    assert first_enabled(record, keys, T0 + 0.5) == T0 + 0.5
+    assert json.loads(record.read_text()) == {"since": T0 + 0.5, "keys": ["0000000a"]}
+    assert stat.S_IMODE(record.stat().st_mode) == 0o640
+    written = record.stat()
+    assert first_enabled(record, keys, T0 + 5 * DAY) == T0 + 0.5
+    assert record.stat().st_ino == written.st_ino  # nothing changed: not written again
+    assert [p.name for p in tmp_path.iterdir()] == ["tokens.json"]
+
+
+def test_rotation_keeps_the_date(tmp_path: Path) -> None:
+    record = tmp_path / "tokens.json"
+    keys = TokenKeys((key("0000000a", T0),))
+    first_enabled(record, keys, T0)
+    for day in (20, 40, 60):  # the third rotation leaves no key of the first record
+        keys = rotated(keys, T0 + day * DAY)
+        assert first_enabled(record, keys, T0 + day * DAY) == T0
+        assert json.loads(record.read_text()) == {"since": T0, "keys": [k.id for k in keys.keys]}
+    assert "0000000a" not in record.read_text()
+
+
+def test_replaced_keys_start_a_new_grace_period(tmp_path: Path) -> None:
+    record = tmp_path / "tokens.json"
+    first_enabled(record, TokenKeys((key("0000000a", T0),)), T0)
+    keys = TokenKeys((key("0000000b", T0 + 9 * DAY),))
+    assert first_enabled(record, keys, T0 + 9 * DAY) == T0 + 9 * DAY
+    assert json.loads(record.read_text()) == {"since": T0 + 9 * DAY, "keys": ["0000000b"]}
+
+
+@pytest.mark.parametrize("text", [
+    "", "not json", "\xff", "[" * 100_000, "null", "[]", "{}",
+    '{"since": 1}', '{"keys": ["0000000a"]}',
+    '{"since": "1", "keys": ["0000000a"]}', '{"since": true, "keys": ["0000000a"]}',
+    '{"since": null, "keys": ["0000000a"]}', '{"since": NaN, "keys": ["0000000a"]}',
+    '{"since": -Infinity, "keys": ["0000000a"]}', '{"since": Infinity, "keys": ["0000000a"]}',
+    f'{{"since": -1{"0" * 400}, "keys": ["0000000a"]}}',
+    '{"since": 1, "keys": "0000000a"}', '{"since": 1, "keys": ["0000000a", 7]}',
+    '{"since": 1, "keys": [["0000000a"]]}', '{"since": 1, "keys": []}',
+    f'{{"since": {T0 + 1}, "keys": ["0000000a"]}}',  # the future
+])
+def test_a_damaged_record_starts_a_new_grace_period(tmp_path: Path, text: str) -> None:
+    record = tmp_path / "tokens.json"
+    record.write_text(text, encoding="latin-1")
+    assert first_enabled(record, TokenKeys((key("0000000a", T0),)), T0) == T0
+    assert json.loads(record.read_text()) == {"since": T0, "keys": ["0000000a"]}
+
+
+def test_an_unwritable_record_is_no_error(tmp_path: Path,
+                                          caplog: pytest.LogCaptureFixture) -> None:
+    record = tmp_path / "missing" / "tokens.json"
+    assert first_enabled(record, TokenKeys((key("0000000a", T0),)), T0) == T0
+    [entry] = caplog.records
+    assert entry.levelno == logging.WARNING and "FileNotFoundError" in entry.getMessage()
+
+
+def test_a_date_survives_when_the_new_ids_cannot_be_written(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    record = tmp_path / "tokens.json"
+    keys = TokenKeys((key("0000000a", T0),))
+    first_enabled(record, keys, T0)
+    before = record.read_bytes()
+
+    def full(fd: int) -> None:
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(os, "fsync", full)
+    assert first_enabled(record, rotated(keys, T0 + DAY), T0 + DAY) == T0
+    assert record.read_bytes() == before and len(caplog.records) == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["tokens.json"]

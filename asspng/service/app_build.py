@@ -43,6 +43,8 @@ from asspng.net.lookup import Dns
 from asspng.proxy.backend import Backend, SmtpBackend
 from asspng.proxy.buffer import purge_spool
 from asspng.proxy.session_util import config_int, config_seconds, config_text
+from asspng.replies.keyfile import first_enabled
+from asspng.replies.tokens import Tokens
 from asspng.service.alerts import Alerter
 from asspng.service.app_tasks import Alerts
 from asspng.state.controller import StateController, StateMode
@@ -53,6 +55,7 @@ _log = logging.getLogger("asspng.service")
 
 SNAPSHOT_FILE = "local-domains.json"
 LIST_SNAPSHOT_FILE = "lists.json"
+TOKEN_RECORD_FILE = "tokens.json"
 
 
 @dataclass(frozen=True)
@@ -100,10 +103,11 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                    dnsbl_alerts: DnsblAlerts,
                    ptr: PtrResolver,
                    droplist: DropList | None = None,
-                   lists: Lists | None = None) -> CheckServices:
+                   lists: Lists | None = None,
+                   tokens: Tokens | None = None) -> CheckServices:
     """The check services of ``config`` around the application's DNS resolver, check pool,
     SPF pool, DKIM and regex worker pools, public suffix list, PTR resolver and lists (they
-    live as long as the application)."""
+    live as long as the application). ``tokens`` come from ``open_tokens``."""
     return CheckServices(dns=dns, pool=pool, spf_pool=spf_pool, dkim=dkim,
                          regex_pool=regex_pool, psl=psl,
                          domains=domains,
@@ -111,7 +115,24 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                          listener_addresses=listener_addresses(config.listeners),
                          alert=alert, health=health, regex=config.regex,
                          droplist=droplist or DropList.empty(), dnsbl_alerts=dnsbl_alerts,
-                         ptr=ptr, lists=lists or Lists())
+                         ptr=ptr, lists=lists or Lists(), tokens=tokens or Tokens())
+
+
+def open_tokens(config: ConfigSnapshot, now: float) -> Tokens:
+    """The token keys of ``config`` and the time tokens were first enabled, which a record in the
+    cache directory keeps. Without a usable key the record goes: mail leaves without a token, so
+    the next key starts a new grace period. Reads and writes files; never raises."""
+    record = Path(config_text(config, "paths.cache")) / TOKEN_RECORD_FILE
+    keys = config.token_keys
+    if keys:
+        return Tokens(keys, first_enabled(record, keys, now))
+    _log.warning("no usable token keys (%s): outgoing mail gets no token and bounces are not "
+                 "judged", keys.problem)
+    try:
+        record.unlink(missing_ok=True)
+    except OSError as exc:
+        _log.warning("cannot remove %s: %s", record, type(exc).__name__)
+    return Tokens()
 
 
 def build_state(config: ConfigSnapshot, clock: Callable[[], float],

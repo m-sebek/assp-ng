@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 
 from asspng.checks.regexfile import RegexLibrary
 from asspng.net.ipnet import NetworkSet
+from asspng.replies.tokens import TokenKeys
 
 
 class ListenerKind(Enum):
@@ -59,6 +60,7 @@ class ConfigSnapshot:
     etc_dir: Path
     regex: RegexLibrary
     regex_errors: tuple[str, ...] = ()
+    token_keys: TokenKeys = field(default=TokenKeys(), repr=False)
 
     def get(self, key: str) -> object:
         """Return a SYSTEM value; raises KeyError for any other key."""

@@ -9,6 +9,8 @@ from asspng.config.model import ListenerKind
 from asspng.config.registry import Level, Registry, Setting
 from asspng.config.settings import REGISTRY
 from asspng.net.ipnet import parse_ip
+from asspng.replies.keyfile import KEY_FILE, render_token_keys
+from asspng.replies.tokens import TokenKey, TokenKeys
 from tests.conftest import MINIMAL_SYSTEM_TOML
 
 CERT = """
@@ -474,3 +476,22 @@ def test_zone_settings_are_validated(etc_dir: Path, key: str, bad: str) -> None:
         f"{key} = {bad}\n" + (etc_dir / "assp-ng.toml").read_text())
     (err,) = errors_of(etc_dir)
     assert key in err and "a.example" in err
+
+
+def test_token_keys(etc_dir: Path) -> None:
+    keys = TokenKeys((TokenKey("0123abcd", 1_797_933_600, b"\x5e" * 32),))
+    (etc_dir / KEY_FILE).write_text(render_token_keys(keys))
+    snap = load_config(etc_dir)
+    assert snap.token_keys == keys
+    for text in (repr(snap), str(snap), f"{snap}"):
+        assert "token_keys=" not in text and "0123abcd" not in text
+        assert "5e5e" not in text and "^^^" not in text
+
+
+def test_a_problem_with_the_token_keys_is_no_configuration_error(etc_dir: Path) -> None:
+    assert load_config(etc_dir).token_keys == TokenKeys((), "missing")
+    (etc_dir / KEY_FILE).write_text("nonsense\n")
+    assert load_config(etc_dir).token_keys == TokenKeys((), "line 1 is malformed")
+    (etc_dir / KEY_FILE).unlink()
+    (etc_dir / KEY_FILE).mkdir()
+    assert load_config(etc_dir).token_keys.problem == "cannot be read (IsADirectoryError)"

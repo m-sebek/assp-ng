@@ -1,17 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The file with the secret token keys and its rotation.
+"""The file with the secret token keys and its rotation, and the record of when tokens were
+first enabled.
 
 One key per line, ``<id> <created> <secret>``; ``#`` starts a comment line. No text of the
 file ever appears in a message of this module.
 """
 from __future__ import annotations
 
+import json
+import logging
 import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
 
+from asspng.domains.index import write_snapshot
 from asspng.replies.tokens import VALID_DAYS, TokenKey, TokenKeys
+
+_log = logging.getLogger(__name__)
 
 KEY_FILE = "token-keys"
 KEEP_S = (VALID_DAYS + 1) * 86400  # the validity of a token and one day of margin
@@ -98,3 +104,35 @@ def rotated(keys: TokenKeys, now: int) -> TokenKeys:
     # Even then no older key may stay the signing one.
     created = max(now, old[0].created) if old else now
     return TokenKeys((TokenKey(key_id, created, secrets.token_bytes(_SECRET_BYTES)), *kept))
+
+
+def first_enabled(path: Path, keys: TokenKeys, now: float) -> float:
+    """When tokens were first enabled, as the record at ``path`` says: the start of the grace
+    period. It is ``now`` when no key of the record is left, because all tokens under way are
+    worthless then, and without a usable record. The record is kept up to date. Never raises."""
+    ids = [key.id for key in keys.keys]
+    since, known = _read_record(path, now)
+    if known == ids:
+        return since
+    if set(known).isdisjoint(ids):
+        since = now
+    try:
+        write_snapshot(path, lambda file: json.dump({"since": since, "keys": ids}, file))
+    except OSError as exc:
+        _log.warning("cannot write %s (%s): a restart may start the grace period of the thread "
+                     "tokens anew", path, type(exc).__name__)
+    return since
+
+
+def _read_record(path: Path, now: float) -> tuple[float, list[str]]:
+    """The time and the key ids of the record; ``now`` and no id when it is unusable."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return now, []
+    match data:
+        case {"since": int() | float() as since, "keys": list(ids)} if (
+                not isinstance(since, bool) and 0 <= since <= now
+                and all(isinstance(key_id, str) for key_id in ids)):
+            return float(since), ids
+    return now, []

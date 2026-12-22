@@ -16,6 +16,7 @@ from typing import Any, TypeVar
 from asspng.config.model import ConfigSnapshot
 from asspng.config.settings import REGISTRY
 from asspng.log.debug import DebugRule, DebugRules, RuleKind
+from asspng.replies.keyfile import KEY_FILE
 from asspng.service.alerts import Alerter
 from asspng.service.control import Handler
 from asspng.service.health import HealthState
@@ -287,4 +288,6 @@ def config_changes(old: ConfigSnapshot, new: ConfigSnapshot) -> list[tuple[str, 
     changes += _layer_changes(old.default_layer, new.default_layer, etc / "default.toml")
     changes += _layers(old.domain_layers, new.domain_layers, etc / "domain.d")
     changes += _layers(old.user_layers, new.user_layers, etc / "user.d")
+    if old.token_keys != new.token_keys:
+        changes.append((f"{KEY_FILE} changed", ""))
     return changes

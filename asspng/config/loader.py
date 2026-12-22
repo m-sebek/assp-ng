@@ -32,6 +32,7 @@ from asspng.config.model import (
 from asspng.config.registry import Level, Registry
 from asspng.config.settings import REGISTRY
 from asspng.net.ipnet import NetworkSet, load_network_file
+from asspng.replies.keyfile import KEY_FILE, load_token_keys
 from asspng.smtp.address import AddressError, normalize_domain, parse_path
 
 
@@ -519,4 +520,6 @@ def load_config(etc_dir: Path, registry: Registry = REGISTRY) -> ConfigSnapshot:
         etc_dir=etc_dir,
         regex=regex_library,
         regex_errors=tuple(regex_errors),
+        # a problem with the file is no configuration error: the service warns
+        token_keys=load_token_keys(etc_dir / KEY_FILE),
     )

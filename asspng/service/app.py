@@ -50,6 +50,7 @@ from asspng.proxy.connections import ConnectionTracker
 from asspng.proxy.listener import ListenerManager
 from asspng.proxy.session import Session, SessionDeps
 from asspng.proxy.session_util import config_int, config_seconds, config_text
+from asspng.replies.tokens import Tokens
 from asspng.service.app_build import (
     LocalDomains,
     ProxyLists,
@@ -62,6 +63,7 @@ from asspng.service.app_build import (
     build_state,
     host_port,
     journal_wanted,
+    open_tokens,
     prepare_directories,
     smtp_backend,
 )
@@ -141,6 +143,7 @@ class Application:
     _schema: SchemaGate
     _domains: LocalDomains
     _lists: ProxyLists
+    _tokens: Tokens
     _tls: CertificateStore
     _debug_rules: DebugRules
     _debug_log: DebugLog
@@ -256,6 +259,11 @@ class Application:
                 self._reload_failed([f"unexpected {type(exc).__name__}"])
                 return False
             self._runtime = runtime
+            # Only now: a refused configuration must not change the record of the grace period.
+            # Until then the running keys sign. No await may come between building the services
+            # and the switch: the drop list could change meanwhile.
+            self._tokens = await asyncio.to_thread(open_tokens, new, self._clock())
+            runtime.services.tokens = self._tokens
             # ruling R39b: the regex workers compile changed rule files now, not at a job
             try:
                 await asyncio.to_thread(self._regex.prime, new.regex)
@@ -315,6 +323,7 @@ class Application:
         prepare_directories(config)
         self._build_state(config)
         self._build_check_support(config)
+        self._tokens = await asyncio.to_thread(open_tokens, config, self._clock())
         self._runtime = build_runtime(config, self._state, self._clock, self._on_check_error,
                                       self._check_services(config), self._on_check_timeout)
         await self._start_domains(config)
@@ -411,7 +420,7 @@ class Application:
                               domains=self._domain_index, alert=self._alerts.send,
                               health=self._health.record, droplist=self._droplist,
                               dnsbl_alerts=self._dnsbl_alerts, ptr=self._resolver,
-                              lists=self._lists.lists)
+                              lists=self._lists.lists, tokens=self._tokens)
 
     def _domain_index(self) -> DomainIndex:
         """The current local domains; the checks run only once they were loaded."""
