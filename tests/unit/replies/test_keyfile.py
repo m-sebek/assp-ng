@@ -10,7 +10,7 @@ import pytest
 from asspng.config import editor
 from asspng.replies.keyfile import (KEEP_S, KEY_FILE, first_enabled, load_token_keys,
                                     render_token_keys, rotated)
-from asspng.replies.tokens import TokenKey, TokenKeys
+from asspng.replies.tokens import TokenKey, TokenKeys, Tokens
 
 DAY = 86400
 T0 = 1_797_933_600  # 2026-12-22T10:00:00Z
@@ -192,6 +192,49 @@ def test_replaced_keys_start_a_new_grace_period(tmp_path: Path) -> None:
     keys = TokenKeys((key("0000000b", T0 + 9 * DAY),))
     assert first_enabled(record, keys, T0 + 9 * DAY) == T0 + 9 * DAY
     assert json.loads(record.read_text()) == {"since": T0 + 9 * DAY, "keys": ["0000000b"]}
+
+
+A, B, C = key("0000000a", T0), key("0000000b", T0 + DAY), key("0000000c", T0 + 2 * DAY)
+
+
+@pytest.mark.parametrize("keys", [
+    (C, A),  # the file of another proxy was copied over
+    (A,),  # an old backup was restored
+])
+def test_without_the_key_that_signed_a_new_grace_period_starts(
+        tmp_path: Path, keys: tuple[TokenKey, ...]) -> None:
+    """What B signed a minute ago can no longer be verified, although A is still there."""
+    record = tmp_path / "tokens.json"
+    first_enabled(record, TokenKeys((A,)), T0)
+    assert first_enabled(record, TokenKeys((B, A)), T0 + DAY) == T0  # a normal rotation
+    now = T0 + 3 * DAY
+    running = Tokens(TokenKeys((B, A)), T0)
+    assert first_enabled(record, TokenKeys(keys), now, running) == now
+    assert json.loads(record.read_text()) == {"since": now, "keys": [k.id for k in keys]}
+
+
+def test_several_rotations_between_two_reloads_keep_the_date(tmp_path: Path) -> None:
+    record = tmp_path / "tokens.json"
+    first_enabled(record, TokenKeys((A,)), T0)
+    assert first_enabled(record, TokenKeys((C, B, A)), T0 + 3 * DAY) == T0
+
+
+@pytest.mark.parametrize("keys,since,expected", [
+    ((B, A), T0, T0),
+    ((C, B), T0, T0),  # rotated
+    ((C, A), T0, T0 + 9 * DAY),  # the key that signed is gone
+    ((B, A), T0 + 10 * DAY, T0 + 9 * DAY),  # the clock was ahead
+])
+def test_the_running_date_replaces_a_missing_record(
+        tmp_path: Path, keys: tuple[TokenKey, ...], since: int, expected: int) -> None:
+    record = tmp_path / "tokens.json"
+    running = Tokens(TokenKeys((B, A)), since)
+    assert first_enabled(record, TokenKeys(keys), T0 + 9 * DAY, running) == expected
+    assert json.loads(record.read_text()) == {"since": expected, "keys": [k.id for k in keys]}
+
+
+def test_without_running_keys_there_is_no_running_date(tmp_path: Path) -> None:
+    assert first_enabled(tmp_path / "tokens.json", TokenKeys((A,)), T0, Tokens()) == T0
 
 
 @pytest.mark.parametrize("text", [

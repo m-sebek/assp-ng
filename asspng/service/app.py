@@ -262,7 +262,8 @@ class Application:
             # Only now: a refused configuration must not change the record of the grace period.
             # Until then the running keys sign. No await may come between building the services
             # and the switch: the drop list could change meanwhile.
-            self._tokens = await asyncio.to_thread(open_tokens, new, self._clock())
+            self._tokens = await asyncio.to_thread(open_tokens, new, self._clock(),
+                                                   self._tokens)
             runtime.services.tokens = self._tokens
             # ruling R39b: the regex workers compile changed rule files now, not at a job
             try:

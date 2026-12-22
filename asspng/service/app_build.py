@@ -118,14 +118,15 @@ def build_services(config: ConfigSnapshot, *, dns: Dns, pool: CheckPool,
                          ptr=ptr, lists=lists or Lists(), tokens=tokens or Tokens())
 
 
-def open_tokens(config: ConfigSnapshot, now: float) -> Tokens:
+def open_tokens(config: ConfigSnapshot, now: float, running: Tokens = Tokens()) -> Tokens:
     """The token keys of ``config`` and the time tokens were first enabled, which a record in the
-    cache directory keeps. Without a usable key the record goes: mail leaves without a token, so
-    the next key starts a new grace period. Reads and writes files; never raises."""
+    cache directory keeps; a reload passes the ``running`` tokens, for when there is no record.
+    Without a usable key the record goes: mail leaves without a token, so the next key starts a
+    new grace period. Reads and writes files; never raises."""
     record = Path(config_text(config, "paths.cache")) / TOKEN_RECORD_FILE
     keys = config.token_keys
     if keys:
-        return Tokens(keys, first_enabled(record, keys, now))
+        return Tokens(keys, first_enabled(record, keys, now, running))
     _log.warning("no usable token keys (%s): outgoing mail gets no token and bounces are not "
                  "judged", keys.problem)
     try:

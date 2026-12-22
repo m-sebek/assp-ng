@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from asspng.domains.index import write_snapshot
-from asspng.replies.tokens import VALID_DAYS, TokenKey, TokenKeys
+from asspng.replies.tokens import VALID_DAYS, TokenKey, TokenKeys, Tokens
 
 _log = logging.getLogger(__name__)
 
@@ -101,21 +101,29 @@ def rotated(keys: TokenKeys, now: int) -> TokenKeys:
     key_id = secrets.token_hex(_ID_BYTES)
     while key_id in taken:
         key_id = secrets.token_hex(_ID_BYTES)
-    # Even then no older key may stay the signing one.
+    # When the clock went back, the new key gets the date of the newest one: with its own it
+    # would sort behind that key, which would go on signing.
     created = max(now, old[0].created) if old else now
     return TokenKeys((TokenKey(key_id, created, secrets.token_bytes(_SECRET_BYTES)), *kept))
 
 
-def first_enabled(path: Path, keys: TokenKeys, now: float) -> float:
-    """When tokens were first enabled, as the record at ``path`` says: the start of the grace
-    period. It is ``now`` when no key of the record is left, because all tokens under way are
-    worthless then, and without a usable record. The record is kept up to date. Never raises."""
+def first_enabled(path: Path, keys: TokenKeys, now: float, running: Tokens = Tokens()) -> float:
+    """When tokens were first enabled: the start of the grace period.
+
+    The record at ``path`` says it, or else ``running``, the tokens before a reload: the record
+    may be impossible to write. Either counts only while the key that signed last, its first one,
+    is still in ``keys``; without it the tokens under way are worthless, and the grace period
+    starts ``now``. The record is kept up to date. Never raises.
+    """
     ids = [key.id for key in keys.keys]
-    since, known = _read_record(path, now)
+    recorded, known = _read_record(path, now)
     if known == ids:
-        return since
-    if set(known).isdisjoint(ids):
-        since = now
+        return recorded
+    since = now
+    if known and known[0] in ids:
+        since = recorded
+    elif running.keys and running.keys.keys[0].id in ids:
+        since = min(running.since, now)  # not in the future, as for the record
     try:
         write_snapshot(path, lambda file: json.dump({"since": since, "keys": ids}, file))
     except OSError as exc:

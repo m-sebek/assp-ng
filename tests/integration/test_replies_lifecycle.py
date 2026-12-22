@@ -71,6 +71,19 @@ async def test_a_rotated_key_signs_after_sighup_and_the_old_one_verifies(env: En
     assert old.secret.hex() not in log and new.secret.hex() not in log
 
 
+async def test_a_reload_without_a_usable_record_keeps_the_date(env: Env) -> None:
+    await token(env, "init")
+    app = await env.start()
+    before = tokens_of(app)
+    record = env.cache / "tokens.json"
+    record.unlink()
+    record.mkdir()  # neither read nor replaced
+    assert await app.reload() is True
+    assert tokens_of(app) == before
+    await env.stop()
+    assert "cannot write" in env.log_text("assp-ng.log")
+
+
 async def test_without_the_file_the_proxy_keeps_serving(env: Env) -> None:
     await token(env, "init")
     app = await env.start()

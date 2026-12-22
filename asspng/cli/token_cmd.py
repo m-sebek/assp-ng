@@ -52,8 +52,8 @@ def cmd_rotate(args: argparse.Namespace, deps: Deps) -> int:
     removed = [key.id for key in keys.keys if key.id not in kept]
     print(f"added key {added}, dropped {len(removed)} old key{'' if len(removed) == 1 else 's'}")
     if args.no_reload:
-        print(f"Copy {path} to every other proxy that shares this mail, then reload each of "
-              f"them: systemctl reload {SERVICE}")
+        print(f"Copy {path} to every other proxy that shares this mail, then reload all of them, "
+              f"this one too: systemctl reload {SERVICE}")
     else:
         print(f"Copy {path} to every other proxy that shares this mail and reload it there.")
     audit_change(deps, snap, "token.rotate", KEY_FILE, {"added": added, "removed": removed})

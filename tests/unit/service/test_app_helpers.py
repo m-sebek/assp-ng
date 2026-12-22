@@ -471,6 +471,22 @@ def test_open_tokens_without_a_usable_key(
                              "bounces are not judged")]
 
 
+def test_reloads_end_the_grace_period_also_without_a_record(
+        etc_dir: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    """The cache directory cannot be written: the running process knows the date."""
+    start = 1_797_933_600.0
+    (etc_dir / KEY_FILE).write_text(render_token_keys(
+        TokenKeys((TokenKey("0123abcd", int(start), b"\x5e" * 32),))))
+    config, record = tokens_config(etc_dir, tmp_path)
+    record.parent.rmdir()
+    tokens = open_tokens(config, start)
+    for day in (0, 10, 20):
+        tokens = open_tokens(config, start + day * 86400, tokens)
+        assert tokens.since == start
+    assert not tokens.in_grace(start + 20 * 86400)
+    assert len(caplog.records) == 4 and "cannot write" in caplog.text
+
+
 def test_open_tokens_never_raises(etc_dir: Path, tmp_path: Path,
                                   caplog: pytest.LogCaptureFixture) -> None:
     config, record = tokens_config(etc_dir, tmp_path)

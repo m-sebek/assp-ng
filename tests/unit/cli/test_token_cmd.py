@@ -125,8 +125,8 @@ def test_rotate_without_a_reload(etc_dir: Path, run: Callable[..., int], fakes: 
     added = load_token_keys(path).keys[0].id
     assert capsys.readouterr().out.splitlines() == [
         f"added key {added}, dropped 0 old keys",
-        f"Copy {path} to every other proxy that shares this mail, then reload each of them: "
-        "systemctl reload assp-ng-proxy"]
+        f"Copy {path} to every other proxy that shares this mail, then reload all of them, "
+        "this one too: systemctl reload assp-ng-proxy"]
     assert [audit["action"] for audit in fakes.audits] == ["token.rotate"]
 
 
