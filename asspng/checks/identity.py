@@ -40,8 +40,8 @@ _BATV = re.compile(r"prvs=[^=]+=(.+)", re.IGNORECASE | re.ASCII | re.DOTALL)
 # <hash>=<host>= and a second such separator in front of the first forwarder's <hash>
 _SRS = re.compile(r"srs(?:0|1[=+-][^=]+=[^=]+=)[=+-][^=]+=[^=]+=([^=]+)=(.+)",
                   re.IGNORECASE | re.ASCII | re.DOTALL)
-# The start of an SRS address, decodable or not, also in a quoted local part
-_FORWARDED = re.compile(r'"?srs[01][=+-]', re.IGNORECASE | re.ASCII)
+# The start of an SRS address, decodable or not
+_FORWARDED = re.compile(r'srs[01][=+-]', re.IGNORECASE | re.ASCII)
 _MAILTO = re.compile(r"<[ \t]*mailto:([^<>]*)>", re.IGNORECASE)
 # The plain forms of a From: value with one address: "name <address>", where the name may
 # hold quoted strings and comments, "address (comment)", and "address <address>", where both
@@ -51,7 +51,8 @@ _COMMENT = r"\([^()\\]*+\)"
 _AUTHOR = re.compile(rf"""(?:"(?:[^"\\]|\\.)*+"|{_COMMENT}|[^"()<>@\\])*+<{_ADDRESS}>"""
                      rf"|{_ADDRESS}(?:{_COMMENT})?|{_ADDRESS}<{_ADDRESS}>")
 # The fields that a message has once (ruling P27); From: has a rule of its own
-_SINGLE_FIELDS = ("Subject", "Reply-To", "To", "Cc", "Date", "Sender", "Content-Type")
+_SINGLE_FIELDS = ("Subject", "Reply-To", "To", "Cc", "Date", "Sender", "Content-Type",
+                  "Content-Transfer-Encoding")
 # The only non-ASCII letters whose lower case is or begins with an ASCII one
 _ASCII_LOOKALIKE = re.compile("[\u0130\u212a]")
 
@@ -140,8 +141,10 @@ def envelope_entry(index: ListIndex, envelope: str, raw_envelope: str, mailbox: 
 def is_forwarded(raw_envelope: str) -> bool:
     """Whether the address as sent is an SRS address, so that SPF speaks for a forwarder and
     not for the sender (ruling P26). The sender chooses what stands in it: it may be one that
-    we cannot decode, or that decodes to somebody else."""
-    return _FORWARDED.match(_without_batv(raw_envelope)) is not None
+    we cannot decode, or that decodes to somebody else. In a quoted local part he can also put
+    a backslash before any character."""
+    text = raw_envelope.replace("\\", "").removeprefix('"')
+    return _FORWARDED.match(_without_batv(text)) is not None
 
 
 def owns_list(envelope: str, list_address: str) -> bool:

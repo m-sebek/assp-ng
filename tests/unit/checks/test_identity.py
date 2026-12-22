@@ -261,7 +261,7 @@ def test_only_two_letters_become_ascii_in_lower_case() -> None:
 
 
 @pytest.mark.parametrize("name", ["Subject", "Reply-To", "To", "Cc", "Date", "Sender",
-                                  "Content-Type"])
+                                  "Content-Type", "Content-Transfer-Encoding"])
 def test_a_doubled_field_leaves_no_author(mail: MakeMail, name: str) -> None:
     """Ruling P27. The attacker puts a field of his own on top of a genuine message: the
     signature covers the lower one, mail programs show the upper one."""
@@ -525,7 +525,10 @@ async def test_spf_of_another_sender_proves_no_author(
     "SRS0=h=t=a_b.evil.example=x@p.sk", "SRS0=h=t=[192.0.2.1]=x@p.sk",
     "SRS1=hh=evil.example==garbage@p.sk", "SRS0=h=t=p.sk=partner@p.sk", "srs0+x@p.sk",
     "Srs1-x@p.sk", "prvs=1234abcdef=SRS0=h=t=a_b.evil.example=x@p.sk",
-    "prvs=1234abcdef=SRS0=h=t=p.sk=partner@p.sk", '"SRS0=h=t=evil.example=x y"@p.sk',
+    "prvs=1234abcdef=SRS0=h=t=p.sk=partner@p.sk",
+    '"prvs=12=SRS0=h=t=partner.sk=jan"@p.sk', '"prvs=12=SRS0=h=t=partner.sk=jan novak"@p.sk',
+    r'"prvs=12=\SRS0=h=t=partner.sk=jan novak"@p.sk', r'"\srs0=h=t=partner.sk=x y"@p.sk',
+    '"SRS0=h=t=evil.example=x y"@p.sk',
 ])
 async def test_an_srs_address_proves_nothing_even_undecoded(
         mail: MakeMail, sender: str, policy: str | None) -> None:
