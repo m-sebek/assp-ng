@@ -224,6 +224,7 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `whitelist.auto_days` | int | `365` | recipient | Lifetime in days of an automatic whitelist entry, counted from the last message sent to that address. Read for the local envelope sender. Allowed: 1 to 36500. |
 | `whitelist.auto_trusted` | bool | `false` | recipient | Also feed the automatic whitelist from mail sent by a trusted network without a login. Read for the local envelope sender. |
 | `whitelist.auto_max_recipients` | int | `50` | recipient | A message with more recipients than this adds nothing to the automatic whitelist. Read for the local envelope sender. Allowed: at least 1. |
+| `replies.days` | int | `90` | system | How many days sent messages are remembered, to recognise replies, bounces and automatic replies. Allowed: 1 to 3650. |
 | `regex.max_score` | int | `70` | system | Largest score that each regular-expression check (regex_black, regex_bomb, regex_header) can add to a message; each check is capped on its own. |
 | `regex.max_hits` | int | `3` | system | Number of matching rules after which the search of one rule file stops; each rule file of a regular-expression check counts on its own. Allowed: at least 1. |
 | `regex.max_body_bytes` | int | `65536` | system | Number of bytes of the message body that the regular-expression rules look at. Allowed: at least 1024. |

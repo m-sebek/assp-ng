@@ -263,6 +263,7 @@ PINNED: list[tuple[str, object, Level]] = [
     ("whitelist.auto_days", 365, R),
     ("whitelist.auto_trusted", False, R),
     ("whitelist.auto_max_recipients", 50, R),
+    ("replies.days", 90, S),
     ("regex.max_score", 70, S),
     ("regex.max_hits", 3, S),
     ("regex.max_body_bytes", 65536, S),
@@ -337,3 +338,11 @@ def test_days_of_the_lists_have_a_maximum(key: str) -> None:
     assert REGISTRY.coerce(key, 36500) == 36500
     with pytest.raises(ConfigError, match="above the maximum 36500"):
         REGISTRY.coerce(key, 36501)
+
+
+def test_sent_messages_are_remembered_for_at_most_ten_years() -> None:
+    assert [REGISTRY.coerce("replies.days", days) for days in (1, 3650)] == [1, 3650]
+    with pytest.raises(ConfigError, match="below the minimum 1"):
+        REGISTRY.coerce("replies.days", 0)
+    with pytest.raises(ConfigError, match="above the maximum 3650"):
+        REGISTRY.coerce("replies.days", 3651)

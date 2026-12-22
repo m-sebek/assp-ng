@@ -5,7 +5,7 @@ import asyncio
 import contextlib
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, TypeVar
 
 import redis.asyncio
@@ -124,11 +124,12 @@ class RedisStore(StateStore):
                 raise StateTypeError(f"redis {op} failed: wrong type") from exc
             raise StateError(f"redis {op} failed: {type(exc).__name__}") from exc
 
-    async def _transaction(self, op: str, *commands: tuple[str, tuple[Any, ...]],
-                           ) -> list[Any]:
-        """Run ``commands`` (method name, args) in one MULTI/EXEC and return all results."""
+    async def _pipeline(self, op: str, *commands: tuple[str, tuple[Any, ...]],
+                        transaction: bool = True) -> list[Any]:
+        """Run ``commands`` (method name, args) in one round trip, by default as one
+        MULTI/EXEC, and return all results."""
         async def call() -> list[Any]:
-            async with self._redis.pipeline(transaction=True) as pipe:
+            async with self._redis.pipeline(transaction=transaction) as pipe:
                 for name, args in commands:
                     getattr(pipe, name)(*args)
                 # raise_on_error=True would replace the reply text (WRONGTYPE) with a summary
@@ -142,7 +143,7 @@ class RedisStore(StateStore):
 
     async def incr_window(self, key: str, window_s: int) -> int:
         k = self._prefix + key
-        results = await self._transaction(
+        results = await self._pipeline(
             "incr_window", ("set", (k, 0, window_s, None, True)), ("incr", (k,)))
         return int(results[1])
 
@@ -162,6 +163,13 @@ class RedisStore(StateStore):
             "get_hash", lambda: self._redis.hgetall(self._prefix + key))
         return value
 
+    async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        if not keys:
+            return [], True
+        commands = [("hgetall", (self._prefix + key,)) for key in keys]
+        hashes = await self._pipeline("find_hashes", *commands, transaction=False)
+        return hashes, True
+
     async def set_hash(self, key: str, values: Mapping[str, str], ttl_s: int | None) -> None:
         k = self._prefix + key
         commands: list[tuple[str, tuple[Any, ...]]] = [("delete", (k,))]
@@ -169,7 +177,7 @@ class RedisStore(StateStore):
             commands.append(("hset", (k, None, None, dict(values))))
             if ttl_s is not None:
                 commands.append(("expire", (k, ttl_s)))
-        await self._transaction("set_hash", *commands)
+        await self._pipeline("set_hash", *commands)
 
     async def update_hash(self, key: str, *, add: Mapping[str, int], values: Mapping[str, str],
                           defaults: Mapping[str, str], ttl_s: int | None) -> dict[str, int]:

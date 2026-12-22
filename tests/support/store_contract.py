@@ -201,3 +201,23 @@ class StoreContract:
             await s.update_hash("h", add={"n": 1}, values={"a": "x"}, defaults={}, ttl_s=100)
         assert await s.get_hash("h") == {"n": "abc"}
         assert await s.ttl("h") is None
+
+    async def test_update_hash_with_nothing_to_add(self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        assert await s.update_hash("h", add={}, values={"a": "1"}, defaults={}, ttl_s=10) == {}
+        assert await s.get_hash("h") == {"a": "1"}
+
+    async def test_find_hashes(self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        await s.set_hash("a", {"x": "1"}, None)
+        await s.set_hash("b", {"y": "2", "z": "3"}, None)
+        assert await s.find_hashes(["a", "missing", "b"]) == (
+            [{"x": "1"}, {}, {"y": "2", "z": "3"}], True)
+        assert await s.find_hashes([]) == ([], True)
+
+    async def test_find_hashes_of_another_type_raises(self, store_env: StoreEnv) -> None:
+        s = store_env.store
+        await s.set_hash("a", {"x": "1"}, None)
+        await s.incr("c", None)
+        with pytest.raises(StateTypeError):
+            await s.find_hashes(["a", "c"])

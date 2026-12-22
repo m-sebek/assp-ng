@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -42,6 +42,10 @@ class FlakyStore(MemoryStore):
     async def get_hash(self, key: str) -> dict[str, str]:
         self._hit()
         return await super().get_hash(key)
+
+    async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        self._hit()
+        return await super().find_hashes(keys)
 
     async def set_hash(self, key: str, values: Mapping[str, str], ttl_s: int | None) -> None:
         self._hit()
@@ -108,6 +112,7 @@ CALLS: dict[str, Callable[[StateStore], Awaitable[object]]] = {
     "incr": lambda s: s.incr("k", 60),
     "get": lambda s: s.get("k"),
     "get_hash": lambda s: s.get_hash("h"),
+    "find_hashes": lambda s: s.find_hashes(["h", "u"]),
     "set_hash": lambda s: s.set_hash("h", {"a": "1"}, 60),
     "update_hash": lambda s: s.update_hash("u", add={"n": 1}, values={}, defaults={}, ttl_s=60),
     "delete": lambda s: s.delete("k", "h"),
@@ -332,6 +337,56 @@ async def test_methods_pass_arguments_and_results_through(fake_clock: FakeClock)
     await ctl.ping()
     await ctl.publish("events", "x")
     assert sorted(await rig.primary.keys("*")) == ["w"]
+    assert rig.fallback.calls == 0
+
+
+async def test_find_hashes_of_the_primary_is_complete(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+    await rig.ctl.set_hash("h", {"a": "1"}, None)
+    assert await rig.ctl.find_hashes(["h", "missing"]) == ([{"a": "1"}, {}], True)
+    assert rig.fallback.calls == 0
+
+
+async def test_find_hashes_of_a_failing_primary_is_incomplete(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+    await rig.fallback.set_hash("h", {"a": "2"}, None)
+    rig.primary_down()
+    for _ in range(2):
+        assert await rig.ctl.find_hashes(["h", "missing"]) == ([{"a": "2"}, {}], False)
+    assert rig.ctl.mode is N
+    await rig.ctl.find_hashes(["h"])  # it counts as a failure like any operation
+    assert rig.changes == [(N, D, "3 consecutive redis failures")]
+
+
+async def test_find_hashes_when_degraded_and_after_recovery(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+    await rig.degrade()
+    rig.primary.error = None
+    await rig.ctl.set_hash("h", {"a": "1"}, None)  # written while degraded
+    assert await rig.ctl.find_hashes(["h", "missing"]) == ([{"a": "1"}, {}], False)
+    await rig.ctl.probe()
+    assert await rig.ctl.find_hashes(["h"]) == ([{}], True)
+
+
+async def test_find_hashes_success_resets_the_failure_count(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+    rig.primary_down()
+    await rig.ctl.incr("k", None)
+    await rig.ctl.incr("k", None)
+    rig.primary.error = None
+    await rig.ctl.find_hashes(["h"])
+    rig.primary_down()
+    await rig.ctl.incr("k", None)
+    await rig.ctl.incr("k", None)
+    assert rig.ctl.mode is N
+
+
+async def test_find_hashes_type_error_passes_through(fake_clock: FakeClock) -> None:
+    rig = make(fake_clock)
+    await rig.ctl.incr("c", None)
+    with pytest.raises(StateTypeError):
+        await rig.ctl.find_hashes(["c"])
+    assert rig.ctl.mode is N
     assert rig.fallback.calls == 0
 
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The asynchronous state store protocol used for hot state (penalty box, rate limits)."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Protocol, runtime_checkable
 
 
@@ -33,6 +33,11 @@ class StateStore(Protocol):
         """Return a hash, or ``{}`` if the key is missing."""
         ...
 
+    async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        """The hashes of ``keys`` ({} for a missing one), and whether a missing one is certain
+        not to exist: False when only the fallback memory answered."""
+        ...
+
     async def set_hash(self, key: str, values: Mapping[str, str], ttl_s: int | None) -> None:
         """Replace the whole hash (``ttl_s=None``: no expiry)."""
         ...
@@ -43,8 +48,8 @@ class StateStore(Protocol):
 
         Adds to the integer fields in ``add`` (a missing field counts as 0), sets ``values``,
         sets the fields of ``defaults`` that are missing, and sets the expiry (``ttl_s=None``:
-        no expiry). ``add`` must not be empty. On a key of another type, or a field in ``add``
-        that is not an integer, it raises ``StateTypeError`` and changes nothing.
+        no expiry). ``add`` may be empty. On a key of another type, or a field in ``add`` that is
+        not an integer, it raises ``StateTypeError`` and changes nothing.
         """
         ...
 

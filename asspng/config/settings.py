@@ -359,6 +359,12 @@ _add("whitelist.auto_trusted", "bool", False,
 _add("whitelist.auto_max_recipients", "int", 50,
      "A message with more recipients than this adds nothing to the automatic whitelist. "
      "Read for the local envelope sender.", R, minimum=1, fingerprint=False)
+
+# --- replies and bounces -----------------------------------------------------------
+_add("replies.days", "int", 90,
+     "How many days sent messages are remembered, to recognise replies, bounces and "
+     "automatic replies.", S, minimum=1, maximum=3650)
+
 _add("regex.max_score", "int", 70,
      "Largest score that each regular-expression check (regex_black, regex_bomb, "
      "regex_header) can add to a message; each check is capped on its own.")

@@ -2,7 +2,7 @@
 """Degraded-mode controller: hot state on Redis with an in-memory fallback (spec 6.2)."""
 
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import Enum
 from functools import partial
 from typing import TypeVar
@@ -175,6 +175,14 @@ class StateController(StateStore):
 
     async def get_hash(self, key: str) -> dict[str, str]:
         return await self._run("get_hash", lambda s: s.get_hash(key))
+
+    async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        async def op(store: StateStore) -> tuple[list[dict[str, str]], bool]:
+            hashes, complete = await store.find_hashes(keys)
+            # What the fallback lacks may well be in the primary.
+            return hashes, complete and store is self._primary
+
+        return await self._run("find_hashes", op)
 
     async def set_hash(self, key: str, values: Mapping[str, str], ttl_s: int | None) -> None:
         await self._run("set_hash", lambda s: s.set_hash(key, values, ttl_s))

@@ -4,7 +4,7 @@
 import fnmatch
 import math
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from asspng.state.base import StateStore, StateTypeError
@@ -115,13 +115,20 @@ class MemoryStore(StateStore):
             raise StateTypeError(f"wrong type for key {key!r}: not a string")
         return str(entry.value)
 
-    async def get_hash(self, key: str) -> dict[str, str]:
+    def _hash(self, key: str) -> dict[str, str]:
+        """A copy of a hash key (``{}`` if missing)."""
         entry = self._live(key)
         if entry is None:
             return {}
         if not isinstance(entry.value, dict):
             raise StateTypeError(f"wrong type for key {key!r}: not a hash")
         return dict(entry.value)
+
+    async def get_hash(self, key: str) -> dict[str, str]:
+        return self._hash(key)
+
+    async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        return [self._hash(key) for key in keys], True
 
     async def set_hash(self, key: str, values: Mapping[str, str], ttl_s: int | None) -> None:
         if not values:  # Redis: an empty hash does not exist
