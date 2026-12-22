@@ -11,7 +11,7 @@ from asspng.checks.blacklist import R_BLACKLISTED, R_BLACKLISTED_IP
 from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
-from asspng.log.maillog import MaillogRecord
+from asspng.log.maillog import MaillogRecord, format_maillog
 from asspng.smtp.replies import Reply
 from asspng.tls.store import CertificateStore
 from tests.session.conftest import (
@@ -104,6 +104,7 @@ async def test_only_the_listed_recipient_is_refused(proxy_with: StartProxy) -> N
         f"RCPT TO:<{EVA}>".encode()]
     [record] = proxy.maillog
     assert (record.rcpts, record.result) == ([EVA], "accepted")
+    assert " refused=blacklist result=accepted " in format_maillog(record)
     [wire] = delivered(proxy)
     assert b"blacklist" not in wire
     await nothing_scored(proxy)
@@ -120,10 +121,51 @@ async def test_a_listed_sender_is_refused_before_greylisting(proxy_with: StartPr
             assert await c.send(f"RCPT TO:<{JANO}>") == reply
         await proxy.wait_sessions()
     listed, greylisted = proxy.maillog  # the session records: no message was sent
-    assert "grey" not in listed.extra
+    assert "grey" not in listed.extra and listed.extra["refused"] == "blacklist"
+    assert " from=- rcpt=- size=- score=- refused=blacklist result=" in format_maillog(listed)
+    assert "refused" not in greylisted.extra
     assert greylisted.extra["grey"] == "new"  # greylisting is on
     assert len(await proxy.deps.state.keys("grey:*")) == 1  # only the second sender's
     await nothing_scored(proxy)
+
+
+async def test_each_check_that_refuses_a_recipient_is_named_once(
+        proxy_with: StartProxy) -> None:
+    trap = "trap@example.com"
+    proxy = await start(proxy_with, f"blacklist @spam.example user:{JANO}",
+                        f"blacklist @spam.example user:{EVA}",
+                        config={"spamtrap.addresses": [trap]},
+                        layer={"checks.spamtrap.mode": "block"})
+    async with proxy.dialog() as c:
+        await c.expect_banner()
+        assert (await c.send("EHLO mail.spam.example")).code == 250
+        assert await c.send(f"MAIL FROM:<{SPAM}>") == OK
+        for rcpt in (JANO, trap, EVA):
+            assert (await c.send(f"RCPT TO:<{rcpt}>")).code in (550, 554)
+        assert (await c.send("QUIT")).code == 221
+    await proxy.wait_sessions()
+    [record] = proxy.maillog
+    assert record.extra["refused"] == "blacklist,spamtrap"
+
+
+async def test_a_refusal_that_is_only_noted_or_scored_is_not_named(
+        proxy_with: StartProxy) -> None:
+    for layer in ({"testmode": True}, {"checks.blacklist.mode": "score"}):
+        proxy = await start(proxy_with, "blacklist @spam.example server", layer=layer)
+        async with proxy.dialog() as c:
+            await c.expect_banner()
+            assert (await c.send("EHLO mail.spam.example")).code == 250
+            assert await c.send(f"MAIL FROM:<{SPAM}>") == OK
+            assert await c.send(f"RCPT TO:<{JANO}>") == OK
+        await proxy.wait_sessions()
+        assert "refused" not in proxy.maillog[-1].extra
+
+
+async def test_a_message_refused_after_data_names_no_refused_recipient(
+        proxy_with: StartProxy) -> None:
+    proxy = await start(proxy_with, "blacklist @spam.example server")
+    _, record = await send(proxy, "bounce@esp.example", message(SPAM), [JANO])
+    assert record.result == "rejected" and "refused" not in record.extra
 
 
 # --- the author ------------------------------------------------------------------------------

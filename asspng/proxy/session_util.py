@@ -95,7 +95,8 @@ def session_record(
     extra: Mapping[str, str] | None = None,
 ) -> MaillogRecord:
     """The maillog record of a session that wrote no per-message record; ``extra`` are the
-    check fields of its last transaction (a greylisted attempt's ``grey=``)."""
+    check fields of its last transaction (a greylisted attempt's ``grey=``, the ``refused=``
+    of a refused recipient)."""
     return MaillogRecord(
         ts=datetime.fromtimestamp(now).astimezone(),
         instance=instance,

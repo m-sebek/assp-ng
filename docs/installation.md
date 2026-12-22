@@ -889,9 +889,13 @@ removed from whitelist: partner@example.net (user:jano@example.com)
   customers are refused at `RCPT TO`, also those whose author address is on your whitelist. For one
   mailbox you can allow it again: `assp-ng whitelist add @mailer.example user:jano@example.com`.
   Such an exception also works when a mail system has rewritten the sender address (BATV, SRS).
-- **Finding a refusal.** When all recipients of a message are refused at `RCPT TO`, `maillog.log`
-  has only the line of the session, without the sender. The `HITS` of the entry count the refusal,
-  and `assp-ng debug on ip:198.51.100.7 --for 15m` shows the next ones in `debug.log`.
+- **Finding a refusal.** When a check refuses a recipient at `RCPT TO`, the field `refused` in
+  `maillog.log` names it, for example `refused=blacklist`; several checks are separated by commas.
+  If other recipients got the message, the field is in the line of the message. If all recipients
+  were refused, it is in the line of the session (`from=- rcpt=-`), which has the client's address
+  but neither the sender nor the recipient. That line shows the last attempt of the session, and it
+  is missing when the same session sent a message to somebody else. The `HITS` of the entry count every
+  refusal, and `assp-ng debug on ip:198.51.100.7 --for 15m` shows the next ones in `debug.log`.
 - **Points instead of refusing.** Set the mode of the check to `score`. With
   `checks.blacklist.mode` each recipient with an entry adds 20 points, and a blacklisted author
   adds them once more. With `checks.blacklistip.mode` the client gets the points when it connects

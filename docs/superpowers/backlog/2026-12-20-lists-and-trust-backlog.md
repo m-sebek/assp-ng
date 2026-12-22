@@ -17,12 +17,6 @@ checked again against the code after their review, so look at the code before wo
 
 ## 1. Found by the end-to-end tests (T14)
 
-- **A refusal at `RCPT TO` is invisible in `maillog.log`.** When the only recipient is refused by
-`blacklist` or `blacklistip` (also by `spamtrap`, so this is older than the lists), the log has
-just the session line: `from=- rcpt=- result=quit`. An admin who is asked why a message did not
-arrive finds only the `HITS` of the entry, and the next attempts in `debug.log`. Wanted: a record
-with the sender, the recipient and the check, or at least an INFO line with the session id and the
-reason (`sender on the blacklist (user)` holds no address).
 - ⚠ **An address learned in the last seconds survives a deletion.** Automatic entries are written
 to the database every 5 s, and `del` and `del --all` work on the database. An entry that still
 waits is not found there (`del` answers `not on whitelist`) and is stored afterwards. During a

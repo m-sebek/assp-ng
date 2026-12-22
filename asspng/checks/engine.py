@@ -175,6 +175,8 @@ class CheckEngine:
                 continue
             ended = await self._apply_result(ran, ctx, phase, testmode, notes)
             if ended is not None:
+                if phase is Phase.RCPT and ended[0] is Outcome.REJECT:
+                    _name_refusal(ctx, check.name)
                 return await self._decided(ctx, notes, ended)
         if gate is not None:
             await self._settle(gate, ctx, phase)
@@ -517,6 +519,15 @@ def _not_run(ctx: CheckContext, check: Check) -> None:
     """Record that ``check`` positively did not run for the transaction (off, exempt)."""
     if ctx.txn is not None:
         ctx.txn.skipped.add(check.name)
+
+
+def _name_refusal(ctx: CheckContext, check: str) -> None:
+    """Name the check that refused the current recipient in the maillog field ``refused``
+    (ruling P46), each check once: the record itself lists accepted recipients only."""
+    if ctx.txn is not None:
+        named = ctx.txn.log.get("refused", "").split(",")
+        if check not in named:
+            ctx.txn.log["refused"] = ",".join([*filter(None, named), check])
 
 
 def _spared(ctx: CheckContext) -> bool:
