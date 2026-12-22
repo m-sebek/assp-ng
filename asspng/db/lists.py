@@ -15,10 +15,10 @@ from typing import Any, TypeVar
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
-from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import DataError, DBAPIError, IntegrityError
 
 from asspng.db.repository import insert_audit
-from asspng.db.schema import list_entry, make_engine, utc_now
+from asspng.db.schema import MAX_NAME, list_entry, make_engine, utc_now
 from asspng.lists.model import (
     MAX_PATTERN,
     MAX_SCOPE,
@@ -40,12 +40,17 @@ _MANUAL = "manual"
 # A transaction that commits this long after its statements ran is still seen by `changes`.
 _OVERLAP = timedelta(seconds=10)
 _KEEP_DELETED = timedelta(days=7)
+_LATEST = datetime(9999, 12, 31, tzinfo=UTC).timestamp()  # the last day the table can hold
 _DEADLOCK = 1213  # ER_LOCK_DEADLOCK of MySQL and MariaDB
 # The lists a new blacklist entry is stronger than: it removes what it covers there.
 _REPLACED_BY = {
     ListName.BLACKLIST: (ListName.NOPROCESSING, ListName.WHITELIST),
     ListName.BLACKLISTIP: (ListName.NOPROCESSINGIP, ListName.WHITELISTIP),
 }
+
+# What a value raises that has no form in the table: a time that is no date, or (as DataError)
+# whatever the server refuses.
+_UNUSABLE = (ValueError, OverflowError, DataError)
 
 _c = list_entry.c
 _LIVE = sa.and_(_c.deleted_at.is_(None),
@@ -85,6 +90,8 @@ class ListRepository:
             engine = engine.execution_options(isolation_level="READ COMMITTED")
         self._engine = engine
         self._instance = instance
+        # How many changes ``write`` has left out because the table cannot take them.
+        self.skipped = 0
 
     def close(self) -> None:
         self._engine.dispose()
@@ -94,6 +101,7 @@ class ListRepository:
         """Create the manual entry or replace what it says; a blacklist entry removes the
         whitelist and noprocessing entries it covers."""
         key = (name, pattern, scope)
+        actor = actor[:MAX_NAME]
         values = {"source": _MANUAL, "note": note, "expires_at": _to_db(expires_at)}
 
         def work(conn: Connection) -> AddResult:
@@ -194,35 +202,54 @@ class ListRepository:
 
     def write(self, batch: Batch) -> int:
         """Store the automatic entries and the hit counters of one instance; returns the number
-        of entries created or extended."""
-        # An address from SMTP can be longer than the table allows. It is left out: it would
-        # fail the batch at every attempt.
+        of entries created or extended.
+
+        A change that the table cannot take is left out and counted in ``skipped``: failing the
+        batch, which is repeated until it succeeds, it would stop all writes of the instance."""
+        # An address from SMTP can be longer than the table allows.
         sent = {(ListName.WHITELIST, address, scope): message
                 for (scope, address), message in batch.sent.items()
                 if len(address) <= MAX_PATTERN and len(scope) <= MAX_SCOPE}
+        skipped = len(batch.sent) - len(sent)
 
-        def work(conn: Connection) -> int:
+        def write_one(conn: Connection, key: EntryKey) -> list[int]:
+            written = self._write_sent(conn, key, sent[key]) if key in sent else []
+            if key in batch.hits:
+                _add_hits(conn, key, *batch.hits[key])
+            return written
+
+        def work(conn: Connection, one_by_one: bool = False) -> tuple[int, int]:
             written: list[int] = []
+            refused = 0
             # In one order in every instance, so that no two wait for each other's rows.
             for key in sorted(sent.keys() | batch.hits.keys()):
-                if key in sent:
-                    written += self._write_sent(conn, key, sent[key])
-                if key in batch.hits:
-                    _add_hits(conn, key, *batch.hits[key])
+                if not one_by_one:
+                    written += write_one(conn, key)
+                    continue
+                try:
+                    with conn.begin_nested():
+                        written += write_one(conn, key)
+                except _UNUSABLE:
+                    refused += 1
             if written:
                 # A full queue takes longer than _OVERLAP: date the changes when they commit.
                 # Finding the rows can wait for other transactions (a small table is scanned):
                 # do that first, for the reason given in _delete_live.
                 conn.execute(sa.select(_c.id).where(_c.id.in_(written)).with_for_update()).all()
                 _update(conn, written, updated_at=utc_now())
-            return len(written)
+            return len(written), refused
 
-        return self._transaction(work)
+        try:
+            count, refused = self._transaction(work)
+        except _UNUSABLE:  # rare: only now is it worth a savepoint for each change
+            count, refused = self._transaction(lambda conn: work(conn, one_by_one=True))
+        self.skipped += skipped + refused
+        return count
 
     def _write_sent(self, conn: Connection, key: EntryKey, sent: Sent) -> list[int]:
         """Create or extend one automatic entry; the id of its row, or nothing when a manual
         entry, a later expiry or a later deletion stands."""
-        expires_at = _to_db(sent.expires_at)
+        expires_at = _to_db(min(sent.expires_at, _LATEST))
         row = _locked(conn, key)
         if row is not None and row.live:
             if row.source != _AUTO or row.expires_at is None or row.expires_at >= expires_at:
@@ -232,7 +259,7 @@ class ListRepository:
         if row is not None and row.deleted_at is not None and _to_db(sent.at) <= row.deleted_at:
             return []
         return [_create(conn, key, row, source=_AUTO, note=None, expires_at=expires_at,
-                        created_by=self._instance)]
+                        created_by=self._instance[:MAX_NAME])]
 
     def purge(self) -> int:
         """Drop the expired entries, and the deleted ones after a week."""

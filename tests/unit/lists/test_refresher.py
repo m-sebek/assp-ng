@@ -57,6 +57,7 @@ class FakeRepo:
         self.cursor = at(1_800_000_000)
         self.fail = False
         self.result = 1
+        self.skipped = 0
         self.in_main_thread: set[bool] = set()
         self.gates: dict[str, threading.Event] = {}
         self.on_write: Callable[[], None] = lambda: None
@@ -101,11 +102,12 @@ class Setup:
         self.lists = Lists(clock=self.wall.now)
         self.down: list[float] = []
         self.published = 0
+        self.events: list[str] = []
         self.refresher = self.new_refresher(self.down.append)
 
     def new_refresher(self, on_db_down: Callable[[float], None]) -> ListRefresher:
         return ListRefresher(cast(ListRepository, self.repo), self.lists, self.path, on_db_down,
-                             self.publish, clock=self.clock.now)
+                             self.publish, self.events.append, clock=self.clock.now)
 
     async def publish(self) -> None:
         self.published += 1
@@ -478,6 +480,30 @@ async def test_an_outage_is_logged_once_by_the_flushes(
         env.lists.note_hit(BLACK)
         await env.refresher.flush()
     assert caplog.text.count("writing list changes") == 2
+
+
+async def test_every_failed_flush_is_counted(env: Setup) -> None:
+    """The log says it once; the counter goes on, so a lasting failure shows in health."""
+    env.lists.note_sent(JANO, [PARTNER], 365)
+    env.repo.fail = True
+    for _ in range(3):
+        await env.refresher.flush()
+    assert env.events == ["lists_write_failed"] * 3
+    env.repo.fail = False
+    await env.refresher.flush()
+    assert env.events == ["lists_write_failed"] * 3
+
+
+async def test_values_the_table_cannot_take_are_counted(
+        env: Setup, caplog: pytest.LogCaptureFixture) -> None:
+    def skip_two() -> None:
+        env.repo.skipped += 2
+    env.repo.on_write = skip_two
+    env.lists.note_sent(JANO, [PARTNER], 365)
+    await env.refresher.flush()
+    assert env.events == ["lists_skipped"] * 2
+    assert "left out 2 list changes" in caplog.text and PARTNER not in caplog.text
+    assert env.lists.unwritten() == 0
 
 
 async def test_flush_writes_batches_until_the_queue_is_empty(env: Setup) -> None:

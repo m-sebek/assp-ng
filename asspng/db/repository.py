@@ -5,7 +5,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
-from asspng.db.schema import audit_log, local_domain, make_engine
+from asspng.db.schema import MAX_NAME, audit_log, local_domain, make_engine
 from asspng.domains.index import DomainEntry
 from asspng.smtp.address import normalize_domain
 
@@ -27,7 +27,8 @@ def insert_audit(
 ) -> None:
     conn.execute(
         sa.insert(audit_log).values(
-            instance=instance, actor=actor, action=action, target=target, details=details
+            instance=instance[:MAX_NAME], actor=actor[:MAX_NAME], action=action, target=target,
+            details=details,
         )
     )
 

@@ -401,7 +401,7 @@ class Application:
         self._lists = ProxyLists(
             config, self._alerts, self._schema,
             publish=partial(self._state.publish, "events", EVENT_LISTS_CHANGED),
-            on_drop=health.record, clock=self._clock)
+            count=health.record, clock=self._clock)
 
     def _check_services(self, config: ConfigSnapshot) -> CheckServices:
         """The check services of ``config`` (built for each runtime)."""

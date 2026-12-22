@@ -328,13 +328,14 @@ class ProxyLists:
     snapshot, and with no database configured the lists start empty."""
 
     def __init__(self, config: ConfigSnapshot, alerts: Alerts, gate: SchemaGate, *,
-                 publish: Callable[[], Awaitable[None]], on_drop: Callable[[str], None],
+                 publish: Callable[[], Awaitable[None]], count: Callable[[str], None],
                  clock: Callable[[], float] = time.time) -> None:
-        self.lists = Lists(clock=clock, on_drop=on_drop)
+        self.lists = Lists(clock=clock, on_drop=count)
         self.refresher: ListRefresher | None = None
         self._config = config
         self._gate = gate
         self._publish = publish
+        self._count = count  # an event for the health counters
         self._repo: ListRepository | None = None
 
     async def start(self) -> None:
@@ -349,7 +350,7 @@ class ProxyLists:
             return
         self._repo = _GatedListRepository(url, config_text(config, "instance"), self._gate)
         self.refresher = ListRefresher(self._repo, self.lists, snapshot, self._gate.load_failed,
-                                       self._publish)
+                                       self._publish, self._count)
         await self.refresher.refresh()
 
     async def close(self) -> None:

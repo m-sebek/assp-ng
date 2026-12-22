@@ -11,6 +11,7 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
 metadata = sa.MetaData()
+MAX_NAME = 64  # characters of an instance or actor; strict MySQL refuses a longer one
 
 # UTC in whole seconds. SQLite compares times as text, so they are stored in the form its
 # CURRENT_TIMESTAMP has.
@@ -61,8 +62,8 @@ audit_log = sa.Table(
     metadata,
     sa.Column("id", sa.Integer, primary_key=True, autoincrement=True),
     sa.Column("ts", sa.DateTime, nullable=False, server_default=sa.func.now()),
-    sa.Column("instance", sa.String(64), nullable=False),
-    sa.Column("actor", sa.String(64), nullable=False),
+    sa.Column("instance", sa.String(MAX_NAME), nullable=False),
+    sa.Column("actor", sa.String(MAX_NAME), nullable=False),
     sa.Column("action", sa.String(64), nullable=False),
     sa.Column("target", sa.String(255), nullable=False),
     sa.Column("details", sa.JSON, nullable=True),
@@ -82,7 +83,7 @@ list_entry = sa.Table(
     sa.Column("source", sa.String(8), nullable=False),
     sa.Column("note", sa.String(255), nullable=True),
     sa.Column("expires_at", _UTC, nullable=True),
-    sa.Column("created_by", sa.String(64), nullable=False),
+    sa.Column("created_by", sa.String(MAX_NAME), nullable=False),
     sa.Column("hits", sa.Integer, nullable=False, server_default=sa.text("0")),
     sa.Column("last_hit", _UTC, nullable=True),
     sa.Column("created_at", _UTC, nullable=False),

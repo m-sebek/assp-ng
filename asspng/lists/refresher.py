@@ -28,6 +28,8 @@ from asspng.lists.model import Changes, ListEntry, ListName
 log = logging.getLogger(__name__)
 
 EVENT_LISTS_CHANGED = "lists-changed"
+WRITE_FAILED = "lists_write_failed"
+SKIPPED = "lists_skipped"
 FLUSH_S = 5.0  # how long one flush goes on writing, and the last one may take
 _RELOAD_S = 86400.0
 _AUTO_SNAPSHOT_S = 600.0
@@ -36,16 +38,19 @@ _SNAPSHOT_VERSION = 1
 
 class ListRefresher:
     """``on_db_down(seconds)`` hears every failed read, ``publish()`` tells the other instances
-    of new entries."""
+    of new entries. ``count(event)`` hears ``WRITE_FAILED`` for every flush that failed and
+    ``SKIPPED`` for every change that the table cannot take."""
 
     def __init__(self, repo: ListRepository, lists: Lists, snapshot: Path,
                  on_db_down: Callable[[float], None], publish: Callable[[], Awaitable[None]],
+                 count: Callable[[str], None] = lambda event: None,
                  clock: Callable[[], float] = time.monotonic) -> None:
         self._repo = repo
         self._lists = lists
         self._snapshot = snapshot
         self._on_db_down = on_db_down
         self._publish = publish
+        self._count = count
         self._clock = clock
         # Reads and writes take turns: what a full load did not see is still unwritten, and
         # ``Lists.replace`` puts it back.
@@ -180,17 +185,26 @@ class ListRefresher:
         changed = 0
         while self._clock() - started < FLUSH_S and (batch := self._lists.take()) is not None:
             async with self._lock:
+                skipped = self._repo.skipped
                 try:
                     changed += await asyncio.to_thread(self._repo.write, batch)
                 except Exception as exc:  # noqa: BLE001 - repeated at the next flush
                     self._lists.give_back(batch)
-                    self._log_failed_write(exc)
+                    self._report_failed_write(exc)
                     break
                 self._lists.written(batch)
                 self._write_failed = False
+                self._report_skipped(self._repo.skipped - skipped)
         return changed
 
-    def _log_failed_write(self, exc: Exception) -> None:
+    def _report_skipped(self, number: int) -> None:
+        if number:
+            log.warning("left out %d list changes that the database cannot store", number)
+        for _ in range(number):
+            self._count(SKIPPED)
+
+    def _report_failed_write(self, exc: Exception) -> None:
+        self._count(WRITE_FAILED)
         level = logging.DEBUG if self._write_failed else logging.WARNING  # once per outage
         self._write_failed = True
         log.log(level, "writing list changes to the database failed: %s; they are kept and "

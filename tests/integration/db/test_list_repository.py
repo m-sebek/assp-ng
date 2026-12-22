@@ -446,6 +446,51 @@ def test_an_address_the_table_cannot_hold_does_not_block_the_batch(
     assert keys(repo.load().entries) == {PARTNER_KEY}
 
 
+def test_an_expiry_no_date_can_hold_is_cut(repo: ListRepository, migrated_url: str) -> None:
+    now = time.time()
+    batch = sent(now, "far@firma.sk", days=9_999_999)
+    assert repo.write(Batch(batch.sent | sent(now, PARTNER).sent, {})) == 2
+    assert repo.skipped == 0
+    [far] = [row for row in stored(migrated_url, list_entry) if row.pattern == "far@firma.sk"]
+    assert far.expires_at == datetime(9999, 12, 31)
+
+
+@pytest.mark.parametrize("bad", [
+    Batch({(JANO, "x@firma.sk"): Sent(float("nan"), float("nan"))}, {}),  # no date at all
+    Batch({(JANO, "x" * 400 + "@firma.sk"): Sent(1.8e9, 1.9e9)}, {}),
+    Batch({}, {(ListName.BLACKLIST, "@spam.example", SERVER): (1, 1e30)}),
+], ids=["time", "address", "hit"])
+def test_a_value_the_table_cannot_take_is_skipped_and_counted(
+        repo: ListRepository, bad: Batch) -> None:
+    """Final review I1: one such value used to roll back the whole batch at every attempt."""
+    now = time.time()
+    for pattern in ("@spam.example", "@other.example"):
+        add(repo, ListName.BLACKLIST, pattern)
+    good = sent(now, "a@firma.sk", PARTNER, "z@firma.sk").sent
+    counted = hits((ListName.BLACKLIST, "@other.example", SERVER), count=3, at=now).hits
+    assert repo.write(Batch({**good, **bad.sent}, {**counted, **bad.hits})) == 3
+    assert repo.skipped == 1
+    assert {entry.pattern for entry in repo.load().entries if entry.auto} == {
+        "a@firma.sk", PARTNER, "z@firma.sk"}
+    assert {row.entry.pattern: row.hits for row in repo.rows([ListName.BLACKLIST])} == {
+        "@other.example": 3, "@spam.example": 0}
+
+
+def test_long_names_of_instance_and_actor_are_cut(migrated_url: str) -> None:
+    """MySQL refuses what is longer than the column; ``instance`` has no limit of its own."""
+    repo = ListRepository(migrated_url, "i" * 100)
+    try:
+        assert repo.write(sent(time.time(), PARTNER)) == 1
+        repo.add(ListName.BLACKLIST, "@spam.example", SERVER, note=None, expires_at=None,
+                 actor="a" * 100)
+        [black, white] = repo.rows([ListName.BLACKLIST, ListName.WHITELIST])
+        assert (black.created_by, white.created_by) == ("a" * 64, "i" * 64)
+        [audit] = stored(migrated_url, audit_log)
+        assert (audit.actor, audit.instance) == ("a" * 64, "i" * 64)
+    finally:
+        repo.close()
+
+
 def test_concurrent_first_writes_make_one_entry(migrated_url: str) -> None:
     addresses = [f"partner{n}@firma.sk" for n in range(20)]
     now = time.time()

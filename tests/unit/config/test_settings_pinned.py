@@ -7,6 +7,7 @@ import os
 
 import pytest
 
+from asspng.config.errors import ConfigError
 from asspng.config.registry import Level
 from asspng.config.settings import REGISTRY
 
@@ -328,3 +329,11 @@ def test_ip_scores_expire_after_three_hours_as_in_v1() -> None:
     occasional imperfect correspondents do not add up to the penalty box over days."""
     key = "penalty_box.score_ttl"
     assert REGISTRY.coerce(key, REGISTRY.get(key).default) == 3 * 3600
+
+
+@pytest.mark.parametrize("key", ["whitelist.auto_days", "trust.protect_days"])
+def test_days_of_the_lists_have_a_maximum(key: str) -> None:
+    """Ruling P48: a time beyond the year 9999 stopped all list writes of a proxy."""
+    assert REGISTRY.coerce(key, 36500) == 36500
+    with pytest.raises(ConfigError, match="above the maximum 36500"):
+        REGISTRY.coerce(key, 36501)

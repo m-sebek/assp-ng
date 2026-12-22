@@ -339,7 +339,7 @@ _add("trust.bonus", "int", 30,
      R, minimum=0, maximum=100)
 _add("trust.protect_days", "int", 30,
      "Number of days that trusted mail protects its client network from the penalty box; "
-     "0 turns the protection off.", S, minimum=0)
+     "0 turns the protection off.", S, minimum=0, maximum=36500)
 _add("whitelist.auto", "bool", True,
      "Feed the automatic whitelist: the recipients of a message that a logged-in user sends "
      "are added to the whitelist. Read for the local envelope sender.",
@@ -352,7 +352,7 @@ _add("whitelist.auto_scope", "str", "user",
 _add("whitelist.auto_days", "int", 365,
      "Lifetime in days of an automatic whitelist entry, counted from the last message sent "
      "to that address. Read for the local envelope sender.",
-     R, minimum=1, fingerprint=False)
+     R, minimum=1, maximum=36500, fingerprint=False)
 _add("whitelist.auto_trusted", "bool", False,
      "Also feed the automatic whitelist from mail sent by a trusted network without a "
      "login. Read for the local envelope sender.", R, fingerprint=False)

@@ -38,8 +38,8 @@ fails.
 - Changes read from the database are applied on the event loop, whatever their number: 200 000
 networks at once take 1.1 s. Without a bulk import this does not happen; the import of a later
 subproject needs batches (T5).
-- A lasting write failure shows one WARNING per outage and nothing in health. The number of
-unwritten changes would be a good health field (T5).
+- A lasting write failure shows one WARNING per outage, and `lists_write_failed` grows in health.
+The number of unwritten changes would be a good health field, too (T5).
 - `write_snapshot` is shared by domains and lists but lives in `asspng/domains/index.py` (T5).
 - A refresh that returned early, because another one was waiting, is served only by the next event
 or the 60 s refresh when the waiting call is cancelled. This can happen only during shutdown (T5).

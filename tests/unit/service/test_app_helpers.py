@@ -647,7 +647,7 @@ def lists_env(etc_dir: Path, tmp_path: Path,
     async def publish() -> None:
         published.append("lists-changed")
     lists = ProxyLists(config, sender, SchemaGate(sender), publish=publish,
-                       on_drop=lambda event: None)
+                       count=lambda event: None)
     return ListsEnv(lists, f"sqlite:///{path}", tmp_path / "cache" / "lists.json", alerter,
                     tasks, published)
 
@@ -681,7 +681,7 @@ async def test_lists_without_a_database(
     async def publish() -> None:
         raise AssertionError
     lists = ProxyLists(config, sender, SchemaGate(sender), publish=publish,
-                       on_drop=lambda event: None)
+                       count=lambda event: None)
     await lists.start()
     assert (lists.refresher, lists.lists.origin, len(lists.lists.index)) == (None, "none", 0)
     await lists.close()
