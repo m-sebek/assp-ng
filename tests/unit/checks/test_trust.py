@@ -983,6 +983,20 @@ async def test_a_reply_gets_no_trust_while_the_store_fails(
         assert (await env.gate.settle(env.ctx)).label == "whitelist(author,user)"
 
 
+async def test_a_hanging_store_delays_a_message_by_one_second_in_all(etc_dir: Path) -> None:
+    """Ruling F9: the gate asks what the message answers, notes the protected network and looks
+    for the protection of another one, but it waits only once."""
+    env, _ = await a_reply(etc_dir, WHITE)
+    store = BrokenStore(hangs)
+    env.ctx.state = cast(StateStore, store)
+    started = time.monotonic()
+    found = await env.settled()
+    assert await env.gate.protected(env.ctx, "8.8.4.5/32") is False
+    assert 0.95 <= time.monotonic() - started < 1.9
+    assert (found.label, found.protects) == ("whitelist(author,user)", True)
+    assert store.calls == ["find 1", f"set {KEY}", "get trust:net:8.8.4.5/32"]
+
+
 @pytest.mark.parametrize("ask", ["candidate", "protected"])
 async def test_the_session_can_still_cancel_the_wait(etc_dir: Path, ask: str) -> None:
     env, _ = await a_reply(etc_dir, WHITE)

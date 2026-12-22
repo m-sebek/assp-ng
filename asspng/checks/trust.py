@@ -7,10 +7,10 @@ the recipients that it answers and the evidence for these identities give its tr
 any recipient trust the message at all?), then, after the last HEADER check, with the evidence.
 
 The engine sets no time limit (ruling P21), so everything here that waits has its own: the
-state store a second for each question (``asspng.checks.statewait``), and the evidence the
-budget of the DMARC check, counted from the start of the HEADER phase, so the time that the
-store took to say what the message answers is part of it. Labels and log lines never hold an
-address, a domain or a Message-ID.
+state store a second for all questions about a message together (``asspng.checks.statewait``),
+and the evidence the budget of the DMARC check, counted from the start of the HEADER phase, so
+the time that the store took to say what the message answers is part of it. Labels and log
+lines never hold an address, a domain or a Message-ID.
 """
 from __future__ import annotations
 

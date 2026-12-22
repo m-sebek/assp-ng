@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The bounded wait for the state store: the engine sets no time limit (ruling P21), and the
-store's trouble must not delay a message by more than a second.
+store's trouble must not delay a message by more than a second, however often the store is asked
+about it (ruling F9).
 """
 from __future__ import annotations
 
@@ -11,19 +12,29 @@ from typing import TypeVar
 
 from asspng.checks.base import CheckContext
 
-STATE_WAIT_S = 1.0  # for one operation of the state store
+STATE_WAIT_S = 1.0  # for all operations of one transaction together
 _T = TypeVar("_T")
 
 
 async def ask_state(ctx: CheckContext, who: str, operation: Awaitable[_T]) -> _T | None:
     """The answer of the state store, or None when it fails or takes too long: its trouble
     says nothing about the message, so that is no error. ``who`` names the module of
-    ``asspng.checks`` that asks; the line is logged as that module's."""
+    ``asspng.checks`` that asks; the line is logged as that module's.
+
+    The operation has the time that the earlier ones of the transaction left; without a
+    transaction, all of it. It is started also when nothing is left: a store that answers
+    without waiting, as the fallback memory does, then still answers."""
+    txn, clock = ctx.txn, asyncio.get_running_loop().time
+    left = STATE_WAIT_S if txn is None else STATE_WAIT_S - txn.state_waited_s
+    started = clock()
     try:
-        async with asyncio.timeout(STATE_WAIT_S):
+        async with asyncio.timeout(max(0.0, left)):
             return await operation
     except Exception as exc:  # the type only: the message may carry the key
         logging.getLogger(f"asspng.checks.{who}").info(
             "s=%s %s: the state store failed: %s", ctx.session.session_id, who,
             type(exc).__name__)
         return None
+    finally:  # also when it is cancelled
+        if txn is not None:
+            txn.state_waited_s += clock() - started
