@@ -11,8 +11,10 @@ import base64
 import contextlib
 import functools
 import itertools
+import logging
 import shutil
 import sqlite3
+import sys
 from collections.abc import Awaitable, Callable, Iterator, Sequence
 from pathlib import Path
 from typing import NamedTuple
@@ -96,6 +98,17 @@ def assp_ng(env: Env, capsys: pytest.CaptureFixture[str]) -> AsspNg:
         return output.out if code == 0 else output.err
 
     return run
+
+
+async def as_process(env: Env, command: str) -> None:
+    """The command in a process of its own, as in real life: ``assp_ng`` runs it in a thread of
+    the proxy's process, where its CPU work holds up the event loop."""
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-m", "asspng.cli", "--config-dir", str(env.etc), *command.split(),
+        cwd=Path(asspng.__file__).parents[1],
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    output, _ = await process.communicate()
+    assert process.returncode == 0, output.decode()
 
 
 def lists_of(env: Env) -> Lists:
@@ -361,12 +374,16 @@ async def test_database_outage_keeps_lists_and_mail_going(
     assert "session_error" not in counters(env) and "check_error" not in counters(env)
 
 
-async def test_lists_change_while_mail_flows(env: Env, assp_ng: AsspNg) -> None:
+async def test_lists_change_while_mail_flows(env: Env) -> None:
     """Ten sessions send twenty messages each, half of them from a sender who is blacklisted
     and released again and again, the others from one who is whitelisted in the same way."""
     toggled = (("blacklist", "@spam.example"), ("whitelist", PARTNER))
     await env.start()
-    index, at_start = lists_of(env).index, env.log_text("assp-ng.log")
+    index = lists_of(env).index
+    # A thread writes the log: only after this line is what the start logged in the file.
+    begin = "the lists change from here on"
+    logging.getLogger("asspng.test").info(begin)
+    await wait_until(lambda: begin in env.log_text("assp-ng.log"))
     flowing = True
     changes = 0
 
@@ -374,7 +391,7 @@ async def test_lists_change_while_mail_flows(env: Env, assp_ng: AsspNg) -> None:
         nonlocal changes
         for verb in itertools.cycle(("add", "del")):
             for name, pattern in toggled:
-                await assp_ng(f"{name} {verb} {pattern}")
+                await as_process(env, f"{name} {verb} {pattern}")
             await wait_until(lambda: len(index) == (2 if verb == "add" else 0))
             changes += 1
             if not flowing and verb == "del":
@@ -411,6 +428,6 @@ async def test_lists_change_while_mail_flows(env: Env, assp_ng: AsspNg) -> None:
     assert any(" trust=" not in line for line in delivered if f"from=<{PARTNER}>" in line)
     assert index is lists_of(env).index  # changed in place, never rebuilt
     assert counters(env).keys() <= {"accepted", "rejected"}  # no error, nothing unevaluated
-    logged = env.log_text("assp-ng.log")[len(at_start):].splitlines()
+    logged = env.log_text("assp-ng.log").partition(begin)[2].splitlines()
     assert [line for line in logged if (" ERROR " in line or " WARNING " in line)
             and "asspng.checks.droplist" not in line] == []  # no DROP list was downloaded
