@@ -22,11 +22,19 @@ from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
 from asspng.log.maillog import MaillogRecord, format_maillog
+from asspng.replies.sent import find, remember
 from asspng.service.app import Application
 from asspng.smtp.replies import R_AUTH_TEMPFAIL, R_TLS_READY, Reply
 from asspng.tls.store import CertificateStore
 from tests.session.conftest import PUBLIC_NET, PUBLIC_PEER, FakeBackend, Proxy, StartProxy
-from tests.session.test_session_envelope import FAILED_535, AuthBackend, plain
+from tests.session.test_session_envelope import (
+    FAILED_535,
+    OK_235,
+    SUBMISSION,
+    USER,
+    AuthBackend,
+    plain,
+)
 from tests.support.dkim_keys import rsa_key, sign_by_hand
 from tests.support.fake_dns import FakeDns
 from tests.support.smtp_client import client_tls_context
@@ -69,7 +77,7 @@ def entry(text: str) -> ListEntry:
 
 
 def local() -> DomainIndex:
-    return DomainIndex([DomainEntry("example.com", False)])
+    return DomainIndex([DomainEntry("example.com", False), DomainEntry("example.org", False)])
 
 
 async def start(proxy_with: StartProxy, *entries: str, dns: FakeDns | None = None,
@@ -83,12 +91,18 @@ async def start(proxy_with: StartProxy, *entries: str, dns: FakeDns | None = Non
         dns=dns or FakeDns(records()), default_layer={**AUTH_CHECKS, **(layer or {})})
 
 
-async def send(proxy: Proxy, sender: str, message: bytes, rcpts: Sequence[str] = (JANO,)
-               ) -> tuple[Reply, MaillogRecord]:
-    """One message in a session of its own: the reply to its data and its maillog record."""
+async def send(proxy: Proxy, sender: str, message: bytes, rcpts: Sequence[str] = (JANO,),
+               login: bool = False) -> tuple[Reply, MaillogRecord]:
+    """One message in a session of its own (with ``login`` that of ``USER``): the reply to its
+    data and its maillog record."""
     async with proxy.dialog() as c:
         await c.expect_banner()
         assert (await c.send("EHLO mail.sender.example")).code == 250
+        if login:
+            assert await c.send("STARTTLS") == R_TLS_READY
+            await c.starttls(client_tls_context())
+            assert (await c.send("EHLO mail.sender.example")).code == 250
+            assert await c.send(f"AUTH PLAIN {plain()}") == OK_235
         assert (await c.send(f"MAIL FROM:<{sender}>")).code == 250
         for rcpt in rcpts:
             assert (await c.send(f"RCPT TO:<{rcpt}>")).code == 250
@@ -295,6 +309,134 @@ async def test_the_attack_is_not(proxy_with: StartProxy, case: Case,
     assert proxy.check_errors == []
 
 
+# --- replies (spec 8.2) -----------------------------------------------------------------------
+
+COLLEAGUE = "jan.novak@firma.sk"  # jano wrote to info@firma.sk
+MESSAGE_ID = "1@example.com"
+REFERS = f"In-Reply-To: <{MESSAGE_ID}>"
+ANSWERED = "whitelist(reply,user)"
+UNPROVED = "none(reply:fail)"
+SRS_COLLEAGUE = "SRS0=ab=cd=firma.sk=jan.novak@fwd.sk"
+
+
+@pytest.mark.parametrize("login", [True, False], ids=["a user", "a web form"])
+async def test_only_what_a_user_wrote_lets_a_colleague_answer(
+        proxy_with: StartProxy, cert_store: CertificateStore, etc_dir: Path, login: bool) -> None:
+    """The answer comes from a listed server and holds a phrase of ``black.txt``; either would
+    refuse it. A web form on a trusted network sends its confirmation to any address that a
+    visitor types in, so its Message-ID is no key."""
+    trusted, message_id = etc_dir / "trusted-networks.txt", "2@example.org"
+    if not login:
+        trusted.write_text("1.2.3.4\n", encoding="utf-8")
+    outbound = await start(proxy_with, backend=AuthBackend(), tls=cert_store,
+                           listener=SUBMISSION if login else {})
+    question = mail(USER, f"Message-ID: <{message_id}>")
+    assert (await send(outbound, USER, question, ["info@firma.sk"], login))[0] == QUEUED
+    trusted.unlink(missing_ok=True)
+    assert (await find(outbound.deps.state, [message_id])).by(USER)  # remembered in any case
+
+    (etc_dir / "regex").mkdir()
+    (etc_dir / "regex" / "black.txt").write_text("Hello Jano\n", encoding="utf-8")
+    refers = f"References: <0@x.example> <{message_id}>"
+    answer = (QUEUED, {"trust": ANSWERED, "covered": "dnsbl:100,regex_black"})
+    for fields, layer, outcome in (
+            ((), {}, (REJECTED, {})), ((), {"checks.dnsbl.mode": "off"}, (REJECTED, {})),
+            ((refers,), {}, answer if login else (REJECTED, {}))):
+        # a proxy of its own each time: a refusal blocks the network
+        inbound = await start(proxy_with, state=outbound.deps.state, layer=layer)
+        reply, record = await send(inbound, COLLEAGUE, signed(mail(COLLEAGUE, *fields)), [USER])
+        assert (reply, shown(record)) == outcome
+        assert inbound.check_errors == []
+        assert len(inbound.deps.services.lists.index) == 0  # it adds nothing to the whitelist
+    assert await outbound.deps.state.keys("trust:*") == []  # and protects no network
+
+
+class Answer(NamedTuple):
+    """``trust`` is the maillog field; None: not even a candidate."""
+
+    sender: str
+    message: Callable[[], bytes]
+    trust: str | None
+    rcpts: Sequence[str] = (JANO,)
+    spf: Sequence[str] = HERE  # the record of firma.sk
+
+
+def answer_of(author: str) -> bytes:
+    return mail(author, REFERS)
+
+
+ANSWERS = {
+    "from his server": Answer(COLLEAGUE, lambda: answer_of(COLLEAGUE), ANSWERED),
+    "from his server, for another author": Answer(
+        COLLEAGUE, lambda: answer_of("x@nospf.sk"), ANSWERED),
+    "signed and forwarded": Answer("x@evil.sk", lambda: signed(answer_of(COLLEAGUE)), ANSWERED),
+    "signed, SRS": Answer(SRS_COLLEAGUE, lambda: signed(answer_of(COLLEAGUE)), ANSWERED),
+}
+
+FORGED_ANSWERS = {
+    # the right Message-ID, but not the right domain
+    "from another domain": Answer("x@esp.sk", lambda: answer_of("x@esp.sk"), None),
+    "from a subdomain": Answer("x@sub.firma.sk", lambda: answer_of("x@sub.firma.sk"), None),
+    # the right domain, but nothing proves it
+    "without SPF and DKIM": Answer("x@nospf.sk", lambda: answer_of(COLLEAGUE), UNPROVED),
+    "from a server that SPF does not name": Answer(
+        COLLEAGUE, lambda: answer_of(COLLEAGUE), UNPROVED, spf=["v=spf1 -all"]),
+    "with a broken signature": Answer(
+        "x@nospf.sk", lambda: signed(answer_of(COLLEAGUE)).replace(b"Hello", b"Jello"), UNPROVED),
+    "as the bank": Answer(COLLEAGUE, lambda: answer_of("info@bank.sk"), UNPROVED),
+    # the right sender, but jano is the one who wrote
+    "to eva": Answer(COLLEAGUE, lambda: answer_of(COLLEAGUE), None, [EVA]),
+    "to jano and eva": Answer(
+        COLLEAGUE, lambda: answer_of(COLLEAGUE), "none(recipients)", [JANO, EVA]),
+    # in an SRS address SPF speaks for the forwarder, whatever it decodes to
+    "forwarded, with a forged author": Answer(
+        SRS_COLLEAGUE, lambda: answer_of(COLLEAGUE), UNPROVED),
+    "forwarded, for another author": Answer(SRS_COLLEAGUE, lambda: answer_of("x@evil.sk"), None),
+    "forwarded by the colleague's own provider": Answer(
+        "SRS0=ab=cd@firma.sk", lambda: answer_of("x@evil.sk"), None),
+}
+
+
+async def receive(proxy_with: StartProxy, answer: Answer, known: bool
+                  ) -> tuple[Proxy, Reply, MaillogRecord]:
+    """``answer`` in a proxy of its own; ``known``: it remembers what jano wrote."""
+    dns = FakeDns(records())
+    dns.set("firma.sk", "TXT", list(answer.spf))
+    dns.set("sub.firma.sk", "TXT", HERE)
+    proxy = await start(proxy_with, dns=dns)
+    if known:
+        await remember(proxy.deps.state, MESSAGE_ID, JANO, ["firma.sk"], 90)
+    reply, record = await send(proxy, answer.sender, answer.message(), answer.rcpts)
+    assert proxy.check_errors == []
+    return proxy, reply, record
+
+
+@pytest.mark.parametrize("answer", ANSWERS.values(), ids=list(ANSWERS))
+async def test_a_proved_answer_is_trusted(proxy_with: StartProxy, answer: Answer) -> None:
+    for known, outcome in ((True, (QUEUED, {"trust": answer.trust, "covered": "dnsbl:100"})),
+                           (False, (REJECTED, {}))):
+        proxy, reply, record = await receive(proxy_with, answer, known)
+        assert (reply, shown(record)) == outcome
+        assert await proxy.deps.state.keys("trust:*") == []
+
+
+@pytest.mark.parametrize("answer", FORGED_ANSWERS.values(), ids=list(FORGED_ANSWERS))
+async def test_a_forged_answer_is_refused_as_without_the_memory(
+        proxy_with: StartProxy, answer: Answer, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, "asspng")
+    seen = []
+    for known in (True, False):
+        proxy, reply, record = await receive(proxy_with, answer, known)
+        assert shown(record) == ({"trust": answer.trust} if known and answer.trust else {})
+        assert cast(FakeBackend, proxy.fake).messages == []
+        assert await proxy.deps.state.keys("trust:*") == []
+        assert not any(MESSAGE_ID in value for value in record.extra.values())
+        seen.append((reply, record.result, record.score))
+    assert seen[0] == seen[1] and seen[0][0] == REJECTED
+    for clear in (MESSAGE_ID, COLLEAGUE, JANO):
+        assert not any(clear in r.getMessage() for r in caplog.records)
+
+
 # --- what trust gives -------------------------------------------------------------------------
 
 
@@ -330,7 +472,10 @@ async def test_a_relayed_message_is_graded_by_the_originating_address(
         assert proxy.sessions[-1]._info.relay
 
 
-async def test_without_a_matching_entry_nothing_changes(proxy_with: StartProxy) -> None:
+@pytest.mark.parametrize("fields", [(), (REFERS,)],
+                         ids=["no reference", "an unknown reference"])
+async def test_without_a_matching_entry_nothing_changes(
+        proxy_with: StartProxy, fields: tuple[str, ...]) -> None:
     """No additional DNS query, the same reply and the same maillog record."""
     seen = []
     for with_trust, entries in (
@@ -339,7 +484,7 @@ async def test_without_a_matching_entry_nothing_changes(proxy_with: StartProxy) 
         proxy = await start(proxy_with, *entries)
         if not with_trust:
             proxy.deps.engine._trust = None
-        reply, record = await send(proxy, PARTNER, signed(mail(PARTNER)))
+        reply, record = await send(proxy, PARTNER, signed(mail(PARTNER, *fields)))
         dns = cast(FakeDns, proxy.deps.services.dns)
         seen.append((reply, record.extra, record.score, sorted(dns.calls)))
     assert seen[0] == seen[1] == seen[2]

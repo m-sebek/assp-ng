@@ -64,7 +64,7 @@ class Gate:
         if what in self._raises:
             raise self._raises[what]
 
-    def candidate(self, ctx: CheckContext) -> bool:
+    async def candidate(self, ctx: CheckContext) -> bool:
         self._called("candidate", "candidate")
         return self._candidate
 

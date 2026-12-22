@@ -27,16 +27,17 @@ are held until the message's outcome is known and dropped with that 451: the ret
 checked again.
 
 Trust (spec 5 of the lists design): the ``TrustGate`` says at the start of HEADER whether the
-message is a *candidate*, one that at least one recipient could trust. Any other is handled as
-above. For a candidate all HEADER checks run, but what they found (hits, bonuses, notes of
-unevaluated results) waits. Then the gate settles the level, what the level covers is taken back
-from the earlier phases (``asspng.checks.settlement``), and the waiting results are applied in
-their order by the same method that applies a result at once: the first rejection that remains
-is the answer. An unevaluated result marks the transaction at once all the same, because later
-checks read ``affected``; the settlement removes the checks that the level takes back. A hit
-that would have ended the phase sets ``refusal_waits`` at once, so that SameSubject does not
-count a message that is refused today before it gets there (ruling P20). In BODY the level is
-known, so each result is covered as it arrives.
+message is a *candidate*, one that at least one recipient could trust because of the lists or
+because it answers a message of his (that costs a question to the state store, before any check
+of the phase). Any other is handled as above. For a candidate all HEADER checks run, but what
+they found (hits, bonuses, notes of unevaluated results) waits. Then the gate settles the level,
+what the level covers is taken back from the earlier phases (``asspng.checks.settlement``), and
+the waiting results are applied in their order by the same method that applies a result at once:
+the first rejection that remains is the answer. An unevaluated result marks the transaction at
+once all the same, because later checks read ``affected``; the settlement removes the checks
+that the level takes back. A hit that would have ended the phase sets ``refusal_waits`` at once,
+so that SameSubject does not count a message that is refused today before it gets there (ruling
+P20). In BODY the level is known, so each result is covered as it arrives.
 
 With level NONE a candidate gets the reply, the score and the header fields of a message that
 is no candidate. Its maillog fields, log lines and health counters can differ: the checks
@@ -146,7 +147,7 @@ class CheckEngine:
         notes: list[str] = []
         testmode = bool(self._read(ctx, "testmode"))
         # The trust gate, when this HEADER phase is to be settled; the results that wait for it.
-        gate = self._gate(ctx) if phase is Phase.HEADER else None
+        gate = await self._gate(ctx) if phase is Phase.HEADER else None
         waiting: list[_Ran] = []
         for check in self._checks:
             if phase not in check.phases:
@@ -246,13 +247,13 @@ class CheckEngine:
              ip_score=result.ip_score or settings.ip_score, ms=ran.ms, reason=result.reason)
         return ended
 
-    def _gate(self, ctx: CheckContext) -> TrustGate | None:
+    async def _gate(self, ctx: CheckContext) -> TrustGate | None:
         """The trust gate when the message is a candidate (spec 5.1), else None."""
         if self._trust is None or ctx.txn is None:
             return None
         try:
-            return self._trust if self._trust.candidate(ctx) else None
-        except Exception as exc:
+            return self._trust if await self._trust.candidate(ctx) else None
+        except Exception as exc:  # CancelledError propagates
             self._on_error("trust", exc)
             return None
 

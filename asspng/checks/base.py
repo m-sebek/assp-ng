@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from asspng.checks.lookups import Lookups
     from asspng.checks.message import AuthorDomains, ParsedMessage
     from asspng.checks.services import CheckServices
+    from asspng.replies.sent import Sent
 
 
 class Phase(Enum):
@@ -134,7 +135,8 @@ class TrustOutcome:
     # Spec 5.5: protect this message's network from now on, because SPF ties a trusted sender to
     # it (ruling P31). Also at level NONE, when only some recipients trust him (ruling P30).
     protects: bool = False
-    entries: tuple[ListEntry, ...] = ()  # the entries used, for the hit counters
+    # The entries used, for the hit counters; none when the message answers a user's own.
+    entries: tuple[ListEntry, ...] = ()
 
 
 @dataclass
@@ -220,9 +222,10 @@ class TransactionInfo:
     softened: list[str] = field(default_factory=list)
     trust_bonus: int = 0
     protected_nets: dict[str, bool] = field(default_factory=dict)
-    # What the trust gate keeps of a candidate until it is settled: its identities, and the
-    # event loop's time at which the wait for the evidence ends (None: it needs none).
-    trust_waits: tuple[Identities, float | None] | None = None
+    # What the trust gate keeps of a candidate until it is settled: its identities, the event
+    # loop's time at which the wait for the evidence ends (None: it needs none), and what the
+    # state store remembers of the messages it refers to.
+    trust_waits: tuple[Identities, float | None, Sent] | None = None
     # A recorded result of a candidate refuses the message unless trust takes it back; without
     # the lists the phase would have ended there (ruling P20).
     refusal_waits: bool = False
@@ -267,9 +270,10 @@ class CheckContext:
 class TrustGate(Protocol):
     """Who is trusted: the engine asks, and treats an error as no trust (spec 10)."""
 
-    def candidate(self, ctx: CheckContext) -> bool:
-        """Whether at least one recipient could trust the message at all (start of HEADER; no
-        I/O wait)."""
+    async def candidate(self, ctx: CheckContext) -> bool:
+        """Whether at least one recipient could trust the message at all (start of HEADER). It
+        runs for every message; only one that refers to another waits for the state store, a
+        second at most."""
         ...
 
     async def settle(self, ctx: CheckContext) -> TrustOutcome:

@@ -7,7 +7,7 @@ import dataclasses
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 
@@ -19,7 +19,7 @@ from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, SpfResult
 from asspng.checks import statewait as statewait_module
 from asspng.checks import trust as trust_module
-from asspng.checks.base import TrustOutcome
+from asspng.checks.base import TrustOutcome, wait_budget
 from asspng.checks.coverage import Level
 from asspng.checks.identity import Evidence, Identities, Status
 from asspng.checks.trust import Trust, grade, outlook
@@ -27,8 +27,10 @@ from asspng.lists.index import ListIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
 from asspng.net.ipnet import parse_ip
+from asspng.replies.sent import UNKNOWN, Sent, mark, remember
 from asspng.smtp.address import Address, parse_path
 from asspng.state.base import StateError, StateStore
+from asspng.state.memory_store import MemoryStore
 from tests.conftest import FakeClock
 from tests.support.timing import scaled
 from tests.unit.checks.test_dnsbl import IP, DnsblEnv, Records, make
@@ -44,6 +46,8 @@ IDS = Identities(envelope="bounce@firma.sk", raw_envelope="bounce@firma.sk", aut
 LISTED = Identities("list-bounces@l.sk", "list-bounces@l.sk", PARTNER, LIST)
 NET = "8.8.4.4/32"
 KEY = f"trust:net:{NET}"
+MESSAGE_ID = "1@example.com"
+REPLY = f"In-Reply-To: <{MESSAGE_ID}>\r\n"
 
 
 def entry(text: str, *, auto: bool = False, expires_at: float | None = None) -> ListEntry:
@@ -58,9 +62,19 @@ def proof(envelope: Status = FAIL, author: Status = FAIL, posted: bool = False,
 
 
 def graded(entries: Iterable[str | ListEntry], evidence: Evidence, *, ids: Identities = IDS,
-           mailboxes: Sequence[str] = (JANO,), ip: str | None = IP) -> TrustOutcome:
+           mailboxes: Sequence[str] = (JANO,), ip: str | None = IP, sent: Sent = Sent()
+           ) -> TrustOutcome:
     index = ListIndex(entry(item) if isinstance(item, str) else item for item in entries)
-    return grade(index, ids, None if ip is None else parse_ip(ip), mailboxes, evidence, NOW)
+    return grade(index, ids, None if ip is None else parse_ip(ip), mailboxes, evidence, NOW, sent)
+
+
+def wrote(*messages: tuple[str, str]) -> Sent:
+    """The memory of ``(mailbox, domain)`` messages under one Message-ID; the domain "" stands
+    for one that no person wrote."""
+    return Sent({MESSAGE_ID: frozenset(
+        found for mailbox, domain in messages
+        for found in (mark(MESSAGE_ID, mailbox),
+                      *([mark(MESSAGE_ID, mailbox, domain)] if domain else [])))})
 
 
 # --- the rule ---------------------------------------------------------------------------------
@@ -291,6 +305,133 @@ def test_entries_used(entries: list[str], evidence: Evidence, mailboxes: tuple[s
     assert graded(entries, evidence, mailboxes=mailboxes).entries == tuple(map(entry, used))
 
 
+# --- replies (spec 4.3 and 8.2) ---------------------------------------------------------------
+
+COLLEAGUE = "jan.novak@firma.sk"
+FROM_COLLEAGUE = Identities(COLLEAGUE, COLLEAGUE, COLLEAGUE)
+BOUNCES = Identities("bounce@firma.sk", "bounce@firma.sk", COLLEAGUE)
+BY_ENVELOPE = Identities(COLLEAGUE, COLLEAGUE, "x@y.sk")
+BY_AUTHOR = Identities("bounce@esp.sk", "bounce@esp.sk", COLLEAGUE)
+WROTE = wrote((JANO, "firma.sk"))
+ANSWERED = TrustOutcome(Level.WHITELIST, "whitelist(reply,user)")
+UNPROVED = TrustOutcome(Level.NONE, "none(reply:fail)")
+NOTHING = TrustOutcome(Level.NONE, "none")
+
+
+def test_a_colleague_may_answer() -> None:
+    """jano wrote to info@firma.sk. No hit is counted and no network is protected: the secret is
+    only a Message-ID."""
+    assert graded([], proof(PASS, PASS), ids=FROM_COLLEAGUE, sent=WROTE) == ANSWERED
+    assert graded([], proof(PASS, PASS), ids=FROM_COLLEAGUE) == NOTHING
+
+
+class Answer(NamedTuple):
+    ids: Identities
+    evidence: Evidence
+    outcome: TrustOutcome
+    sent: Sent = WROTE
+    mailboxes: Sequence[str] = (JANO,)
+    entries: Sequence[str] = ()
+
+
+def by_entry(level: Level, label: str, used: str, protects: bool = False) -> TrustOutcome:
+    return TrustOutcome(level, label, protects, (entry(used),))
+
+
+ANSWERS = {
+    # either identity, and only when it is proved: status none is no bonus
+    "the author is proved": Answer(BY_AUTHOR, proof(NONE, PASS), ANSWERED),
+    "the envelope is proved": Answer(BY_ENVELOPE, proof(PASS, FAIL), ANSWERED),
+    "one of the two is proved": Answer(FROM_COLLEAGUE, proof(PASS, FAIL), ANSWERED),
+    "the author has status none": Answer(BY_AUTHOR, proof(PASS, NONE), UNPROVED),
+    "the author fails": Answer(BY_AUTHOR, proof(PASS, FAIL), UNPROVED),
+    "the envelope has status none": Answer(BY_ENVELOPE, proof(NONE, PASS), UNPROVED),
+    "the envelope fails": Answer(BY_ENVELOPE, proof(FAIL, PASS), UNPROVED),
+    "DMARC failed": Answer(FROM_COLLEAGUE, proof(PASS, PASS, dmarc_failed=True), UNPROVED),
+    "no identity": Answer(Identities(), proof(PASS, PASS, True), NOTHING),
+    # exactly the domain that the message went to
+    "a subdomain": Answer(Identities("x@sub.firma.sk", "x@sub.firma.sk", "x@sub.firma.sk"),
+                          proof(PASS, PASS), NOTHING),
+    "the parent domain": Answer(FROM_COLLEAGUE, proof(PASS, PASS), NOTHING,
+                                wrote((JANO, "sub.firma.sk"))),
+    "another domain": Answer(Identities("x@firma.com", "x@firma.com", "x@firma.com"),
+                             proof(PASS, PASS), NOTHING),
+    # only the mailbox that wrote, and only what a person wrote
+    "another user wrote": Answer(FROM_COLLEAGUE, proof(PASS, PASS), NOTHING,
+                                 wrote((EVA, "firma.sk"))),
+    "a web form wrote": Answer(FROM_COLLEAGUE, proof(PASS, PASS), NOTHING, wrote((JANO, ""))),
+    "the store did not answer": Answer(FROM_COLLEAGUE, proof(PASS, PASS), NOTHING, UNKNOWN),
+    "two recipients, one wrote": Answer(
+        FROM_COLLEAGUE, proof(PASS, PASS), TrustOutcome(Level.NONE, "none(recipients)"),
+        mailboxes=(JANO, EVA)),
+    "two recipients, the second wrote": Answer(
+        FROM_COLLEAGUE, proof(PASS, PASS), TrustOutcome(Level.NONE, "none(recipients)"),
+        mailboxes=(EVA, JANO)),
+    "two recipients, both wrote": Answer(
+        FROM_COLLEAGUE, proof(PASS, PASS), ANSWERED, wrote((JANO, "firma.sk"), (EVA, "firma.sk")),
+        (JANO, EVA)),
+    # the envelope counts as the address that SPF proved: in an SRS address that is a forwarder
+    "BATV": Answer(Identities(COLLEAGUE, f"prvs=1234={COLLEAGUE}", "x@y.sk"), proof(PASS, FAIL),
+                   ANSWERED),
+    "SRS, decoded to the domain": Answer(SRS, proof(PASS, FAIL), NOTHING),
+    "SRS, decoded, with a forged author": Answer(
+        dataclasses.replace(SRS, author=COLLEAGUE), proof(PASS, FAIL), UNPROVED),
+    "SRS, decoded, with a proved author": Answer(
+        dataclasses.replace(SRS, author=COLLEAGUE), proof(FAIL, PASS), ANSWERED),
+    "SRS, sent on by the domain": Answer(SRS, proof(PASS, FAIL), NOTHING,
+                                         wrote((JANO, "fwd.sk"))),
+    "SRS that cannot be decoded": Answer(
+        Identities("srs0=h=t@firma.sk", "srs0=h=t@firma.sk", "x@y.sk"), proof(PASS, FAIL),
+        NOTHING),
+    # next to the lists
+    "a blacklisted author": Answer(FROM_COLLEAGUE, proof(PASS, PASS),
+                                   TrustOutcome(Level.NONE, "none(blacklist)"),
+                                   entries=[f"blacklist {COLLEAGUE} {USER}"]),
+    "a blacklisted envelope": Answer(BY_ENVELOPE, proof(PASS, PASS),
+                                     TrustOutcome(Level.NONE, "none(blacklist)"),
+                                     entries=["blacklist @firma.sk server"]),
+    "a whitelisted author": Answer(
+        FROM_COLLEAGUE, proof(PASS, PASS),
+        by_entry(Level.WHITELIST, "whitelist(author,user)", f"whitelist {COLLEAGUE} {USER}", True),
+        entries=[f"whitelist {COLLEAGUE} {USER}"]),
+    "an entry for noprocessing": Answer(
+        FROM_COLLEAGUE, proof(PASS, PASS),
+        by_entry(Level.NOPROCESSING, "noprocessing(author,server)",
+                 "noprocessing @firma.sk server", True),
+        entries=["noprocessing @firma.sk server"]),
+    "a whitelisted network": Answer(
+        FROM_COLLEAGUE, proof(PASS, PASS),
+        by_entry(Level.WHITELIST, "whitelist(network,server)", f"whitelistip {NET} server"),
+        entries=[f"whitelistip {NET} server"]),
+    "a whitelisted author who is not proved": Answer(
+        BOUNCES, proof(PASS, FAIL), ANSWERED, entries=[f"whitelist {COLLEAGUE} {USER}"]),
+    "a reply is better than a bonus": Answer(
+        BY_ENVELOPE, proof(PASS, NONE), ANSWERED, entries=[f"noprocessing x@y.sk {USER}"]),
+    "nothing is proved, the entry is named first": Answer(
+        BOUNCES, proof(), TrustOutcome(Level.NONE, "none(author:fail)"),
+        entries=[f"whitelist {COLLEAGUE} {USER}"]),
+}
+
+
+@pytest.mark.parametrize("answer", ANSWERS.values(), ids=list(ANSWERS))
+def test_an_answer(answer: Answer) -> None:
+    assert graded(answer.entries, answer.evidence, ids=answer.ids, mailboxes=answer.mailboxes,
+                  sent=answer.sent) == answer.outcome
+
+
+@pytest.mark.parametrize("ids, sent, mailboxes, expected", [
+    (FROM_COLLEAGUE, WROTE, (JANO,), (True, True)),
+    (FROM_COLLEAGUE, WROTE, (JANO, EVA), (True, False)),  # eva gives nothing, so no level
+    (FROM_COLLEAGUE, UNKNOWN, (JANO,), (False, False)),
+    (FROM_COLLEAGUE, wrote((JANO, "")), (JANO,), (False, False)),
+    (SRS, WROTE, (JANO,), (False, False)),
+], ids=["a reply", "to another one, too", "unknown", "a web form", "SRS"])
+def test_the_outlook_of_a_reply(ids: Identities, sent: Sent, mailboxes: tuple[str, ...],
+                                expected: tuple[bool, bool]) -> None:
+    """Without any entry only the proof of the reply can change the level."""
+    assert outlook(ListIndex(), ids, parse_ip(IP), mailboxes, NOW, sent) == expected
+
+
 ADDRESS_LISTS = ["whitelist", "noprocessing", "blacklist", "redlist"]
 ADDRESSES = [PARTNER, "bounce@firma.sk", LIST, "list-bounces@l.sk", "x@y.sk"]
 PATTERNS = [*ADDRESSES, "@firma.sk", "@.firma.sk", "@l.sk", "@.sk", "@y.sk"]
@@ -302,55 +443,82 @@ IP_ENTRIES = st.builds(
     lambda name, pattern, scope: ListEntry(ListName(name), pattern, scope),
     st.sampled_from(["whitelistip", "noprocessingip", "blacklistip", "nodelayip"]),
     st.sampled_from([NET, "8.8.0.0/16", "10.0.0.0/8"]), st.sampled_from([SERVER, DOMAIN, USER]))
-IDENTITIES = st.builds(Identities, *[st.sampled_from(["", *ADDRESSES])] * 4)
+IDENTITIES = st.builds(Identities, st.sampled_from(["", *ADDRESSES]),
+                       st.sampled_from(["", *ADDRESSES, SRS.raw_envelope]),
+                       *[st.sampled_from(["", *ADDRESSES])] * 2)
 MAILBOXES = st.lists(st.sampled_from([JANO, EVA, OUT]), min_size=1, max_size=3)
 STATUS = st.sampled_from(Status)
+SENT = st.lists(st.tuples(st.sampled_from([JANO, EVA, OUT]),
+                          st.sampled_from(["firma.sk", "l.sk", "y.sk", "fwd.sk", ""])),
+                max_size=4).map(lambda messages: wrote(*messages))
 
 
 @given(st.lists(ENTRIES, max_size=8), IDENTITIES, MAILBOXES,
-       st.sampled_from([NONE, FAIL]), st.sampled_from([NONE, FAIL]), st.booleans())
+       st.sampled_from([NONE, FAIL]), st.sampled_from([NONE, FAIL]), st.booleans(), SENT)
 def test_nothing_forged_reaches_whitelist(
         entries: list[ListEntry], ids: Identities, mailboxes: list[str], envelope: Status,
-        author: Status, dmarc_failed: bool) -> None:
+        author: Status, dmarc_failed: bool, sent: Sent) -> None:
     """Invariant 4 of spec 11."""
-    found = graded(entries, Evidence(envelope, author, False, dmarc_failed), ids=ids,
-                   mailboxes=mailboxes)
+    evidence = Evidence(envelope, author, False, dmarc_failed)
+    found = graded(entries, evidence, ids=ids, mailboxes=mailboxes, sent=sent)
     assert found.level <= Level.BONUS and not found.protects
     if dmarc_failed:
         assert found.level is Level.NONE
-
-
-LABEL = re.compile(r"(bonus|whitelist|noprocessing)\((author|envelope|list|network),"
-                   r"(user|domain|server)\)|none(\((author|envelope|list):fail\)"
-                   r"|\((blacklist|recipients)\))?")
+    # an answer without a proof gives nothing at all
+    assert found.level is graded(entries, evidence, ids=ids, mailboxes=mailboxes).level
 
 
 @given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES,
-       st.builds(Evidence, STATUS, STATUS, st.booleans(), st.booleans()))
+       st.builds(Evidence, STATUS, STATUS, st.booleans(), st.booleans()), SENT)
+def test_an_answer_only_adds_the_level_whitelist(
+        entries: list[ListEntry], ids: Identities, mailboxes: list[str], evidence: Evidence,
+        sent: Sent) -> None:
+    for mailbox in mailboxes:
+        without = graded(entries, evidence, ids=ids, mailboxes=[mailbox])
+        found = graded(entries, evidence, ids=ids, mailboxes=[mailbox], sent=sent)
+        if found.level is Level.NONE:
+            assert without.level is Level.NONE
+        elif found != without:
+            assert without.level < Level.WHITELIST
+            assert found == dataclasses.replace(ANSWERED, protects=without.protects)
+        assert found.protects is without.protects  # it never protects a network
+
+
+LABEL = re.compile(r"(bonus|whitelist|noprocessing)\((author|envelope|list|network),"
+                   r"(user|domain|server)\)|whitelist\(reply,user\)"
+                   r"|none(\((author|envelope|list|reply):fail\)|\((blacklist|recipients)\))?")
+
+
+@given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES,
+       st.builds(Evidence, STATUS, STATUS, st.booleans(), st.booleans()), SENT)
 def test_a_label_never_holds_an_address(entries: list[ListEntry], ids: Identities,
-                                        mailboxes: list[str], evidence: Evidence) -> None:
-    found = graded(entries, evidence, ids=ids, mailboxes=mailboxes)
+                                        mailboxes: list[str], evidence: Evidence, sent: Sent
+                                        ) -> None:
+    found = graded(entries, evidence, ids=ids, mailboxes=mailboxes, sent=sent)
     assert LABEL.fullmatch(found.label), found.label
     assert found.label.startswith("none") is (found.level is Level.NONE)
-    assert all(graded(entries, evidence, ids=ids, mailboxes=[mailbox]).level >= found.level
-               for mailbox in mailboxes)
+    assert all(graded(entries, evidence, ids=ids, mailboxes=[mailbox], sent=sent).level
+               >= found.level for mailbox in mailboxes)
 
 
 @settings(max_examples=500)
 @given(st.lists(ENTRIES | IP_ENTRIES, max_size=8), IDENTITIES, MAILBOXES,
-       st.builds(Evidence, STATUS, STATUS, st.booleans(), st.booleans()))
-@example([entry(WHITE)], BY_ESP, [JANO], proof(author=PASS))  # trusted, protects nothing
-@example([entry(f"whitelistip {NET} {USER}"), entry(WHITE)], BY_ESP, [JANO], proof(PASS, PASS))
+       st.builds(Evidence, STATUS, STATUS, st.booleans(), st.booleans()), SENT)
+@example([entry(WHITE)], BY_ESP, [JANO], proof(author=PASS), Sent())  # it protects nothing
+@example([entry(f"whitelistip {NET} {USER}"), entry(WHITE)], BY_ESP, [JANO], proof(PASS, PASS),
+         Sent())
+@example([], BY_AUTHOR, [JANO], proof(author=PASS), WROTE)
+@example([entry(f"whitelistip {NET} {USER}")], BY_AUTHOR, [JANO], proof(author=PASS), WROTE)
 def test_the_outlook_knows_what_evidence_can_change(
         entries: list[ListEntry], ids: Identities, mailboxes: list[str],
-        evidence: Evidence) -> None:
+        evidence: Evidence, sent: Sent) -> None:
     """The gate asks before the evidence is known. What it says must hold whatever the evidence
     turns out to be: nobody trusts the message, or its level and protection are certain."""
     def result(given: Evidence, *to: str) -> tuple[Level, bool]:
-        found = graded(entries, given, ids=ids, mailboxes=to or mailboxes)
+        found = graded(entries, given, ids=ids, mailboxes=to or mailboxes, sent=sent)
         return found.level, found.protects
 
-    possible, undecided = outlook(ListIndex(entries), ids, parse_ip(IP), mailboxes, NOW)
+    possible, undecided = outlook(ListIndex(entries), ids, parse_ip(IP), mailboxes, NOW, sent)
     best, worst = proof(PASS, PASS, bool(ids.list)), proof(dmarc_failed=True)
     assert possible is any(result(best, one)[0] > Level.NONE for one in mailboxes)
     assert undecided is (result(best) != result(worst))
@@ -402,7 +570,7 @@ class GateEnv:
             " ".join(key): count for key, (count, _) in batch.hits.items()}
 
     async def settled(self) -> TrustOutcome:
-        assert self.gate.candidate(self.ctx)
+        assert await self.gate.candidate(self.ctx)
         return await self.gate.settle(self.ctx)
 
     async def marked(self) -> dict[str, str]:
@@ -414,7 +582,7 @@ SPF = {("firma.sk", "TXT"): ["v=spf1 ip4:8.8.4.4 -all"]}
 
 async def test_a_message_with_an_entry_is_a_candidate(etc_dir: Path) -> None:
     env = GateEnv(etc_dir, WHITE)
-    assert env.gate.candidate(env.ctx) is True
+    assert await env.gate.candidate(env.ctx) is True
     assert env.hits() == {}  # nothing is decided yet
 
 
@@ -432,7 +600,7 @@ async def test_a_message_with_an_entry_is_a_candidate(etc_dir: Path) -> None:
 async def test_no_candidate(etc_dir: Path, change: Callable[[GateEnv], None]) -> None:
     env = GateEnv(etc_dir, entry(WHITE, expires_at=NOW + 100))
     change(env)
-    assert env.gate.candidate(env.ctx) is False
+    assert await env.gate.candidate(env.ctx) is False
     await asyncio.sleep(0)
     assert env.dns.calls == []  # and it costs no query
 
@@ -441,22 +609,26 @@ async def test_no_candidate(etc_dir: Path, change: Callable[[GateEnv], None]) ->
 async def test_trust_can_be_switched_off(etc_dir: Path, enabled: bool) -> None:
     env = GateEnv(etc_dir, WHITE, f"noprocessingip {NET} server",
                   policy={"trust.enabled": enabled})
-    assert env.gate.candidate(env.ctx) is enabled
+    assert await env.gate.candidate(env.ctx) is enabled
 
 
-async def test_without_entries_the_message_is_not_even_read(
+async def test_without_entries_and_references_nothing_is_read(
         etc_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """It runs for every message, so an unused feature costs nothing."""
+    """It runs for every message, so an unused feature costs next to nothing."""
     env = GateEnv(etc_dir)
+    store = NotingStore()
+    env.ctx.state = store
     for name in ("identities", "grade", "start_lookups"):
         monkeypatch.setattr(trust_module, name, lambda *args: pytest.fail("was called"))
-    assert env.gate.candidate(env.ctx) is False
+    assert await env.gate.candidate(env.ctx) is False
+    await asyncio.sleep(0)
     assert env.clock.calls == 0 and env.txn.authors is None
+    assert store.asked == [] and env.dns.calls == []
 
 
 async def test_candidates_start_their_lookups_at_once(etc_dir: Path) -> None:
     env = GateEnv(etc_dir, WHITE, records=SPF)
-    assert env.gate.candidate(env.ctx)
+    assert await env.gate.candidate(env.ctx)
     await asyncio.sleep(0)
     assert set(env.dns.calls) == {("firma.sk", "TXT"), ("_dmarc.firma.sk", "TXT")}
 
@@ -499,7 +671,7 @@ async def test_one_trusting_recipient_protects_the_network(
 async def test_settle_uses_the_lists_as_they_are_then(etc_dir: Path) -> None:
     """An entry removed while the checks ran gives nothing any more."""
     env = GateEnv(etc_dir, WHITE, records=SPF)
-    assert env.gate.candidate(env.ctx)
+    assert await env.gate.candidate(env.ctx)
     env.lists.replace(ListIndex([entry("redlist x@y.sk server")]), "db")
     assert await env.gate.settle(env.ctx) == TrustOutcome(Level.NONE, "none")
 
@@ -508,7 +680,7 @@ async def test_settle_uses_the_lists_as_they_are_then(etc_dir: Path) -> None:
 async def test_an_entry_can_expire_before_the_settlement(etc_dir: Path, seconds: int,
                                                          label: str) -> None:
     env = GateEnv(etc_dir, entry(WHITE, expires_at=NOW + 100), records=SPF)
-    assert env.gate.candidate(env.ctx)
+    assert await env.gate.candidate(env.ctx)
     env.clock.advance(seconds)
     assert (await env.gate.settle(env.ctx)).label == label
 
@@ -517,7 +689,7 @@ async def test_evidence_that_nobody_asked_for_is_no_proof(etc_dir: Path) -> None
     """Only the network was listed at first, so nothing was looked up. An entry for the sender
     that appears then finds no evidence, although SPF passed."""
     env = GateEnv(etc_dir, f"noprocessingip {NET} server", records=SPF)
-    assert env.gate.candidate(env.ctx)
+    assert await env.gate.candidate(env.ctx)
     env.lists.index.put(entry(WHITE))
     found = await env.gate.settle(env.ctx)
     assert (found.level, found.protects) == (Level.NETWORK, False)
@@ -530,7 +702,7 @@ async def test_one_message_is_graded_at_one_time(etc_dir: Path) -> None:
     env = GateEnv(etc_dir, f"whitelist {PARTNER} server", f"noprocessingip {NET} server")
     env.txn.recipients = [Address(f"u{n}", "example.com") for n in range(20)]
     env.clock.calls = 0
-    assert env.gate.candidate(env.ctx)
+    assert await env.gate.candidate(env.ctx)
     assert env.clock.calls == 1
 
 
@@ -538,9 +710,105 @@ async def test_a_relayed_message_is_graded_by_its_origin(etc_dir: Path) -> None:
     env = GateEnv(etc_dir, "noprocessingip 9.9.9.0/24 server", f"blacklistip {NET} server",
                   header="Subject: x\r\n")
     env.env.session.relay = True
-    assert env.gate.candidate(env.ctx) is False  # the origin is unknown
+    assert await env.gate.candidate(env.ctx) is False  # the origin is unknown
     env.txn.origin_ip, env.txn.origin_net = parse_ip("9.9.9.9"), "9.9.9.9/32"
     assert (await env.settled()).label == "noprocessing(network,server)"
+
+
+# --- replies (spec 8.2) -----------------------------------------------------------------------
+
+
+class NotingStore(MemoryStore):
+    """``asked`` holds the operations that the gate uses, in their order."""
+
+    def __init__(self) -> None:
+        super().__init__(100, lambda: NOW)
+        self.asked: list[str] = []
+
+    async def find_hashes(self, keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        self.asked.append("find_hashes")
+        return await super().find_hashes(keys)
+
+    async def set_hash(self, key: str, values: Mapping[str, str], ttl_s: int | None) -> None:
+        self.asked.append("set_hash")
+        await super().set_hash(key, values, ttl_s)
+
+
+async def a_reply(etc_dir: Path, *entries: str, wrote_to: Sequence[str] = ("firma.sk",),
+                  spf: str = "pass", policy: dict[str, object] | None = None
+                  ) -> tuple[GateEnv, NotingStore]:
+    """The partner's message refers to one that jano wrote to somebody at ``wrote_to``; without
+    a domain nothing is remembered."""
+    env = GateEnv(etc_dir, *entries, header=f"From: {PARTNER}\r\n{REPLY}", records=SPF, spf=spf,
+                  policy=policy)
+    env.ctx.state = store = NotingStore()
+    if wrote_to:
+        await remember(store, MESSAGE_ID, JANO, wrote_to, 90)
+    return env, store
+
+
+async def test_a_reply_is_a_candidate_with_empty_lists(etc_dir: Path) -> None:
+    env, store = await a_reply(etc_dir)
+    assert await env.gate.candidate(env.ctx) is True
+    await store.delete(*await store.keys("sent:*"))
+    # The store is not asked again, no hit is counted and no network protected.
+    assert await env.gate.settle(env.ctx) == ANSWERED
+    assert store.asked == ["find_hashes"] and env.hits() == {}
+
+
+@pytest.mark.parametrize("field", ["In-Reply-To", "References"])
+async def test_either_field_makes_a_reply(etc_dir: Path, field: str) -> None:
+    env, _ = await a_reply(etc_dir)
+    env.txn.header = (f"From: {PARTNER}\r\n{field}: <0@x.example>\r\n <{MESSAGE_ID}>\r\n"
+                      ).encode()
+    assert await env.settled() == ANSWERED
+
+
+async def test_a_forged_reply_is_settled_without_trust(etc_dir: Path) -> None:
+    env, store = await a_reply(etc_dir, spf="fail")
+    assert await env.settled() == UNPROVED
+    assert store.asked == ["find_hashes"]
+
+
+async def test_an_entry_and_a_reply(etc_dir: Path) -> None:
+    """The entry is named, its hit counts, and it protects the network."""
+    env, store = await a_reply(etc_dir, WHITE)
+    found = await env.settled()
+    assert (found.label, found.protects) == ("whitelist(author,user)", True)
+    assert env.hits() == {WHITE: 1} and store.asked == ["find_hashes", "set_hash"]
+
+
+@pytest.mark.parametrize("entries", [(), (f"whitelist other@firma.sk {USER}",)],
+                         ids=["empty lists", "another entry"])
+async def test_references_without_a_memory_cost_one_question(
+        etc_dir: Path, entries: tuple[str, ...]) -> None:
+    env, store = await a_reply(etc_dir, *entries, wrote_to=())
+    env.txn.header += b"References:" + b"".join(b" <%d@x.example>" % n for n in range(50))
+    assert await env.gate.candidate(env.ctx) is False
+    await asyncio.sleep(0)
+    assert store.asked == ["find_hashes"] and env.dns.calls == []
+
+
+async def test_a_reply_from_another_domain_is_no_candidate(etc_dir: Path) -> None:
+    env, _ = await a_reply(etc_dir, wrote_to=("sub.firma.sk", "sk", "firma.com"))
+    assert await env.gate.candidate(env.ctx) is False
+    await asyncio.sleep(0)
+    assert env.dns.calls == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda env: setattr(env.ctx.session, "trusted", True),
+    lambda env: setattr(env.ctx.session, "auth_user", "jano"),
+    None,
+], ids=["trusted", "authenticated", "switched off"])
+@pytest.mark.parametrize("entries", [(), (WHITE,)], ids=["empty lists", "with an entry"])
+async def test_the_store_is_not_asked(etc_dir: Path, change: Callable[[GateEnv], None] | None,
+                                      entries: tuple[str, ...]) -> None:
+    env, store = await a_reply(etc_dir, *entries, policy={"trust.enabled": change is not None})
+    if change is not None:
+        change(env)
+    assert await env.gate.candidate(env.ctx) is False
+    assert store.asked == []
 
 
 # --- time limits ------------------------------------------------------------------------------
@@ -551,11 +819,49 @@ async def test_settle_ends_at_its_own_deadline(etc_dir: Path) -> None:
     env = GateEnv(etc_dir, WHITE, records=SPF, policy={"checks.dmarc.timeout_ms": 250})
     env.dns.delay_s = 30.0
     started = time.monotonic()
-    assert env.gate.candidate(env.ctx)
+    assert await env.gate.candidate(env.ctx)
     assert (await env.gate.settle(env.ctx)).label == "none(author:fail)"
     assert 0.15 <= time.monotonic() - started < scaled(0.6)
     started = time.monotonic()
     await env.gate.settle(env.ctx)  # the same deadline, not a new one
+    assert time.monotonic() - started < scaled(0.1)
+
+
+async def test_the_wait_for_the_store_is_part_of_the_budget(
+        etc_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The deadline counts from the call, not from the store's answer."""
+    env, store = await a_reply(etc_dir, policy={"checks.dmarc.timeout_ms": 5000})
+    loop, asked_at = asyncio.get_running_loop(), []
+    real = store.find_hashes
+
+    async def find_hashes(keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
+        asked_at.append(loop.time())
+        await asyncio.sleep(0.1)
+        return await real(keys)
+    monkeypatch.setattr(store, "find_hashes", find_hashes)
+    called_at = loop.time()
+    assert await env.gate.candidate(env.ctx)
+    assert env.txn.trust_waits is not None
+    deadline = env.txn.trust_waits[1]
+    assert deadline is not None
+    assert called_at <= deadline - wait_budget(5.0) <= asked_at[0] < loop.time() - 0.09
+
+
+@pytest.mark.parametrize("dns_delay, label", [(0.0, "whitelist(author,user)"),
+                                              (30.0, "none(author:fail)")])
+async def test_a_store_that_takes_the_whole_budget(
+        etc_dir: Path, monkeypatch: pytest.MonkeyPatch, dns_delay: float, label: str) -> None:
+    """The lookups start all the same: an answer that is in when the level is settled counts,
+    and nobody waits for a later one."""
+    monkeypatch.setattr(statewait_module, "STATE_WAIT_S", 0.2)
+    env, _ = await a_reply(etc_dir, WHITE, policy={"checks.dmarc.timeout_ms": 100})
+    env.ctx.state = cast(StateStore, BrokenStore(hangs))
+    env.dns.delay_s = dns_delay
+    assert await env.gate.candidate(env.ctx)
+    await asyncio.sleep(0.05)  # the HEADER checks run
+    started = time.monotonic()
+    env.ctx.state = NotingStore()
+    assert (await env.gate.settle(env.ctx)).label == label
     assert time.monotonic() - started < scaled(0.1)
 
 
@@ -617,6 +923,10 @@ class BrokenStore:
         self.calls.append(f"set {key}")
         return await self._act()
 
+    async def find_hashes(self, keys: Sequence[str]) -> Any:
+        self.calls.append(f"find {len(keys)}")
+        return await self._act()
+
 
 async def hangs() -> None:
     await asyncio.sleep(10)
@@ -650,10 +960,36 @@ async def test_a_failing_state_store_costs_no_message(
     assert PARTNER not in caplog.text and JANO not in caplog.text
 
 
-async def test_the_session_can_still_cancel_the_wait(etc_dir: Path) -> None:
-    env = GateEnv(etc_dir, WHITE, records=SPF)
+@pytest.mark.parametrize("act, error", [(hangs, "TimeoutError"), (fails, "StateError")])
+@pytest.mark.parametrize("entries", [(), (WHITE,)], ids=["empty lists", "with an entry"])
+async def test_a_reply_gets_no_trust_while_the_store_fails(
+        etc_dir: Path, act: Callable[[], Awaitable[Any]], error: str, entries: tuple[str, ...],
+        monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    monkeypatch.setattr(statewait_module, "STATE_WAIT_S", 0.05)
+    caplog.set_level(logging.DEBUG)
+    env, _ = await a_reply(etc_dir, *entries)
+    store = BrokenStore(act)
+    env.ctx.state = cast(StateStore, store)
+    started = time.monotonic()
+    assert await env.gate.candidate(env.ctx) is bool(entries)
+    assert time.monotonic() - started < scaled(0.5)
+    assert store.calls == ["find 1"]
+    assert [r.getMessage() for r in caplog.records if r.name == trust_module.__name__] == [
+        f"s=s1 trust: the state store failed: {error}"]
+    for clear in (PARTNER, JANO, "firma.sk", MESSAGE_ID):
+        assert clear not in caplog.text
+    if entries:
+        env.ctx.state = NotingStore()
+        assert (await env.gate.settle(env.ctx)).label == "whitelist(author,user)"
+
+
+@pytest.mark.parametrize("ask", ["candidate", "protected"])
+async def test_the_session_can_still_cancel_the_wait(etc_dir: Path, ask: str) -> None:
+    env, _ = await a_reply(etc_dir, WHITE)
     env.ctx.state = cast(StateStore, BrokenStore(hangs))
-    task = asyncio.ensure_future(env.gate.protected(env.ctx, NET))
+    asked: Awaitable[bool] = (env.gate.candidate(env.ctx) if ask == "candidate"
+                              else env.gate.protected(env.ctx, NET))
+    task = asyncio.ensure_future(asked)
     await asyncio.sleep(0.01)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
