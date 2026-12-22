@@ -8,15 +8,16 @@ after the last HEADER check, with the evidence.
 
 The engine sets no time limit (ruling P21), so everything here that waits has its own: the
 evidence the budget of the DMARC check, counted from the start of the HEADER phase, and the
-state store a second. Labels and log lines never hold an address or a domain.
+state store a second (``asspng.checks.statewait``). Labels and log lines never hold an address
+or a domain.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TypeVar, cast
+from typing import cast
 
 from asspng.checks.base import (
     CheckContext,
@@ -37,12 +38,12 @@ from asspng.checks.identity import (
     start_lookups,
 )
 from asspng.checks.relay import ip_for, net_for
+from asspng.checks.statewait import ask_state
 from asspng.lists.index import ListIndex
 from asspng.lists.model import ListEntry, ListName
 from asspng.net.ipnet import IPAddress
 
 _log = logging.getLogger(__name__)
-_T = TypeVar("_T")
 
 # --- the rule (spec 4.3) ----------------------------------------------------------------------
 
@@ -163,7 +164,6 @@ def _given(entry: ListEntry, status: Status) -> Level:
 
 # --- the gate (spec 5.1 and 5.5) --------------------------------------------------------------
 
-STATE_WAIT_S = 1.0  # for one operation of the state store
 PROTECTED = "trust:net:"  # + the network: the state key of its protection
 _DAY_S = 86400
 
@@ -210,13 +210,13 @@ class Trust:
         net = net_for(ctx)  # "" for relayed mail of unknown origin
         if net:
             # If this fails the message still protects itself: its sender is proved all the same.
-            await _ask_state(ctx, _protect(ctx, net, days))
+            await ask_state(ctx, "trust", _protect(ctx, net, days))
         return outcome
 
     async def protected(self, ctx: CheckContext, net: str) -> bool:
         if not _protect_days(ctx):
             return False
-        return bool(await _ask_state(ctx, ctx.state.get_hash(PROTECTED + net)))
+        return bool(await ask_state(ctx, "trust", ctx.state.get_hash(PROTECTED + net)))
 
 
 def _mailboxes(txn: TransactionInfo) -> list[str]:
@@ -232,15 +232,3 @@ async def _protect(ctx: CheckContext, net: str, days: int) -> None:
 
 def _protect_days(ctx: CheckContext) -> int:
     return cast(int, ctx.config.get("trust.protect_days"))
-
-
-async def _ask_state(ctx: CheckContext, operation: Awaitable[_T]) -> _T | None:
-    """The answer of the state store, or None when it fails or takes too long: its trouble
-    says nothing about the message, so that is no error."""
-    try:
-        async with asyncio.timeout(STATE_WAIT_S):
-            return await operation
-    except Exception as exc:  # the type only: the message may carry the key
-        _log.info("s=%s trust: the state store failed: %s", ctx.session.session_id,
-                  type(exc).__name__)
-        return None

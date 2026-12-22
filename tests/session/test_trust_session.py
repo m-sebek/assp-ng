@@ -15,6 +15,7 @@ from typing import NamedTuple, cast
 import dkim  # type: ignore[import-untyped]
 import pytest
 
+from asspng.checks import statewait as statewait_module
 from asspng.checks import trust as trust_module
 from asspng.checks.trust import Trust
 from asspng.domains.index import DomainEntry, DomainIndex
@@ -481,7 +482,7 @@ async def test_protection_can_be_switched_off(proxy_with: StartProxy) -> None:
 
 async def test_a_state_store_that_hangs_delays_no_message(
         proxy_with: StartProxy, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(trust_module, "STATE_WAIT_S", 0.05)
+    monkeypatch.setattr(statewait_module, "STATE_WAIT_S", 0.05)
     proxy = await start(proxy_with, WHITE)
     state = proxy.deps.state
     real = state.set_hash

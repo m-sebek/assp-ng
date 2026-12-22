@@ -17,6 +17,7 @@ from hypothesis import strategies as st
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, SpfResult
+from asspng.checks import statewait as statewait_module
 from asspng.checks import trust as trust_module
 from asspng.checks.base import TrustOutcome
 from asspng.checks.coverage import Level
@@ -626,14 +627,14 @@ async def fails() -> None:
 
 
 def test_the_state_store_has_one_second() -> None:
-    assert trust_module.STATE_WAIT_S == 1.0
+    assert statewait_module.STATE_WAIT_S == 1.0
 
 
 @pytest.mark.parametrize("act, error", [(hangs, "TimeoutError"), (fails, "StateError")])
 async def test_a_failing_state_store_costs_no_message(
         etc_dir: Path, act: Callable[[], Awaitable[Any]], error: str,
         monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(trust_module, "STATE_WAIT_S", 0.05)
+    monkeypatch.setattr(statewait_module, "STATE_WAIT_S", 0.05)
     caplog.set_level(logging.DEBUG)
     env = GateEnv(etc_dir, WHITE, records=SPF)
     store = BrokenStore(act)

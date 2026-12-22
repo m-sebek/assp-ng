@@ -29,14 +29,14 @@ checked again.
 Trust (spec 5 of the lists design): the ``TrustGate`` says at the start of HEADER whether the
 message is a *candidate*, one that at least one recipient could trust. Any other is handled as
 above. For a candidate all HEADER checks run, but what they found (hits, bonuses, notes of
-unevaluated results) waits. Then the gate settles the level, what the level covers is taken
-back from the earlier phases, and the waiting results are applied in their order by the same
-method that applies a result at once: the first rejection that remains is the answer. An
-unevaluated result marks the transaction at once all the same, because later checks read
-``affected``; the settlement removes the checks that the level takes back. A hit that would
-have ended the phase sets ``refusal_waits`` at once, so that SameSubject does not count a
-message that is refused today before it gets there (ruling P20). In BODY the level is known,
-so each result is covered as it arrives.
+unevaluated results) waits. Then the gate settles the level, what the level covers is taken back
+from the earlier phases (``asspng.checks.settlement``), and the waiting results are applied in
+their order by the same method that applies a result at once: the first rejection that remains
+is the answer. An unevaluated result marks the transaction at once all the same, because later
+checks read ``affected``; the settlement removes the checks that the level takes back. A hit
+that would have ended the phase sets ``refusal_waits`` at once, so that SameSubject does not
+count a message that is refused today before it gets there (ruling P20). In BODY the level is
+known, so each result is covered as it arrives.
 
 With level NONE a candidate gets the reply, the score and the header fields of a message that
 is no candidate. Its maillog fields, log lines and health counters can differ: the checks
@@ -70,15 +70,15 @@ from asspng.checks.base import (
     CheckSettings,
     Mode,
     Phase,
-    TransactionInfo,
     TrustGate,
     TrustOutcome,
     Unevaluated,
     spared_from_ip_score,
 )
-from asspng.checks.coverage import ABUSE_CHECKS, Effect, Level, check_of, effect, floor_points
+from asspng.checks.coverage import ABUSE_CHECKS, Effect, Level, effect
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net, net_for
+from asspng.checks.settlement import cover, level_of, sum_up, take_back
 from asspng.log.debug import CHK
 from asspng.smtp.replies import R_SCORE, Reply
 
@@ -216,7 +216,7 @@ class CheckEngine:
         return (outcome, reply) when it ends the phase. The only place where a result takes
         effect: at once, or for a candidate's HEADER phase after the settlement."""
         check, settings, result = ran.check, ran.settings, ran.result
-        treatment = effect(check.name, _level(ctx))
+        treatment = effect(check.name, level_of(ctx))
         if result.unevaluated:
             if treatment is not Effect.TAKEN and testmode and _tempfails(ran, ctx, phase):
                 note = f"{check.name}: not evaluated ({result.unevaluated})"
@@ -232,7 +232,7 @@ class CheckEngine:
             points = 0
             if settings.mode in (Mode.BLOCK, Mode.SCORE):
                 points = result.msg_score or settings.msg_score
-            _cover(ctx.txn, check.name, points)
+            cover(ctx.txn, check.name, points)
             _tap(ctx, phase, check.name, "taken", score=points, ms=ran.ms, reason=result.reason)
             return None
         if treatment is Effect.SCORES and ctx.txn is not None:
@@ -270,33 +270,11 @@ class CheckEngine:
         _tap(ctx, phase, "trust", level.name.lower(),
              ms=(time.perf_counter() - started) * 1000, reason=label)
         if level is not Level.NONE:
-            _take_back(txn, level)
+            take_back(txn, level)
 
     def _sum_up_trust(self, ctx: CheckContext) -> None:
-        """Bring the trust bonus of a settled message up to date (spec 5.3: it never takes the
-        score below the floor), and with it the warning; write its maillog fields (5.6)."""
-        txn = ctx.txn
-        if txn is None or txn.trust is None:
-            return
-        level = txn.trust.level
-        note = f"trust: {level.name.lower()}"
-        if txn.trust_bonus:
-            txn.reasons.remove((note, txn.trust_bonus))
-            txn.score -= txn.trust_bonus
-            txn.trust_bonus = 0
-        score = txn.score
-        if level is not Level.NONE:
-            spare = max(0, score - floor_points(txn.reasons, level))
-            txn.trust_bonus = -min(_as_int(self._read(ctx, "trust.bonus")), spare)
-            if txn.trust_bonus:
-                _add_score(ctx, note, txn.trust_bonus)
-            # The phases before this one; ``_score_limit`` adds the warning of this one.
-            txn.warn = bool(txn.marks) or txn.warn_margin + txn.trust_bonus >= 0
-        txn.log["trust"] = txn.trust.label
-        txn.log["untrusted"] = str(score + sum(txn.covered.values()))
-        if txn.covered or txn.softened:
-            txn.log["covered"] = ",".join(
-                [f"{check}:{points}" for check, points in txn.covered.items()] + txn.softened)
+        if ctx.txn is not None:
+            sum_up(ctx.txn, lambda: _as_int(self._read(ctx, "trust.bonus")))
 
     def _unevaluated(self, ran: _Ran, ctx: CheckContext, phase: Phase, testmode: bool) -> None:
         """A result the proxy could not produce (ruling R34): recorded on the transaction
@@ -318,7 +296,7 @@ class CheckEngine:
             return
         txn.unevaluated.setdefault(check.name, reason)
         if (_tempfails(ran, ctx, phase) and not testmode
-                and effect(check.name, _level(ctx)) is not Effect.TAKEN):
+                and effect(check.name, level_of(ctx)) is not Effect.TAKEN):
             txn.affected.append(check.name)
 
     def prefetch(self, trigger: Phase, ctx: CheckContext) -> None:
@@ -561,41 +539,6 @@ def _tempfails(ran: _Ran, ctx: CheckContext, phase: Phase) -> bool:
     DATA it is only recorded: the 451 is the end of DATA's answer."""
     return (ctx.txn is not None and phase in _END_OF_DATA
             and ran.settings.mode in (Mode.BLOCK, Mode.SCORE))
-
-
-def _level(ctx: CheckContext) -> Level:
-    """The settled trust level of the message; NONE before that and without a candidate."""
-    if ctx.txn is None or ctx.txn.trust is None:
-        return Level.NONE
-    return ctx.txn.trust.level
-
-
-def _cover(txn: TransactionInfo, check: str, points: int) -> None:
-    txn.covered[check] = txn.covered.get(check, 0) + points
-
-
-def _take_back(txn: TransactionInfo, level: Level) -> None:
-    """Take back what the checks that ``level`` covers left on the message before the
-    settlement: points and notes of the earlier phases, and the 451 of unevaluated ones. A
-    negative score is a check's bonus, which always stays. There is no mark to take back: the
-    covered checks that run before DATA run before there is a transaction to mark. A hit that
-    test mode or the mode ``test`` only noted left no points, so ``covered`` and ``untrusted``
-    count 0 for it, also in block mode (a HEADER or BODY hit in block mode counts its points)."""
-    reasons, txn.reasons = txn.reasons, []
-    for note, points in reasons:
-        if points > 0 and effect(check_of(note), level) is Effect.TAKEN:
-            txn.score -= points
-            txn.warn_margin -= points
-            _cover(txn, check_of(note), points)
-        else:
-            txn.reasons.append((note, points))
-    notes, txn.would_reject = txn.would_reject, []
-    for note in notes:
-        if effect(check_of(note), level) is Effect.TAKEN:
-            _cover(txn, check_of(note), 0)
-        else:
-            txn.would_reject.append(note)
-    txn.affected = [check for check in txn.affected if effect(check, level) is not Effect.TAKEN]
 
 
 def _hit_outcome(mode: Mode, testmode: bool, result: CheckResult) -> str:
