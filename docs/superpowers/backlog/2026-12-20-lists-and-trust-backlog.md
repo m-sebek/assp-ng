@@ -98,3 +98,18 @@ rebuilt one only after the last step, not after each (T9).
 `test_every_list_has_its_commands` is weak (T6).
 - One `ResourceWarning` was seen once under `-X dev` in Task 8 and not traced. The open connection
 in section 1 may be its cause (T8).
+
+## 7. Found by the last re-review
+
+- ⚠ When the `From:` values together exceed 4096 characters, `_CANDIDATE` in
+  `asspng/checks/message.py` reads a quoted local part as empty, so a long display name followed by
+  `<"spam"@x.example>` passes an author entry for `spam@x.example`. Entries for the domain work.
+- An author domain padded to more than 506 characters no longer matches an author entry on the
+  blacklist. DMARC treats it as a malformed author, which only scores by default.
+- In `write_one` (`asspng/db/lists.py`) one savepoint covers the renewal and the hits of a key, so
+  hits that the table cannot take also lose the renewal.
+- `debug on` for a sender or recipient compares the address as written: `"jano"@x` is missed.
+- `a..b@x` and `"a..b"@x` are two keys, because only plain dot-atoms lose their quotes.
+- A recipient refused by the score limit at `RCPT TO` gets no `refused=` in the maillog.
+- Two lines `Task was destroyed but it is pending` (`asspng/checks/lookups.py`) were seen in one run
+  of `tests/unit/checks` and not traced.
