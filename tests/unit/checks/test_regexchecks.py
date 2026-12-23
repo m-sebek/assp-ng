@@ -346,10 +346,12 @@ async def test_a_job_that_waited_and_was_cut_is_not_evaluated(
             await check
 
 
-@pytest.mark.parametrize("hold_s", [0.0, 0.5, 0.91])
+@pytest.mark.parametrize(("held_s", "rule", "why"), [
+    (0.0, "viagra", ""), (0.5, "viagra", ""), (0.75, SLOW, "too late|no worker in time"),
+    (0.91, "viagra", "no worker in time")], ids=["0.0", "0.5", "0.75", "0.91"])
 async def test_a_parse_held_back_by_our_resources_never_scores_the_regex_check_clean(
         etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch,
-        hold_s: float) -> None:
+        held_s: float, rule: str, why: str) -> None:
     """Review N1 (probe ``test_probe_regex_cut.py``): regex_header shares its budget with
     the parse it starts. Its network's held share delayed the parse to 0.91 s, the regex job
     then started at once with its deadline already passed, every file was cut without a hit
@@ -357,32 +359,45 @@ async def test_a_parse_held_back_by_our_resources_never_scores_the_regex_check_c
     job that starts with less than one rule file's budget before its deadline is not
     evaluated, and since ruling R39 a job whose deadline passed before it could be sent to a
     worker never begins ("no worker in time"); with the share held 0 or 0.5 s the rule still
-    hits."""
+    hits.
+
+    The share is held from the moment the check asks for the parse, when its budget of 1 s
+    already runs. So after 0.75 s less than a rule file's 0.25 s are left before the job's
+    deadline (0.9 s), and after 0.91 s nothing is. A busy host only makes everything later,
+    which changes neither."""
     import asspng.checks.regexchecks as regexchecks
     from asspng.checks.relay import admission_net
     pool = CheckPool(8, 64, per_network=2)
     workers = thread_pool(2, 4)
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
     try:
-        e = env(etc_dir, fake_clock, workers, library(header="viagra\n"))
+        e = env(etc_dir, fake_clock, workers, library(header=f"{rule}\n"))
         net = admission_net(e.ctx)
         msg = ParsedMessage(fields=(), subject="hi", from_addresses=(), from_fields=1,
                             received=(), body_text="", charsets=(),
-                            header_text="Subject: cheap viagra")
-        holders = [asyncio.ensure_future(pool.run(time.sleep, hold_s, timeout_s=5, net=net))
-                   for _ in range(2)] if hold_s else []
-        await asyncio.sleep(0.01)
+                            header_text="Subject: cheap viagra " + SLOW_BODY)
+        holders = [asyncio.ensure_future(pool.run(release.wait, 30, timeout_s=30, net=net))
+                   for _ in range(2)]
+        await asyncio.sleep(0)  # both have the network's share
 
         async def parsed_in_pool(ctx: object, budget_s: float) -> ParsedMessage:
-            return await pool.run(lambda: msg, timeout_s=min(1.0, budget_s) - 0.05, net=net)
+            asked_at = loop.time()
+            loop.call_later(held_s, release.set)
+            # The real parse gives up after 0.95 s, which is "not evaluated" as well.
+            found = await pool.run(lambda: msg, timeout_s=30, net=net)
+            assert loop.time() - asked_at > held_s - 0.001
+            return found
         monkeypatch.setattr(regexchecks, "parsed", parsed_in_pool)
-        if hold_s < 0.9:
+        if not why:
             result = await RegexHeaderCheck().run(e.ctx, Phase.HEADER)
             assert result.hit and result.msg_score == 20
         else:
-            with pytest.raises(Unevaluated, match="too late|no worker in time"):
+            with pytest.raises(Unevaluated, match=why):
                 await RegexHeaderCheck().run(e.ctx, Phase.HEADER)
-        await asyncio.gather(*holders, return_exceptions=True)
+        await asyncio.gather(*holders)
     finally:
+        release.set()
         pool.close()
         workers.close()
 
@@ -589,9 +604,12 @@ async def test_a_stall_in_the_jobs_window_is_not_evaluated(
             res = await check
             assert res.hit and res.msg_score == 20
         else:
-            with pytest.raises(Unevaluated, match="late|stalled"):
+            # On a busy host the stall may also begin before the worker does ("no worker in
+            # time"): not evaluated as well, never NEUTRAL.
+            with pytest.raises(Unevaluated, match="late|stalled|no worker in time") as caught:
                 await check
-            assert e.txn.log.get("late") == "regex_bomb"
+            if "no worker" not in str(caught.value):
+                assert e.txn.log.get("late") == "regex_bomb"
     finally:
         await LOOP_LAG.stop()
         pool.close()

@@ -15,6 +15,7 @@ import pytest
 import redis
 
 _PR_SET_PDEATHSIG = 1
+RESTART_WAIT_S = 15.0  # so long a server that starts again waits for its port
 
 
 def _free_port() -> int:
@@ -43,12 +44,14 @@ def _die_with_parent() -> Callable[[], None] | None:
 
 class RedisServer:
     """A ``redis-server`` child process on a free loopback port; can be stopped and restarted.
-    With ``persistent`` its data outlives a restart, as on a server with ``appendonly yes``."""
+    Once it ran it keeps its port, because its clients keep the URL. With
+    ``persistent`` its data outlives a restart, as on a server with ``appendonly yes``."""
 
     def __init__(self, workdir: Path, persistent: bool = False) -> None:
         self._dir = workdir
         self._appendonly = "yes" if persistent else "no"
         self.port = _free_port()
+        self._used = False  # it ran on this port
         self._proc: subprocess.Popen[bytes] | None = None
 
     @property
@@ -58,10 +61,13 @@ class RedisServer:
     def _alive(self) -> bool:
         return self._proc is not None and self._proc.poll() is None
 
-    def _ping(self) -> bool:
+    def _answers(self) -> bool:
+        """Whether this very process answers, not another Redis that has the port, and has
+        loaded its data: until then it refuses a PING."""
         client = redis.Redis(host="127.0.0.1", port=self.port, socket_timeout=1)
         try:
-            return bool(client.ping())
+            return (client.ping() and self._proc is not None
+                    and client.info("server")["process_id"] == self._proc.pid)
         except redis.exceptions.RedisError:
             return False
         finally:
@@ -73,23 +79,43 @@ class RedisServer:
         binary = shutil.which("redis-server")
         if binary is None:
             raise RuntimeError("redis-server binary not found in PATH (install redis-server)")
+        if self._used:
+            self._start_again(binary)
+            return
         for attempt in range(3):
             if attempt:
                 self.port = _free_port()  # the previous port may have been taken meanwhile
-            self._proc = subprocess.Popen(
-                [binary, "--port", str(self.port), "--bind", "127.0.0.1",
-                 "--save", "", "--appendonly", self._appendonly, "--dir", str(self._dir)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                preexec_fn=_die_with_parent(),
-            )
-            deadline = time.monotonic() + 10
-            while self._alive() and time.monotonic() < deadline:
-                if self._ping() and self._alive():
-                    return
-                time.sleep(0.05)
-            self.stop()
+            if self._run(binary):
+                self._used = True
+                return
         raise RuntimeError("redis-server did not start after 3 attempts")
+
+    def _start_again(self, binary: str) -> None:
+        """Another program may have the port for a moment, such as a client that got it as the
+        local port of a connection."""
+        deadline = time.monotonic() + RESTART_WAIT_S
+        while not self._run(binary):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"redis-server did not start again on port {self.port} within "
+                                   f"{RESTART_WAIT_S:g} s; is the port taken?")
+            time.sleep(0.1)
+
+    def _run(self, binary: str) -> bool:
+        """Start the process; False when it ended or did not answer within 10 s."""
+        self._proc = subprocess.Popen(
+            [binary, "--port", str(self.port), "--bind", "127.0.0.1",
+             "--save", "", "--appendonly", self._appendonly, "--dir", str(self._dir)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=_die_with_parent(),
+        )
+        deadline = time.monotonic() + 10
+        while self._alive() and time.monotonic() < deadline:
+            if self._answers():
+                return True
+            time.sleep(0.05)
+        self.stop()
+        return False
 
     def stop(self) -> None:
         proc, self._proc = self._proc, None
