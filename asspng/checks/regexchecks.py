@@ -142,7 +142,7 @@ class _RegexCheck:
         mode = Mode(ctx.setting(f"{prefix}.mode"))
         return CheckResult(
             True, msg_score=capped, ip_score=ip_score, skip_ip_score=ip_score == 0,
-            score_only=mode is Mode.BLOCK and weight < 1, reason=reason)
+            score_only=mode in (Mode.BLOCK, Mode.TEST) and weight < 1, reason=reason)
 
 
 class RegexBlackCheck(_RegexCheck):

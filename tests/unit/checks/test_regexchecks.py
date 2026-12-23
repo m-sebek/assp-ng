@@ -19,7 +19,8 @@ from typing import Any, cast
 
 import pytest
 
-from asspng.checks.base import NEUTRAL, Mode, Phase, Unevaluated
+from asspng.checks.base import NEUTRAL, Check, CheckContext, Mode, Phase, Unevaluated
+from asspng.checks.engine import CheckEngine, Outcome
 from asspng.checks.message import ParsedMessage
 from asspng.checks.pool import CheckPool
 from asspng.checks.regex_pool import RegexPool
@@ -144,6 +145,37 @@ async def test_mode_is_read_from_the_recipient_policy(
             policy={"checks.regex_bomb.mode": Mode.BLOCK.value})
     message(e, body="winner")
     assert (await RegexBombCheck().run(e.ctx, Phase.BODY)).score_only
+
+
+@pytest.mark.parametrize("weight, noted", [("0.5", False), ("1", True)])
+@pytest.mark.parametrize("check, file", [
+    (RegexBlackCheck(), "black"), (RegexBombCheck(), "bomb"), (RegexHeaderCheck(), "subject")],
+    ids=["black", "bomb", "header"])
+async def test_mode_test_notes_only_what_block_would_reject(
+        etc_dir: Path, fake_clock: FakeClock, pool: RegexPool, caplog: pytest.LogCaptureFixture,
+        check: Check, file: str, weight: str, noted: bool) -> None:
+    """Ruling F15."""
+    caplog.set_level(logging.INFO, "asspng.checks")
+    [phase] = check.phases
+    for mode in (Mode.TEST, Mode.BLOCK):
+        e = env(etc_dir, fake_clock, pool, library(**{file: f"winner=>{weight}\n"}),
+                policy={f"checks.{check.name}.mode": mode.value,
+                        f"checks.{check.name}.ip_score": 0})
+        message(e, body="winner", subject="winner")
+
+        async def sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
+            raise AssertionError("an IP score")
+
+        def fail(name: str, exc: BaseException) -> None:
+            raise AssertionError(f"{name} failed") from exc
+        caplog.clear()
+        decision = await CheckEngine([check], sink, fail, fail).run_phase(phase, e.ctx)
+        assert (decision.outcome is Outcome.REJECT) is (noted and mode is Mode.BLOCK)
+        if mode is Mode.TEST:
+            note = f"{check.name}: {file}.txt:1"
+            assert e.txn.would_reject == ([note] if noted else [])
+            assert e.txn.reasons == [] and e.txn.score == 0
+            assert caplog.messages == [f"s=s1 would {'reject' if noted else 'score'}: {note}"]
 
 
 async def test_weights_sum_and_message_score_is_capped(
