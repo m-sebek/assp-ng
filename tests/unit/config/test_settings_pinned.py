@@ -325,6 +325,8 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
      ["check fails"]),  # ruling F17
     ("checks.backscatter.msg_score", ["block mode does not reject"], ["only in score mode"]),
     ("checks.backscatter.score_unknown", ["grace period"], []),
+    ("trust.enabled", ["a reply"], []),
+    ("whitelist.auto", ["when the message is sent", "earlier messages"], []),  # ruling F20
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""

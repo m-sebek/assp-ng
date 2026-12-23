@@ -84,7 +84,9 @@ ASSP-NG keeps rate counters, penalty-box scores and the memory of sent messages 
 size of that memory see [performance.md](performance.md#sent-messages)). Redis serves requests while
 it persists data: RDB snapshots are written by a forked child process, and the fork pause is
 negligible at ASSP-NG's data size (megabytes). Without persistence a restart of Redis forgets the
-sent messages, and answers to them get no trust. Recommended setup:
+sent messages. Answers to them then get no trust, and vacation notices for them are marked. With
+`checks.backscatter.mode = "block"` even a real bounce is refused if the foreign server kept the
+`Message-ID` of your message but dropped the token line. Recommended setup:
 
 - Keep Debian's default RDB snapshots (the `save` lines in `/etc/redis/redis.conf`).
 - Optionally enable AOF with background fsync, in `/etc/redis/redis.conf`:
@@ -877,7 +879,11 @@ hand with the scope `domain:example.com`.
 **Stolen passwords.** Whoever has the password of one mailbox can fill the whitelists of all
 mailboxes in its domain, 50 recipients per message. With `whitelist.auto_scope = "server"` the
 entries would count for every customer. Leave it at `user` unless the server belongs to one
-organisation.
+organisation. The thief is also trusted when he answers the messages that he sent this way, from
+any address of the domain that he wrote to, for up to 90 days (see [Replies](#replies)). So after
+you change the password, delete the automatic entries and put his address or domain on the
+blacklist. `whitelist.auto = false` does not end this trust. `trust.enabled = false` for the
+mailboxes ends it at once.
 
 **What you should tell your users.** A read receipt that the mail client signs or encrypts looks
 like normal mail, and so does an unsubscribe request sent by mail. Both put the other side on the
@@ -914,8 +920,12 @@ from the penalty box.
 - **Aliases.** The memory belongs to the envelope address that the user sends from. If that is
   `jano@example.com` and the answer goes to the alias `novak@example.com`, it gets no trust, and an
   automatic reply to the alias is marked (see below).
-- **Switching it off.** `whitelist.auto = false` ends trust in replies too, for the server, a domain
-  or a mailbox. Answers to mail that an address on the redlist sent get no trust either.
+- **Switching it off.** There are two switches, for the server, a domain or a mailbox:
+  - `whitelist.auto = false` counts for messages sent from then on: answers to them get no trust.
+    Answers to earlier messages stay trusted for up to 90 days (`replies.days`). The same is true
+    when you put the user's address on the redlist.
+  - `trust.enabled = false` works at once and for all answers. But then the lists give the mailbox
+    no trust either; only its blacklists still work.
 
 ### Bounces and automatic replies
 
@@ -953,25 +963,36 @@ if header :contains "X-ASSP-NG-Warning" "backscatter:" {
 }
 ```
 
-**The first 14 days.** Messages that left before the key existed have no token. For 14 days the check
-therefore refuses and marks nothing: a bounce or automatic reply without a proof gets only 10 points.
-`maillog.log` already shows `backscatter=missing`.
+**The first 14 days.** Messages that left before the key existed have no token. For 14 days the
+check therefore refuses and marks nothing: a bounce or automatic reply without a proof gets only 10
+points. `maillog.log` already shows `backscatter=missing`. The 14 days begin when the service first
+starts or reloads with the key, not when the key is created.
 
 **Mail that does not pass through ASSP-NG.** A web site that hands its mail directly to Postfix (PHP
 `mail()`, a cron job) gets no token. When such a message comes back, ASSP-NG marks the real bounce
 as well. It is not lost, but tell the people who wait for it.
 
-**Refusing instead of marking.** Use `block` only for a domain whose mail all goes through ASSP-NG:
+**Refusing instead of marking.** Use `block` only for a domain whose mail all goes through ASSP-NG
+and has done so for at least 14 days:
 
 ```
 assp-ng config set checks.backscatter.mode block domain:example.com
 ```
 
+A bounce can arrive many days after the message, and a message that did not pass through ASSP-NG has
+no token. The first 14 days of the key do not protect you here, because they are not counted for
+each domain. So wait 14 days before you set `block` when
+
+- you have added the domain to the server;
+- a web site has begun to send through ASSP-NG;
+- the proxy ran for some time before you put it in front of Postfix.
+
 Then a message that brings back the header of a foreign message gets
 `550 5.7.1 This answers a message that was not sent from here`. The other cases are marked or get
 points as before. `block` also refuses some genuine messages:
 
-- the bounce of mail from a web site, as above;
+- the bounce of mail from a web site that does not send through ASSP-NG, as above;
+- a bounce that a user's mailbox at another provider forwards here. The message was sent from there;
 - the bounce of a message between your own users that an alias or a mailbox forwards to an outside
   address. A message to local recipients only gets no token;
 - an automatic reply that has somebody else's message attached.
@@ -981,8 +1002,21 @@ refuse.
 
 **Senders and logins.** The token belongs to the envelope address, not to the login. If your mail
 server lets a user send with the address of a colleague, the user also gets tokens for that address.
-Let it accept only the user's own addresses: in Postfix with `reject_sender_login_mismatch` and
-`smtpd_sender_login_maps`.
+Postfix can allow only the user's own addresses. Set this for the submission service
+(`127.0.0.1:10587`, see [Postfix](#6-postfix)), not for port 25:
+
+1. `smtpd_sender_login_maps` names a table with **every** address that your users send from, aliases
+   included, and the logins that may use it. Whoever sends from an address that is not in the table
+   is refused (`553`), so an incomplete table stops the mail of your users.
+2. `reject_authenticated_sender_login_mismatch` goes into `smtpd_sender_restrictions`, before
+   `permit_mynetworks` and `permit_sasl_authenticated`. The first entry that matches decides, so it
+   has no effect after them.
+3. Try it first with `warn_if_reject` in front of it. Postfix then refuses nothing and only writes
+   `reject_warning` to its log. Send a message from an alias, too. When no genuine sender has
+   appeared there for some days, remove `warn_if_reject`.
+
+Do not use the similar `reject_sender_login_mismatch`. It also refuses clients without a login that
+send from an address in the table, such as a web site. `man 5 postconf` describes all of these.
 
 **Long texts.** Some servers only quote the original message in the text. ASSP-NG looks for the
 token in the part of the text that the word lists read (`regex.max_body_bytes`, by default 64 KiB),
@@ -1001,8 +1035,12 @@ $ systemctl reload assp-ng-proxy
 Without a key mail flows as before, but bounces are not judged. `assp-ng token rotate` replaces the
 key and reloads the service. The old key stays in the file for at least 15 days, so mail that is
 under way keeps its proof. The command refuses to work while the clock is behind the date of the
-newest key. If somebody else has read the file, a rotation is not enough: delete the file, run
-`assp-ng token init` and reload the service. The 14 days then begin again.
+newest key.
+
+If somebody else has read the file, a rotation is not enough, because the old key stays valid.
+Delete the file, run `assp-ng token init` and reload the service. The 14 days then begin again. With
+several proxies, delete and create the file on one of them only, because every `token init` makes a
+different key. Copy the new file to the others, then reload all of them.
 
 **Several proxies** that share mail need the same key file. Create it on one and copy it to the
 others, with the same owner and mode (`root:assp-ng`, 0640), then reload them. To change the key:

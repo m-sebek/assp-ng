@@ -221,10 +221,10 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `same_subject.expiry` | duration | `"360d"` | system | How long a remembered subject is kept before it is forgotten. |
 | `mail_loop.max_own` | int | `10` | system | Number of Received headers added by this host at which a message counts as a loop; a message with more than 100 Received headers in total is a loop as well (RFC 5321 6.3). Allowed: at least 1. |
 | `spamtrap.addresses` | list[str] | `[]` | system | Recipient addresses that are spam traps; a message to one of them fails the check. |
-| `trust.enabled` | bool | `true` | recipient | When false, the lists give no trust to this recipient's mail; blacklists still work. |
+| `trust.enabled` | bool | `true` | recipient | When false, neither the lists nor a reply to the recipient's own message give trust to this recipient's mail; blacklists still work. |
 | `trust.bonus` | int | `30` | recipient | Points taken off the message score at every trust level, so trusted mail is not rejected for points that a listed correspondent's mail collects anyway. Allowed: 0 to 100. |
 | `trust.protect_days` | int | `30` | system | Number of days that trusted mail protects its client network from the penalty box; 0 turns the protection off. Allowed: 0 to 36500. |
-| `whitelist.auto` | bool | `true` | recipient | Feed the automatic whitelist: the recipients of a message that a logged-in user sends are added to the whitelist. Read for the local envelope sender. |
+| `whitelist.auto` | bool | `true` | recipient | Feed the automatic whitelist: the recipients of a message that a logged-in user sends are added to the whitelist, and replies to it are trusted for replies.days. Read for the local envelope sender when the message is sent, so a change does not touch replies to earlier messages. |
 | `whitelist.auto_scope` | str | `"user"` | recipient | Whom an automatically whitelisted address is trusted by: user (the sending mailbox only), domain (the whole domain of the sending mailbox) or server (every recipient). Read for the local envelope sender. Allowed: one of user, domain, server. |
 | `whitelist.auto_days` | int | `365` | recipient | Lifetime in days of an automatic whitelist entry, counted from the last message sent to that address. Read for the local envelope sender. Allowed: 1 to 36500. |
 | `whitelist.auto_trusted` | bool | `false` | recipient | Also feed the automatic whitelist from mail sent by a trusted network without a login. Read for the local envelope sender. |

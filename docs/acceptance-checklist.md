@@ -71,8 +71,9 @@ has an SPF record that ends with `-all`, DKIM, and a DMARC record with `p=reject
 
 See [Replies](installation.md#replies) and
 [Bounces and automatic replies](installation.md#bounces-and-automatic-replies). A bounce without a
-proof is marked only 14 days after the key was created; before that it gets 10 points. The other
-items work from the first day.
+proof is marked only 14 days after the service first started or reloaded with the key; before that
+it gets 10 points. The other items work from the first day. Do not set `checks.backscatter.mode` to
+`block` for a domain before all its mail has gone through ASSP-NG for 14 days.
 
 - [ ] A local user sends a message to an outside mailbox through port 587. The source of the
       delivered message has the line `X-ASSP-NG-Thread-Token: v1.…`.

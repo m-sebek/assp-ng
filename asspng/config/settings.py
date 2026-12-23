@@ -354,7 +354,8 @@ _add("spamtrap.addresses", "list[str]", [],
 
 # --- whitelist and trust -----------------------------------------------------------
 _add("trust.enabled", "bool", True,
-     "When false, the lists give no trust to this recipient's mail; blacklists still work.",
+     "When false, neither the lists nor a reply to the recipient's own message give trust to "
+     "this recipient's mail; blacklists still work.",
      R)
 _add("trust.bonus", "int", 30,
      "Points taken off the message score at every trust level, so trusted mail is not "
@@ -365,7 +366,9 @@ _add("trust.protect_days", "int", 30,
      "0 turns the protection off.", S, minimum=0, maximum=36500)
 _add("whitelist.auto", "bool", True,
      "Feed the automatic whitelist: the recipients of a message that a logged-in user sends "
-     "are added to the whitelist. Read for the local envelope sender.",
+     "are added to the whitelist, and replies to it are trusted for replies.days. Read for "
+     "the local envelope sender when the message is sent, so a change does not touch replies "
+     "to earlier messages.",
      R, fingerprint=False)
 _add("whitelist.auto_scope", "str", "user",
      "Whom an automatically whitelisted address is trusted by: user (the sending mailbox "

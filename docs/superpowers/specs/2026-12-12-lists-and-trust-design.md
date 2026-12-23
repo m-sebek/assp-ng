@@ -432,8 +432,10 @@ external recipient, accepted by the MTA):
   - fields only add up: a second transaction or a second sender with the same `Message-ID` takes
     nothing away. One `Message-ID` holds at most 1000 marks; further ones are not remembered;
   - "meets the conditions of 7.1" means that the automatic whitelist was given this recipient. So
-    `whitelist.auto = false` also ends the trust in replies, and the domain of a redlisted recipient
-    is not remembered;
+    with `whitelist.auto = false` new messages are not remembered for trust, and neither is the
+    domain of a redlisted recipient. Replies to earlier messages stay trusted for up to
+    `replies.days`, because the setting is read only when a message is sent. `trust.enabled = false`
+    ends the trust at once, that of the lists too (corrected 2026-12-23);
 - it never changes a `Message-ID`, but adds one when the client sent none (my call): Postfix would
   add its own after the proxy, and replies to it could not be recognised;
 - it adds the header `X-ASSP-NG-Thread-Token` with the signed token of the decisions document
@@ -522,7 +524,9 @@ the MTA checks such an address itself (both 2026-12-23).
 - **IP score** (2026-12-23): only returned headers without a proof add `checks.backscatter.ip_score`,
   and neither in the grace period nor in the case of an outage. The servers that send forged bounces
   also send genuine ones, and would otherwise be locked out for references and unjudged messages.
-- A domain whose mail all goes through ASSP-NG sets the mode to `block` (`550 5.7.1` after DATA).
+- A domain whose mail all goes through ASSP-NG, and has done so for at least 14 days (2026-12-23),
+  sets the mode to `block` (`550 5.7.1` after DATA). The grace period does not cover a domain or a
+  web site that joins later: it belongs to the key.
 - **Grace period:** for 14 days after tokens were first enabled (recorded as 8.1 says)
   `block` acts as `score`, and the result is 10 points without the mark (my call), because every
   older message lacks a token.
@@ -538,7 +542,7 @@ the local envelope sender.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `trust.enabled` | true | false: lists give no trust to this recipient's mail; blacklists still work |
+| `trust.enabled` | true | false: lists and replies give no trust to this recipient's mail; blacklists still work |
 | `trust.bonus` | 30 | points taken off at every trust level |
 | `trust.protect_days` (system) | 30 | how long trusted mail protects its network; 0 turns it off |
 | `whitelist.auto` | true | feed the auto-whitelist |
@@ -565,7 +569,7 @@ This holds for every check with such hits.
 |---|---|
 | MySQL down | the index in memory keeps working; automatic entries wait in the queue |
 | MySQL down at start | the snapshot; without one, empty lists and an alert |
-| Redis down | changes arrive by the one-minute read; replies give no trust, except to what was sent during the outage; references are neutral; returned headers without a proof are marked and scored, never refused (2026-12-23) |
+| Redis down | changes arrive by the one-minute read; replies give no trust, except to what was sent during the outage; references are neutral; returned headers without a proof are marked and scored, never refused (2026-12-23; exception in 8.3) |
 | Redis hangs | all waits of one message together end after one second (2026-12-22), and the hanging counts as a failure of Redis (core design 6.2) |
 | no usable token key | mail leaves without a token, `backscatter` is neutral, a warning in the log |
 | SPF or DKIM not evaluated | 451 as today; trust is never assumed |

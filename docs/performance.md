@@ -102,8 +102,12 @@ the same message takes about 30 bytes, and one `Message-ID` keeps at most 1000 r
     memory = messages to outside per day x replies.days x 220 bytes
 
 A server that sends 1000 messages a day needs about 20 MB, one that sends 50 000 about 1 GB. Lower
-`replies.days` if that is too much: answers to older messages then get no trust, and automatic
-replies to them are marked. `test_the_size_of_the_memory` in
+`replies.days` if that is too much. The new value counts only for messages sent from then on.
+Records of earlier messages stay as long as the old value said, and the memory shrinks as they
+expire. Answers to messages that are forgotten get no trust, and automatic replies to them are
+marked.
+
+`test_the_size_of_the_memory` in
 `tests/integration/test_replies_lifecycle.py` prints the number for the installed Redis
 (`pytest -s`) and fails above 1000 bytes.
 
