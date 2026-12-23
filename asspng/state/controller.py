@@ -3,6 +3,7 @@
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import Enum
@@ -40,7 +41,9 @@ class StateController(StateStore):
       to DEGRADED (TEMPFAIL when ``strict``). A ``primary`` success resets the failure count.
       An operation cancelled after ``_HANGING_S`` or more on ``primary`` is a failure, too, but
       ``fallback`` is not asked: nobody waits for the answer. One cancelled sooner says nothing
-      about ``primary`` and changes nothing.
+      about ``primary`` and changes nothing. Operations that hang side by side are one failure:
+      they report the same event, and one late reply must not switch to a memory that knows
+      nothing. So one counts only if it started when the last counted one had ended, or later.
     - DEGRADED: operations run on ``fallback`` only. Any exception from it switches to TEMPFAIL.
     - TEMPFAIL: operations raise ``StateError`` without touching either store.
 
@@ -79,6 +82,9 @@ class StateController(StateStore):
         self._mode = StateMode.NORMAL
         self._consecutive_failures = 0
         self._first_failure_at: float | None = None
+        # When the last hang that counted ended (``monotonic``). Such a clock may start anywhere,
+        # also below 0: before any hang, every operation started late enough.
+        self._hung_at = -math.inf
 
     @property
     def mode(self) -> StateMode:
@@ -162,7 +168,9 @@ class StateController(StateStore):
             except StateTypeError:
                 raise  # the store answered: no failure, counters untouched
             except asyncio.CancelledError as exc:
-                if self._monotonic() - started >= _HANGING_S:
+                now = self._monotonic()
+                if now - started >= _HANGING_S and started >= self._hung_at:
+                    self._hung_at = now
                     self._primary_failed(exc)
                 raise
             except Exception as exc:

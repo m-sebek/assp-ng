@@ -492,8 +492,9 @@ class HangingRig:
     """A controller whose primary never answers a ``get``. ``steady`` is its monotonic clock;
     its wall clock is the fixture ``fake_clock``."""
 
-    def __init__(self, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> None:
-        self.steady = FakeClock(100.0)
+    def __init__(self, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, boot: float = 100.0,
+                 **kwargs: Any) -> None:
+        self.steady = FakeClock(boot)
         self.rig = make(clock, monotonic=self.steady.now, **kwargs)
         self.ctl, self.changes = self.rig.ctl, self.rig.changes
         monkeypatch.setattr(self.rig.primary, "get", hang)
@@ -588,6 +589,73 @@ async def test_a_success_resets_the_count_of_a_primary_that_hangs(
         await hanging.cancelled(0.5)
         await hanging.ctl.incr("k", None)
     assert hanging.changes == []
+
+
+@pytest.mark.parametrize("starts", [(0.0, 0.0, 0.0), (0.0, 0.1, 0.4)],
+                         ids=["at once", "some 100 ms apart"])
+@pytest.mark.parametrize("together", [True, False], ids=["one end", "an end each"])
+async def test_operations_that_hang_side_by_side_are_one_failure(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    starts: tuple[float, ...], together: bool
+) -> None:
+    """Ruling F10a. They report one event: a single reply that is late for all of them must not
+    switch to the empty memory. Each waits for a second, or all are cancelled together."""
+    hanging = HangingRig(fake_clock, monkeypatch)
+    tasks, now = [], 0.0
+    for start in starts:
+        hanging.steady.advance(start - now)
+        tasks.append(await hanging.started())
+        now = start
+    for start, task in zip(starts, tasks):
+        end = 1.0 + (starts[-1] if together else start)
+        await hanging.cancelled(end - now, task)
+        now = end
+    assert hanging.changes == []
+    assert [r.getMessage() for r in caplog.records] == [
+        "redis state operation failed (CancelledError)"]
+    await hanging.cancelled(1.0)
+    assert hanging.ctl.mode is N  # two failures
+    await hanging.cancelled(1.0)
+    assert hanging.changes == [(N, D, "3 consecutive redis failures")]
+
+
+@pytest.mark.parametrize("settings, waits, reason", [
+    ({}, 3, "3 consecutive redis failures"),
+    ({"failures_to_degrade": 5}, 3, "redis unreachable for 2.0s"),
+    ({"failures_to_degrade": 5, "unreachable_s": 60.0}, 5, "5 consecutive redis failures"),
+], ids=["count", "time", "count alone"])
+async def test_a_busy_server_leaves_a_primary_that_hangs(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, settings: dict[str, Any],
+    waits: int, reason: str
+) -> None:
+    """A new operation starts every quarter of a second, and each gives up after a second: they
+    always overlap, but the hang still counts once in every wait."""
+    hanging = HangingRig(fake_clock, monkeypatch, **settings)
+    running: list[asyncio.Task[str | None]] = []
+    quarters = 0
+    while hanging.ctl.mode is N and quarters < 100:
+        if len(running) == 4:
+            await hanging.cancelled(0.0, running.pop(0))
+        if hanging.ctl.mode is N:
+            running.append(await hanging.started())
+            quarters += 1
+            hanging.steady.advance(0.25)
+            fake_clock.advance(0.25)
+    assert hanging.changes == [(N, D, reason)]
+    assert quarters == 4 * waits
+    for task in running:  # they waited since before the switch
+        await hanging.cancelled(0.25, task)
+    assert len(hanging.changes) == 1
+
+
+@pytest.mark.parametrize("boot", [-1e6, 0.0, 1e9])
+async def test_the_first_hang_counts_on_any_monotonic_clock(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, boot: float
+) -> None:
+    """Such a clock may start anywhere."""
+    hanging = HangingRig(fake_clock, monkeypatch, boot, failures_to_degrade=1)
+    await hanging.cancelled(0.5)
+    assert hanging.ctl.mode is D
 
 
 async def test_errors_and_hanging_operations_count_together(

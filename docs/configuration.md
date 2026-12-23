@@ -22,7 +22,7 @@ Besides these values, `assp-ng.toml` holds the `[[listener]]` and `[[tls.certifi
 | `redis.key_prefix` | str | `"asspng:"` | system | Prefix for every key ASSP-NG stores in Redis. |
 | `redis.op_timeout_ms` | int | `1000` | system | Maximum time in milliseconds for one Redis operation. Allowed: at least 1. |
 | `state.on_redis_failure` | str | `"degraded"` | system | Behaviour when Redis fails: degraded keeps working on local memory, tempfail answers with a temporary SMTP error. Allowed: one of degraded, tempfail. |
-| `state.failures_to_degrade` | int | `3` | system | Consecutive Redis failures after which the state backend switches to degraded mode; an operation that was given up after 0.5 s or more without an answer is a failure, too. Allowed: at least 1. |
+| `state.failures_to_degrade` | int | `3` | system | Consecutive Redis failures after which the state backend switches to degraded mode; an operation that was given up after 0.5 s or more without an answer is a failure, too, but several at the same time are only one. Allowed: at least 1. |
 | `state.unreachable_to_degrade_s` | int | `2` | system | Seconds Redis may stay unreachable before the state backend switches to degraded mode; 0 switches at the first failure. Allowed: at least 0. |
 | `state.probe_interval_s` | int | `10` | system | Seconds between probes that check whether Redis has recovered. Allowed: at least 1. |
 | `state.memory_max_entries` | int | `200000` | system | Maximum number of entries kept in the local in-memory state fallback. Allowed: at least 1. |

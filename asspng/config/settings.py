@@ -90,7 +90,8 @@ _add("state.on_redis_failure", "str", "degraded",
      choices=("degraded", "tempfail"))
 _count("state.failures_to_degrade", 3,
        "Consecutive Redis failures after which the state backend switches to degraded mode; "
-       "an operation that was given up after 0.5 s or more without an answer is a failure, too.",
+       "an operation that was given up after 0.5 s or more without an answer is a failure, too, "
+       "but several at the same time are only one.",
        minimum=1)
 _count("state.unreachable_to_degrade_s", 2,
        "Seconds Redis may stay unreachable before the state backend switches to degraded mode; "
