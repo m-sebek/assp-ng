@@ -1087,7 +1087,7 @@ THEIRS = TokenKeys((TokenKey("k1", 0, b"\1" * 32),))  # the same id with another
 EVAS, FORMS = "2@example.com", "3@example.com"  # what eva and a web form sent to firma.sk
 EVIL = "x@evil.sk"
 TOKENS = st.sampled_from([
-    THEIRS.sign(JANO, day_of(NOW)), OURS.sign(EVA, day_of(NOW)), OURS.sign(JANO, 1),
+    THEIRS.sign(JANO, day_of(NOW)), OURS.sign(EVA, day_of(NOW)), OURS.sign(JANO, day_of(NOW) + 2),
     OURS.sign(JANO, day_of(NOW))[:-1], "v1.k1.11.", ""])
 
 
