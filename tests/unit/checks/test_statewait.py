@@ -67,6 +67,19 @@ async def test_a_store_that_answers_without_waiting_answers_always(
     assert await ask_state(ctx, "trust", store.get_hash("a")) == {"b": "1"}
 
 
+async def test_a_caller_can_wait_for_less(ctx: CheckContext) -> None:
+    """A check that must end before the engine ends it (ruling F1)."""
+    for wait_s in (0.1, 0.0, -1.0):
+        started = time.monotonic()
+        assert await ask_state(ctx, "backscatter", hangs(), wait_s=wait_s) is None
+        assert max(0.0, wait_s) - 0.01 <= time.monotonic() - started < 0.9
+    assert 0.09 <= message(ctx).state_waited_s < 0.9  # the others have the rest
+    message(ctx).state_waited_s = 0.9
+    started = time.monotonic()
+    assert await ask_state(ctx, "backscatter", hangs(), wait_s=5.0) is None  # never for more
+    assert time.monotonic() - started < 0.9
+
+
 async def test_the_next_message_has_the_full_time_again(
         ctx: CheckContext, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(statewait, "STATE_WAIT_S", 0.5)

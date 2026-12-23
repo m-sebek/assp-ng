@@ -33,8 +33,8 @@ class MaillogRecord:
 
 
 # Right after the score: what trust did with it (spec 5.6), then the checks' own fields.
-_EXTRA_KEYS = ("untrusted", "trust", "covered", "spf", "dkim", "dmarc", "dnsbl", "grey",
-               "refused")
+_EXTRA_KEYS = ("untrusted", "trust", "covered", "spf", "dkim", "dmarc", "dnsbl",
+               "backscatter", "grey", "refused")
 
 
 def _is_control(ch: str) -> bool:

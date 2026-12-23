@@ -532,6 +532,24 @@ async def test_score_only_hit_scores_instead_of_blocking_in_block_mode(etc_dir: 
     assert env.txn is not None and env.txn.score == 30
 
 
+@pytest.mark.parametrize("testmode", [False, True])
+async def test_a_score_only_hit_in_test_mode_is_no_rejection(
+        etc_dir: Path, caplog: pytest.LogCaptureFixture, testmode: bool) -> None:
+    """Mode ``test`` says what ``block`` would do, and that is only to score."""
+    caplog.set_level(logging.INFO, "asspng.checks")
+    env = Env(etc_dir, mode("penalty_box", "test"),
+              domain_policy="testmode = true\n" if testmode else "")
+    lines = tapped(env)
+    d = await env.run(Stub("penalty_box", CheckResult(
+        True, msg_score=30, score_only=True, mark="m", reason="r")))
+    assert d == Decision(Outcome.CONTINUE)
+    assert env.txn is not None and env.txn.would_reject == [] and env.txn.reasons == []
+    assert env.txn.score == 0 and not env.txn.warn and env.txn.marks == []
+    assert caplog.messages == ["s=s1 would score: penalty_box: r"]
+    [line] = lines
+    assert line.startswith("CHK phase=RCPT check=penalty_box outcome=would-score score=30 ")
+
+
 async def test_mark_forces_the_warning_band(etc_dir: Path) -> None:
     mark = "DMARC quarantine policy of example.com"
     env = Env(etc_dir, mode("penalty_box", "score", msg_score=0))

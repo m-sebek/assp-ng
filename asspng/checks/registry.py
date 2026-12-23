@@ -7,6 +7,7 @@ the tests exercise the same checks in the same order as production.
 from __future__ import annotations
 
 from asspng.checks.authchecks import DkimCheck, DmarcCheck, SpfCheck
+from asspng.checks.backscatter import BackscatterCheck
 from asspng.checks.base import Check
 from asspng.checks.blacklist import BlacklistCheck, BlacklistIpCheck
 from asspng.checks.connection import EarlyTalkerCheck, TlsBonusCheck
@@ -43,4 +44,4 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
             TlsBonusCheck(), RegexHeaderCheck(),
             PtrCheck(), SenderDomainCheck(), SpfCheck(), DkimCheck(), DmarcCheck(),
             LocalSpoofCheck(), DnsblCheck(), RwlCheck(), SameSubjectCheck(),
-            RegexBlackCheck(), RegexBombCheck()]
+            RegexBlackCheck(), RegexBombCheck(), BackscatterCheck()]

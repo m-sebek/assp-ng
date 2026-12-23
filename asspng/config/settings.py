@@ -280,6 +280,11 @@ _check("regex_header", 20, "regular-expression header rules", R, mode="score", m
 _check("blacklist", 0, "blacklist (sender or author address on the blacklist)", R,
        msg_score=20)
 _check("blacklistip", 0, "IP blacklist (client network on the IP blacklist)", R, msg_score=20)
+_check("backscatter", 0, "backscatter (bounce or automatic reply to mail that was never sent)", R,
+       mode="score", msg_score=20)
+_add("checks.backscatter.score_unknown", "int", 10,
+     "Score added to a bounce or automatic reply that gives nothing to judge it by; 0 adds "
+     "nothing.", R, minimum=0)
 
 # --- DNS blocklists and allowlists -------------------------------------------------
 _add("dnsbl.zones", "list[str]",

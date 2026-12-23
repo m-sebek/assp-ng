@@ -168,11 +168,12 @@ def test_filter_strips_non_standard_attributes() -> None:
 
 
 def test_extra_fields_follow_the_score_in_a_fixed_order() -> None:
-    rec = make(extra={"grey": "new", "dmarc": "pass(reject)", "spf": "pass",
-                      "dkim": "pass(example.com)", "dnsbl": "a.example,b.example"})
+    rec = make(extra={"grey": "new", "dmarc": "pass(reject)", "backscatter": "valid",
+                      "spf": "pass", "dkim": "pass(example.com)",
+                      "dnsbl": "a.example,b.example"})
     line = format_maillog(rec)
     assert ("score=0 spf=pass dkim=pass(example.com) dmarc=pass(reject) "
-            "dnsbl=a.example,b.example grey=new result=accepted") in line
+            "dnsbl=a.example,b.example backscatter=valid grey=new result=accepted") in line
 
 
 def test_the_trust_fields_come_right_after_the_score() -> None:

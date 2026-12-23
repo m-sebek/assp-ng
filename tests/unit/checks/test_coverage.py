@@ -30,7 +30,8 @@ TABLE = [
      (C, C, C, T, T)),
     (Row.AUTHENTICATION, ("spf", "dkim", "dmarc", "local_spoof"), (C, C, C, C, T)),
     (Row.PROTECTED, ("helo_forged", "spamtrap", "mail_loop", "blacklist", "blacklistip",
-                     "conn_limits", "session_limits", "auth_limits", "user_rate", "penalty_box"),
+                     "conn_limits", "session_limits", "auth_limits", "user_rate", "penalty_box",
+                     "backscatter"),
      (C, C, C, C, C)),
 ]
 

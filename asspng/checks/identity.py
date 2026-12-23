@@ -69,7 +69,8 @@ class Identities:
     list: str = ""  # "" unless the envelope belongs to the list (``owns_list``)
 
 
-def _without_batv(local: str) -> str:
+def without_batv(local: str) -> str:
+    """The local part inside a BATV one (``prvs=<tag>=<local>``); any other unchanged."""
     tagged = _BATV.fullmatch(local)
     return tagged[1] if tagged is not None else local
 
@@ -78,10 +79,10 @@ def decode_sender(address: str) -> str:
     """The address that a BATV (``prvs=``) or SRS envelope address stands for; any other
     address, and one that names no usable domain, unchanged."""
     original, _, domain = address.rpartition("@")
-    local = _without_batv(original)
+    local = without_batv(original)
     forwarded = _SRS.fullmatch(local)
     if forwarded is not None:
-        domain, local = forwarded[1], _without_batv(forwarded[2])
+        domain, local = forwarded[1], without_batv(forwarded[2])
     if local == original or not usable_domain(domain):
         return address
     return f"{local}@{domain}"

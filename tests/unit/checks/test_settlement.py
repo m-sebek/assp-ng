@@ -793,7 +793,9 @@ def branches(played: Played, testmode: bool) -> set[str]:
                     kinds.extend(["temporary"] if result.temporary else [])
                     kinds.extend(["enforce"] if case.mode == "score" else [])
                 else:
-                    kinds.append("scoring" if active else case.mode)
+                    would_score = case.mode == "test" and result.score_only
+                    kinds.append("scoring" if active else "would score" if would_score
+                                 else case.mode)
                 if result.mark and active and (testmode or not blocks):
                     kinds.append("mark")
             found.update(f"{phase.name}: {kind}" for kind in kinds)
@@ -891,7 +893,8 @@ def without_the_covered(case: Case, level: Level) -> Case:
     result = case.result
     if taken(case.name, level):
         result = CheckResult(False, bonus=result.bonus, reason=result.reason)
-    elif softened(case.name, level) and result.hit:
+    elif softened(case.name, level) and result.hit and not (
+            case.mode == "test" and Phase.RCPT in case.phases):  # noted before the settlement
         result = dataclasses.replace(result, score_only=True, enforce=False)
     return dataclasses.replace(case, result=result)
 

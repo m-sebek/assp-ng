@@ -11,9 +11,9 @@ so a relay never collects IP score itself (spec 5.4).
 
 Debug output (spec 8.11): every check decision goes to the context's tap as one ``CHK`` line
 with the phase, the check, its outcome (pass, error, exempt, reject, tempfail, would-reject,
-monitor, score or, for a hit that trust takes back, taken), the hit's effective message and IP
-scores and the duration in ms. Reaching the score limit is a decision of its own (check
-``score_limit``), and so is the settled trust level (check ``trust``).
+would-score, monitor, score or, for a hit that trust takes back, taken), the hit's effective
+message and IP scores and the duration in ms. Reaching the score limit is a decision of its own
+(check ``score_limit``), and so is the settled trust level (check ``trust``).
 
 Ruling R34: a check whose evidence the proxy could not produce because of its own resources
 (``CheckResult.unevaluated``, or ``Unevaluated`` raised) is neither a pass nor a failure. Its
@@ -439,9 +439,11 @@ class CheckEngine:
                 return Outcome.TEMPFAIL, result.reply or R_TEMPFAIL
             return Outcome.REJECT, result.reply or R_REJECT
         session_id = ctx.session.session_id
-        if blocks or mode is Mode.TEST:
+        if blocks or (mode is Mode.TEST and not result.score_only):
             notes.append(note)
             _log.info("s=%s would reject: %s", session_id, note)
+        elif mode is Mode.TEST:  # block mode would only add its points
+            _log.info("s=%s would score: %s", session_id, note)
         elif mode is Mode.MONITOR:
             _log.info("s=%s monitor: %s", session_id, note)
         else:  # SCORE, or BLOCK with a score-only result
@@ -547,6 +549,8 @@ def _hit_outcome(mode: Mode, testmode: bool, result: CheckResult) -> str:
     blocks = _blocks(mode, result)
     if blocks and not testmode:
         return "tempfail" if result.temporary else "reject"
+    if mode is Mode.TEST and result.score_only:
+        return "would-score"
     if blocks or mode is Mode.TEST:
         return "would-reject"
     return "monitor" if mode is Mode.MONITOR else "score"

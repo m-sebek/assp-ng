@@ -16,20 +16,24 @@ STATE_WAIT_S = 1.0  # for all operations of one transaction together
 _T = TypeVar("_T")
 
 
-async def ask_state(ctx: CheckContext, who: str, operation: Awaitable[_T]) -> _T | None:
+async def ask_state(ctx: CheckContext, who: str, operation: Awaitable[_T], *,
+                    wait_s: float | None = None) -> _T | None:
     """The answer of the state store, or None when it fails or takes too long: its trouble
     says nothing about the message, so that is no error. ``who`` names the module of
     ``asspng.checks`` that asks; the line is logged as that module's.
 
     The operation has the time that the earlier ones of the transaction left; without a
     transaction, all of it. It is started also when nothing is left: a store that answers
-    without waiting, as the fallback memory does, then still answers.
+    without waiting, as the fallback memory does, then still answers. ``wait_s`` limits this
+    wait further, for a check that must end before the engine ends it (ruling F1).
 
     The waits of one transaction must follow one another, never overlap: a wait is counted when
     it ends, so one that starts while another still runs does not know of it and gets that time
     again. The message could then wait for longer than a second."""
     txn, clock = ctx.txn, asyncio.get_running_loop().time
     left = STATE_WAIT_S if txn is None else STATE_WAIT_S - txn.state_waited_s
+    if wait_s is not None:
+        left = min(left, wait_s)
     started = clock()
     try:
         async with asyncio.timeout(max(0.0, left)):

@@ -62,6 +62,7 @@ CHECK_ROWS: Mapping[str, Row] = {
     "auth_limits": Row.PROTECTED,
     "user_rate": Row.PROTECTED,
     "penalty_box": Row.PROTECTED,
+    "backscatter": Row.PROTECTED,
     # Not in the table of the spec: they only give bonuses or act before DATA.
     "tls_bonus": Row.PROTECTED,
     "rwl": Row.PROTECTED,

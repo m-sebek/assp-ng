@@ -108,7 +108,7 @@ def test_attributes_and_registry_order() -> None:
         assert check.exempt == {"trusted", "authenticated"}
     names = [c.name for c in default_checks(cast(Any, None), cast(Any, None))]
     assert names.index("tls_bonus") < names.index("regex_header") < names.index("ptr")
-    assert names[-2:] == ["regex_black", "regex_bomb"]
+    assert names[-3:-1] == ["regex_black", "regex_bomb"]
 
 
 async def test_black_hit_blocks_at_weight_one(
