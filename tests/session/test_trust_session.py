@@ -22,6 +22,7 @@ from asspng.domains.index import DomainEntry, DomainIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
 from asspng.log.maillog import MaillogRecord, format_maillog
+from asspng.net import lookup
 from asspng.replies.sent import find, remember
 from asspng.service.app import Application
 from asspng.smtp.replies import R_AUTH_TEMPFAIL, R_TLS_READY, Reply
@@ -359,6 +360,7 @@ class Answer(NamedTuple):
     trust: str | None
     rcpts: Sequence[str] = (JANO,)
     spf: Sequence[str] = HERE  # the record of firma.sk
+    broken: str = ""  # the name whose TXT lookup ends in a temporary error
 
 
 def answer_of(author: str) -> bytes:
@@ -384,6 +386,13 @@ FORGED_ANSWERS = {
     "with a broken signature": Answer(
         "x@nospf.sk", lambda: signed(answer_of(COLLEAGUE)).replace(b"Hello", b"Jello"), UNPROVED),
     "as the bank": Answer(COLLEAGUE, lambda: answer_of("info@bank.sk"), UNPROVED),
+    "with a temporary error for DMARC": Answer(  # all else is right
+        COLLEAGUE, lambda: signed(answer_of(COLLEAGUE)), UNPROVED, broken="_dmarc.firma.sk"),
+    # signed by firma.sk, but the message does not name one author
+    "with two From: fields": Answer(
+        "x@evil.sk", lambda: b"From: x@evil.sk\r\n" + signed(answer_of(COLLEAGUE)), None),
+    "with two addresses in From:": Answer(
+        "x@evil.sk", lambda: signed(answer_of(f"{COLLEAGUE}, x@evil.sk")), None),
     # the right sender, but jano is the one who wrote
     "to eva": Answer(COLLEAGUE, lambda: answer_of(COLLEAGUE), None, [EVA]),
     "to jano and eva": Answer(
@@ -403,6 +412,8 @@ async def receive(proxy_with: StartProxy, answer: Answer, known: bool
     dns = FakeDns(records())
     dns.set("firma.sk", "TXT", list(answer.spf))
     dns.set("sub.firma.sk", "TXT", HERE)
+    if answer.broken:
+        dns.set(answer.broken, "TXT", lookup.Answer("error"))
     proxy = await start(proxy_with, dns=dns)
     if known:
         await remember(proxy.deps.state, MESSAGE_ID, JANO, ["firma.sk"], 90)

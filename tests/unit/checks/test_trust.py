@@ -312,6 +312,8 @@ FROM_COLLEAGUE = Identities(COLLEAGUE, COLLEAGUE, COLLEAGUE)
 BOUNCES = Identities("bounce@firma.sk", "bounce@firma.sk", COLLEAGUE)
 BY_ENVELOPE = Identities(COLLEAGUE, COLLEAGUE, "x@y.sk")
 BY_AUTHOR = Identities("bounce@esp.sk", "bounce@esp.sk", COLLEAGUE)
+BACKSLASHES = Identities(  # from MAIL FROM:<prvs=\=srs0=h=t=firma.sk=jan@evil.sk>
+    "jan@firma.sk", r"prvs=\=srs0=h=t=firma.sk=jan@evil.sk", "x@y.sk")
 WROTE = wrote((JANO, "firma.sk"))
 ANSWERED = TrustOutcome(Level.WHITELIST, "whitelist(reply,user)")
 UNPROVED = TrustOutcome(Level.NONE, "none(reply:fail)")
@@ -378,6 +380,10 @@ ANSWERS = {
         dataclasses.replace(SRS, author=COLLEAGUE), proof(PASS, FAIL), UNPROVED),
     "SRS, decoded, with a proved author": Answer(
         dataclasses.replace(SRS, author=COLLEAGUE), proof(FAIL, PASS), ANSWERED),
+    "SRS behind a BATV tag of backslashes": Answer(
+        BACKSLASHES, proof(PASS, FAIL), NOTHING),
+    "the same, with a forged author": Answer(
+        dataclasses.replace(BACKSLASHES, author=COLLEAGUE), proof(PASS, FAIL), UNPROVED),
     "SRS, sent on by the domain": Answer(SRS, proof(PASS, FAIL), NOTHING,
                                          wrote((JANO, "fwd.sk"))),
     "SRS that cannot be decoded": Answer(

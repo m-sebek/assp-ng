@@ -40,8 +40,9 @@ _BATV = re.compile(r"prvs=[^=]+=(.+)", re.IGNORECASE | re.ASCII | re.DOTALL)
 # <hash>=<host>= and a second such separator in front of the first forwarder's <hash>
 _SRS = re.compile(r"srs(?:0|1[=+-][^=]+=[^=]+=)[=+-][^=]+=[^=]+=([^=]+)=(.+)",
                   re.IGNORECASE | re.ASCII | re.DOTALL)
-# The start of an SRS address, decodable or not
-_FORWARDED = re.compile(r'srs[01][=+-]', re.IGNORECASE | re.ASCII)
+# The start of an SRS address, decodable or not, once its backslashes are removed. A quote may
+# stand before it, and a BATV tag, which is empty when it held nothing but backslashes.
+_FORWARDED = re.compile(r'"?(?:prvs=[^=]*=)?srs[01][=+-]', re.IGNORECASE | re.ASCII)
 _MAILTO = re.compile(r"<[ \t]*mailto:([^<>]*)>", re.IGNORECASE)
 # The plain forms of a From: value with one address: "name <address>", where the name may
 # hold quoted strings and comments, "address (comment)", and "address <address>", where both
@@ -142,10 +143,9 @@ def envelope_entry(index: ListIndex, envelope: str, raw_envelope: str, mailbox: 
 def is_forwarded(raw_envelope: str) -> bool:
     """Whether the address as sent is an SRS address, so that SPF speaks for a forwarder and
     not for the sender (ruling P26). The sender chooses what stands in it: it may be one that
-    we cannot decode, or that decodes to somebody else. In a quoted local part he can also put
-    a backslash before any character."""
-    text = raw_envelope.replace("\\", "").removeprefix('"')
-    return _FORWARDED.match(_without_batv(text)) is not None
+    we cannot decode, or that decodes to somebody else. He can also put backslashes anywhere
+    in it. Always True when ``decode_sender`` finds another domain in the address."""
+    return _FORWARDED.match(raw_envelope.replace("\\", "")) is not None
 
 
 def owns_list(envelope: str, list_address: str) -> bool:

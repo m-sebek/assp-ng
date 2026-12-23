@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import NamedTuple, cast
 
 import pytest
-from hypothesis import given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
 from asspng.auth.psl import PublicSuffixList
@@ -27,13 +27,14 @@ from asspng.checks.identity import (
     envelope_identity,
     gather,
     identities,
+    is_forwarded,
     owns_list,
     start_lookups,
 )
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import usable_domain
 from asspng.net.lookup import Answer
-from asspng.smtp.address import Address, parse_path
+from asspng.smtp.address import Address, AddressError, parse_path
 from tests.conftest import FakeClock
 from tests.support.timing import scaled
 from tests.unit.checks.test_dnsbl import DnsblEnv, Records, make
@@ -138,6 +139,68 @@ def test_decode_sender_leaves_the_rest_alone(address: str) -> None:
 def test_decoding_is_total(address: str) -> None:
     decoded = decode_sender(address)
     assert decoded == address or (len(decoded) < len(address) and "@" in decoded)
+
+
+@pytest.mark.parametrize("address, forwarded", [
+    ("srs0=h=t=firma.sk=jan@fwd.sk", True), ("SRS0+h=t=firma.sk=jan@fwd.sk", True),
+    ("srs1-hash=first.sk=+h=t=firma.sk=jan@fwd.sk", True), ("srs0=x@fwd.sk", True),
+    ("prvs=1234abcdef=srs0=h=t=firma.sk=jan@fwd.sk", True),
+    ('"srs0=h=t=firma.sk=jan novak"@fwd.sk', True),
+    (r'"prvs=12=\srs0=h=t=firma.sk=jan novak"@fwd.sk', True),
+    # the backslashes are part of the BATV tag, which is empty without them
+    (r"prvs=\=srs0=h=t=firma.sk=jan@evil.sk", True),
+    (r"prvs=\\=srs1=h=f.sk==h=t=firma.sk=jan@evil.sk", True),
+    ("jan@firma.sk", False), ("prvs=1234abcdef=jan@firma.sk", False),
+    ("xsrs0=h=t=firma.sk=jan@fwd.sk", False), ("srs2=h=t=firma.sk=jan@fwd.sk", False),
+    ("jan+srs0=h=t=firma.sk=x@fwd.sk", False), ("prvs=srs0@fwd.sk", False),
+    ("prvs=", False), ("\\", False), ('"', False), ("", False),
+])
+def test_is_forwarded(address: str, forwarded: bool) -> None:
+    assert is_forwarded(address) is forwarded
+
+
+@st.composite
+def envelopes(draw: st.DrawFn) -> str:
+    """The local part of an envelope address with BATV and SRS parts, plain or quoted, with
+    a backslash in front of some characters."""
+    batv = st.sampled_from(["", "prvs=12=", "PRVS=a\\=", "prvs=\\=", "prvs=\\\\=", "prvs=="])
+    srs = st.sampled_from(["SRS0=h=t=firma.sk=", "srs0+h=t=firma.sk=", "Srs0-h=t=firma.sk=",
+                           "SRS1=h=f.sk==h=t=firma.sk=", "srs0=", "srs1=h=", ""])
+    text = "".join(draw(part) for part in (
+        batv, srs, batv, st.sampled_from(["jan", "jan novak"])))
+    for at in sorted(draw(st.sets(st.integers(0, len(text) - 1), max_size=2)), reverse=True):
+        text = f"{text[:at]}\\{text[at:]}"
+    return f'"{text}"' if draw(st.booleans()) else text
+
+
+@given(envelopes())
+@example(r"prvs=\=srs0=h=t=firma.sk=jan")
+def test_whatever_decodes_to_another_domain_is_forwarded(local: str) -> None:
+    """Otherwise SPF of the attacker's domain would speak for the domain that he wrote."""
+    try:
+        sender = parse_path(f"<{local}@evil.sk>")
+    except AddressError:
+        assume(False)
+    assert sender is not None
+    raw, _ = envelope_identity(sender)
+    decoded = decode_sender(f"{sender.plain.local}@{sender.plain.domain}")
+    if not decoded.endswith("@evil.sk"):
+        assert decoded.endswith("@firma.sk") and is_forwarded(raw)
+
+
+@given(st.text(alphabet="prvsSRS01=+-@.\\\" \n\u017f\u212a", max_size=40))
+def test_is_forwarded_is_total_and_follows_the_decoding(address: str) -> None:
+    forwarded = is_forwarded(address)  # never raises
+    same_domain = decode_sender(address).rpartition("@")[2] == address.rpartition("@")[2]
+    assert forwarded or same_domain
+
+
+@pytest.mark.parametrize("part", ["\\", "=", "prvs=", "prvs=\\=", "a", '"', "srs0"])
+def test_is_forwarded_is_linear(part: str) -> None:
+    address = "prvs=" + part * (400_000 // len(part))
+    started = time.perf_counter()
+    assert not is_forwarded(address)
+    assert time.perf_counter() - started < scaled(0.05)
 
 
 def test_envelope_identity() -> None:
@@ -528,7 +591,7 @@ async def test_spf_of_another_sender_proves_no_author(
     "prvs=1234abcdef=SRS0=h=t=p.sk=partner@p.sk",
     '"prvs=12=SRS0=h=t=p.sk=jan"@p.sk', '"prvs=12=SRS0=h=t=partner.sk=jan novak"@p.sk',
     r'"prvs=12=\SRS0=h=t=partner.sk=jan novak"@p.sk', r'"\srs0=h=t=partner.sk=x y"@p.sk',
-    '"SRS0=h=t=evil.example=x y"@p.sk',
+    '"SRS0=h=t=evil.example=x y"@p.sk', r"prvs=\=SRS0=h=t=p.sk=partner@p.sk",
 ])
 async def test_an_srs_address_proves_nothing_even_undecoded(
         mail: MakeMail, sender: str, policy: str | None) -> None:

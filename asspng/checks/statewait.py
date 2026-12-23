@@ -23,7 +23,11 @@ async def ask_state(ctx: CheckContext, who: str, operation: Awaitable[_T]) -> _T
 
     The operation has the time that the earlier ones of the transaction left; without a
     transaction, all of it. It is started also when nothing is left: a store that answers
-    without waiting, as the fallback memory does, then still answers."""
+    without waiting, as the fallback memory does, then still answers.
+
+    The waits of one transaction must follow one another, never overlap: a wait is counted when
+    it ends, so one that starts while another still runs does not know of it and gets that time
+    again. The message could then wait for longer than a second."""
     txn, clock = ctx.txn, asyncio.get_running_loop().time
     left = STATE_WAIT_S if txn is None else STATE_WAIT_S - txn.state_waited_s
     started = clock()
