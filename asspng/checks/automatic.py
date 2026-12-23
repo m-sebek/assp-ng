@@ -31,8 +31,8 @@ def is_automatic(header: bytes) -> bool:
     A receipt or a delivery report counts, too (rulings P38 and P39): anybody gets one by
     asking for it, and some mail clients send it over the user's login without asking him. One
     that the client signs or encrypts is not seen: only its body says what it is."""
-    return (any(_bare(value) != "no" for value in field_values(header, "Auto-Submitted"))
-            or any(_is_bulk(_bare(value)) for value in field_values(header, "Precedence"))
+    return (any(bare_value(value) != "no" for value in field_values(header, "Auto-Submitted"))
+            or any(_is_bulk(bare_value(value)) for value in field_values(header, "Precedence"))
             or any(fields_named(header, _AUTOMATIC_FIELDS))
             or any(map(_is_report, field_values(header, "Content-Type"))))
 
@@ -41,11 +41,11 @@ def is_auto_reply(header: bytes) -> bool:
     """Whether the header says that a program answered a message by itself (spec 8.3): a
     vacation notice and the like, not every automatic message. Every occurrence of a field is
     read, and one is enough."""
-    return (any(_bare(value) == "auto-replied"
+    return (any(bare_value(value) == "auto-replied"
                 for value in field_values(header, "Auto-Submitted"))
-            or any(_bare(value) != "no" for name in ("X-Autoreply", "X-Autorespond")
+            or any(bare_value(value) != "no" for name in ("X-Autoreply", "X-Autorespond")
                    for value in field_values(header, name))
-            or any(_bare(value) in _AUTO_PRECEDENCE
+            or any(bare_value(value) in _AUTO_PRECEDENCE
                    for value in field_values(header, "Precedence")))
 
 
@@ -54,12 +54,12 @@ def _is_bulk(precedence: str) -> bool:
 
 
 def _is_report(content_type: str) -> bool:
-    kind = "/".join(part.strip(" \t") for part in _bare(content_type).split("/"))
+    kind = "/".join(part.strip(" \t") for part in bare_value(content_type).split("/"))
     return kind in _REPORTS or (kind in _SMIME
                                 and _SIGNED_RECEIPT.match(content_type) is not None)
 
 
-def _bare(value: str) -> str:
+def bare_value(value: str) -> str:
     """A field value in lower case, up to its parameters and without comments (they may be
     nested, and a blank takes their place). "" when that cannot be told: a comment does not
     begin or end, or neither the value nor the part before its parameters ends within

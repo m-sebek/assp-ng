@@ -7,18 +7,21 @@ log or an exception message.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import email.header
 import email.parser
 import email.policy
 import asyncio
 import email.utils
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from email.message import Message
 from typing import TYPE_CHECKING, BinaryIO
 
 
+from asspng.checks.automatic import bare_value
 from asspng.checks.base import Unevaluated, wait_budget
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net
@@ -45,12 +48,18 @@ _SPACE = re.compile(r"\s+")
 _HEADER_END = re.compile(rb"\r?\n\r?\n")
 # What a bounce or a read receipt brings back (spec 8.3): collected within these limits
 RETURNED_BLOCKS = 5
-RETURNED_BLOCK_CHARS = 64 * 1024
+RETURNED_BLOCK_BYTES = 64 * 1024
 ORIGINAL_IDS = 5
 _ORIGINAL_ID_CHARS = 998  # RFC 5322 line length: no Message-ID is longer
-# Parts that Python parses into a message object
-_PARSED_RETURNS = frozenset({"message/rfc822", "message/global", "message/rfc822-headers",
-                             "message/global-headers"})
+# So much of an encoded message/* part is decoded: quoted-printable takes up to three bytes
+# and some line breaks for one, base64 less
+_ENCODED_BYTES = 4 * RETURNED_BLOCK_BYTES
+# message/* parts that hold the header of a returned message
+_MESSAGE_RETURNS = frozenset({"message/rfc822", "message/global", "message/rfc822-headers",
+                              "message/global-headers"})
+_NOTIFICATIONS = frozenset({"message/disposition-notification",
+                            "message/global-disposition-notification"})
+_ENCODINGS = frozenset({"base64", "quoted-printable"})
 
 
 @dataclass(frozen=True)
@@ -110,31 +119,67 @@ def _decode_part(part: Message) -> str:
         return payload.decode("utf-8", "replace")
 
 
-def _sub_message(part: Message) -> Message | None:
-    """The message Python parsed out of a ``message/*`` part, if it did."""
-    payload = part.get_payload()
-    if isinstance(payload, list) and payload and isinstance(payload[0], Message):
-        return payload[0]
+def _encoding(part: Message) -> str:
+    """The Content-Transfer-Encoding of ``part`` if Python's parser must not read through it,
+    else ""."""
+    value = bare_value(str(part.get("Content-Transfer-Encoding", "")))
+    return value if value in _ENCODINGS else ""
+
+
+class _Sealed(Message):
+    """A message whose encoded ``message/*`` parts the parser keeps as they are written:
+    it reads a ``message/*`` part as a message without decoding it first. Such a part calls
+    itself ``application/octet-stream``; ``Message.get_content_type`` still tells its type."""
+
+    def get_content_type(self) -> str:
+        content_type = super().get_content_type()
+        if content_type.startswith("message/") and _encoding(self):
+            return "application/octet-stream"
+        return content_type
+
+
+def _header_message(data: bytes) -> Message:
+    """The header of a decoded returned message: at most ``RETURNED_BLOCK_BYTES`` of ``data``,
+    read as UTF-8 whatever charset the sender names (some codecs are quadratic)."""
+    text = data[:RETURNED_BLOCK_BYTES].decode("utf-8", "surrogateescape")
+    return email.parser.Parser(policy=email.policy.compat32).parsestr(text, headersonly=True)
+
+
+def _decoded_message(part: Message, encoding: str) -> Message | None:
+    """The header of an encoded ``message/*`` part (of a ``_Sealed`` tree); None when it does
+    not decode."""
+    written = part.__dict__.get("_payload")  # get_payload() would decode with its charset
+    if not isinstance(written, str):
+        return None
+    data = written[:_ENCODED_BYTES].encode("ascii", "surrogateescape")
+    if encoding == "quoted-printable":
+        return _header_message(binascii.a2b_qp(data))
+    data = b"".join(data.split())
+    if len(written) > _ENCODED_BYTES:
+        data = data[:len(data) // 4 * 4]  # whole groups of what was cut
+    try:
+        return _header_message(base64.b64decode(data, validate=True))
+    except binascii.Error:
+        return None
+
+
+def _message_of(part: Message, content_type: str) -> Message | None:
+    """The message inside a ``message/*`` part, decoded if the part is encoded."""
+    encoding = _encoding(part)
+    if encoding:
+        return _decoded_message(part, encoding)
+    if part.is_multipart():  # as Python parsed it
+        payload = part.get_payload()
+        if isinstance(payload, list) and payload and isinstance(payload[0], Message):
+            return payload[0]
     return None
 
 
-def _returned_headers(part: Message) -> str:
-    """The header block of the returned message that ``part`` holds, one unfolded
-    ``name: value`` line per field, at most ``RETURNED_BLOCK_CHARS``; "" when it holds none.
-    Text from a stranger: it may have surrogates."""
-    content_type = part.get_content_type()
-    if content_type in _PARSED_RETURNS:
-        inner = _sub_message(part)
-    elif content_type == "text/rfc822-headers":
-        inner = email.parser.Parser(policy=email.policy.compat32).parsestr(
-            _decode_part(part)[:RETURNED_BLOCK_CHARS], headersonly=True)
-    else:
-        return ""
-    if inner is None:
-        return ""
+def _header_lines(message: Message) -> str:
+    """One unfolded ``name: value`` line per field, at most ``RETURNED_BLOCK_BYTES``."""
     lines: list[str] = []
-    room = RETURNED_BLOCK_CHARS
-    for name, value in inner.raw_items():
+    room = RETURNED_BLOCK_BYTES  # in characters, each at least one byte
+    for name, value in message.raw_items():
         # unfolded as asspng.smtp.headers.field_values does it
         value = _UNFOLD.sub(" ", str(value)[:room]).strip(" \t\r\n")
         line = f"{name[:room]}: {value}"[:room]
@@ -142,42 +187,69 @@ def _returned_headers(part: Message) -> str:
         room -= len(line) + 1
         if room <= 0:
             break
-    return "\n".join(lines)
+    block = "\n".join(lines).encode("utf-8", "surrogateescape")[:RETURNED_BLOCK_BYTES]
+    return block.decode("utf-8", "surrogateescape")
 
 
-def _original_ids(part: Message, limit: int) -> list[str]:
-    """The ``Original-Message-ID`` values of a disposition notification, at most ``limit``."""
-    found: list[str] = []
-    if part.get_content_type() != "message/disposition-notification":
-        return found
-    inner = _sub_message(part)
-    for name, value in inner.raw_items() if inner is not None else ():
-        if len(found) >= limit:
-            break
-        if name.lower() == "original-message-id":
-            value = _unfold(str(value)[:_ORIGINAL_ID_CHARS])
-            if value:
-                found.append(value)
+class _Returns:
+    """What the parts of a message bring back (spec 8.3): the header blocks of returned
+    messages and the ``Original-Message-ID`` values of disposition notifications. Text from a
+    stranger: it may have surrogates."""
+
+    def __init__(self) -> None:
+        self.blocks: list[str] = []
+        self.original_ids: list[str] = []
+
+    def add(self, part: Message) -> None:
+        content_type = Message.get_content_type(part)  # the declared one, also when sealed
+        if content_type in _NOTIFICATIONS and len(self.original_ids) < ORIGINAL_IDS:
+            self._add_original_ids(_message_of(part, content_type))
+        elif len(self.blocks) < RETURNED_BLOCKS:
+            if content_type in _MESSAGE_RETURNS:
+                inner = _message_of(part, content_type)
+            elif content_type == "text/rfc822-headers":
+                data = part.get_payload(decode=True)
+                inner = _header_message(data) if isinstance(data, bytes) else None
+            else:
+                return
+            if inner is not None and (block := _header_lines(inner)):
+                self.blocks.append(block)
+
+    def _add_original_ids(self, message: Message | None) -> None:
+        for name, value in message.raw_items() if message is not None else ():
+            if len(self.original_ids) >= ORIGINAL_IDS:
+                break
+            if name.lower() == "original-message-id":
+                value = _unfold(str(value)[:_ORIGINAL_ID_CHARS])
+                if value:
+                    self.original_ids.append(value)
+
+
+def _returns(msg: Message, sealed: Callable[[], Message]) -> _Returns:
+    """Collect from every part of ``msg``. The walk is depth-first: a returned message comes
+    before what is nested in it, so the limits keep the outer ones. ``sealed`` parses the
+    message again as a ``_Sealed`` tree, which an encoded ``message/*`` part needs."""
+    found = _Returns()
+    try:
+        if any(part.get_content_maintype() == "message" and _encoding(part)
+               for part in msg.walk()):
+            msg = sealed()
+        for part in msg.walk():
+            try:
+                found.add(part)
+            except Exception:  # an unreadable part brings nothing back
+                pass
+    except Exception:  # absurdly nested or hostile MIME: keep what was collected
+        pass
     return found
 
 
-def _walk(msg: Message, max_body_bytes: int
-          ) -> tuple[str, tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
-    """The body text, the charsets, the returned header blocks and the original Message-IDs
-    of every part."""
+def _walk(msg: Message, max_body_bytes: int) -> tuple[str, tuple[str, ...]]:
     texts: list[str] = []
     total = 0
     charsets: list[str] = []
-    returned: list[str] = []
-    original_ids: list[str] = []
     try:
         for part in msg.walk():
-            try:
-                if len(returned) < RETURNED_BLOCKS and (block := _returned_headers(part)):
-                    returned.append(block)
-                original_ids += _original_ids(part, ORIGINAL_IDS - len(original_ids))
-            except Exception:  # an unreadable part brings nothing back
-                pass
             try:
                 charset = part.get_content_charset()
             except (LookupError, ValueError):
@@ -199,8 +271,7 @@ def _walk(msg: Message, max_body_bytes: int
             total += len(text) + 1
     except Exception:  # absurdly nested or hostile MIME: keep what was collected
         pass
-    return ("\n".join(texts)[:max_body_bytes], tuple(charsets), tuple(returned),
-            tuple(original_ids))
+    return "\n".join(texts)[:max_body_bytes], tuple(charsets)
 
 
 # RFC 5322 4.5.3 obsolete field names: blanks between a field's name and its colon. Postfix
@@ -226,8 +297,9 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     header_text = _unfold(header_bytes.decode("ascii", "surrogateescape"))
     copy = parser_copy(header_bytes)
     parser = email.parser.BytesParser(policy=email.policy.compat32)
+    data = copy + raw[len(header_bytes):] if copy != header_bytes else raw
     try:
-        msg = parser.parsebytes(copy + raw[len(header_bytes):] if copy != header_bytes else raw)
+        msg = parser.parsebytes(data)
     except Exception:  # e.g. RecursionError on absurd nesting: headers only
         try:
             msg = parser.parsebytes(copy, headersonly=True)
@@ -238,7 +310,9 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     for name, value in fields:
         values.setdefault(name.lower(), []).append(value)
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
-    body_text, charsets, returned, original_ids = _walk(msg, max(0, max_body_bytes))
+    body_text, charsets = _walk(msg, max(0, max_body_bytes))
+    found = _returns(msg, lambda: email.parser.BytesParser(
+        _class=_Sealed, policy=email.policy.compat32).parsebytes(data))
     # the From: fields as the author reader finds them (obs-from and UTF-8 included: Python's
     # parser drops "From :" lines), not as the email package does
     authors_values = _from_values(header_bytes)
@@ -251,8 +325,8 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
         body_text=body_text,
         charsets=charsets,
         header_text=header_text,
-        returned=returned,
-        original_ids=original_ids,
+        returned=tuple(found.blocks),
+        original_ids=tuple(found.original_ids),
     )
 
 

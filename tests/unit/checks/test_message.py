@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import quopri
 import threading
 import time
 import base64
@@ -375,9 +376,6 @@ def test_returned_headers_in_base64_and_plain_mail() -> None:
     message = parse(report("text/rfc822-headers", base64.encodebytes(_HEADERS), "base64"))
     assert len(message.returned) == 1
     assert "Message-ID: <1@x>" in message.returned[0].split("\n")
-    # Python does not decode an encoded message/* part: nothing is found, nothing raises
-    assert parse(report("message/rfc822", base64.encodebytes(_HEADERS),
-                        "base64")).returned == ()
     plain = parse(b"Subject: hi\r\n\r\nhello\r\n")
     assert plain.returned == () and plain.original_ids == ()
 
@@ -417,3 +415,69 @@ def test_nested_messages_are_bounded() -> None:
         for ctype in ("message/rfc822", "text/rfc822-headers"):
             block = parse(report(ctype, content)).returned[0]
             assert 64 * 1024 - 1000 <= len(block) <= 64 * 1024
+
+
+_LONG_HEADERS = b"Subject: " + b"word " * 30 + b"end\r\n" + _HEADERS
+_ENCODERS = {"base64": base64.encodebytes,
+             "quoted-printable": lambda data: quopri.encodestring(data)}
+_PARSED_TYPES = [ctype for ctype in _RETURNED_TYPES if ctype.startswith("message/")]
+
+
+@pytest.mark.parametrize("ctype", _PARSED_TYPES)
+@pytest.mark.parametrize("encoding,written", [
+    ("base64", "base64"), ("base64", " (c) BASE64 "),
+    ("quoted-printable", "quoted-printable"), ("quoted-printable", "Quoted-Printable (c)")])
+def test_encoded_returned_messages_are_decoded(ctype: str, encoding: str,
+                                               written: str) -> None:
+    content = _ENCODERS[encoding](_LONG_HEADERS + b"\r\nsecret body\r\n")
+    message = parse(report(ctype, content, written))
+    assert len(message.returned) == 1
+    lines = message.returned[0].split("\n")
+    assert f"X-ASSP-NG-Thread-Token: {_TOKEN}" in lines
+    assert "Message-ID: <1@x>" in lines
+    assert "Subject: " + "word " * 30 + "end" in lines
+    assert "secret body" not in message.returned[0]
+
+
+def test_a_returned_multipart_message_in_quoted_printable() -> None:
+    inner = (b'Content-Type: multipart/mixed; boundary="inner"\r\n' + _LONG_HEADERS
+             + b"\r\n--inner\r\n\r\nx\r\n--inner--\r\n")
+    message = parse(report("message/global", quopri.encodestring(inner), "quoted-printable"))
+    assert "Message-ID: <1@x>" in message.returned[0].split("\n")
+
+
+@pytest.mark.parametrize("content", [b"!!! not base64 !!!", b"U3ViamVjdDogeA", b""])
+def test_an_undecodable_returned_message_gives_nothing(content: bytes) -> None:
+    assert parse(report("message/global", content, "base64")).returned == ()
+
+
+@pytest.mark.parametrize("encoding", list(_ENCODERS))
+def test_a_big_encoded_returned_message_is_cut(encoding: str) -> None:
+    big = _HEADERS + b"".join(b"X-%d: %s\r\n" % (i, b"\xc3\xa1" * 450) for i in range(600))
+    block = parse(report("message/global", _ENCODERS[encoding](big), encoding)).returned[0]
+    assert 64 * 1024 - 1000 <= len(block.encode("utf-8", "surrogateescape")) <= 64 * 1024
+    assert "Message-ID: <1@x>" in block.split("\n")
+
+
+def test_the_block_limit_counts_bytes() -> None:
+    short = b"a:b\r\n" * 30_000
+    for ctype in ("message/rfc822", "text/rfc822-headers"):
+        block = parse(report(ctype, short)).returned[0]
+        assert len(block.encode("utf-8", "surrogateescape")) <= 64 * 1024
+
+
+@pytest.mark.parametrize("ctype", ["message/disposition-notification",
+                                   "message/global-disposition-notification"])
+def test_encoded_and_global_read_receipts(ctype: str) -> None:
+    fields = b"Reporting-UA: " + b"x " * 60 + b"\r\nOriginal-Message-ID: <o@x>\r\n"
+    assert parse(report(ctype, fields)).original_ids == ("<o@x>",)
+    for encoding, encode in _ENCODERS.items():
+        assert parse(report(ctype, encode(fields), encoding)).original_ids == ("<o@x>",)
+
+
+def test_a_punycode_header_block_is_read_in_linear_time() -> None:
+    raw = report('text/rfc822-headers; charset=punycode', b"a" * 1_000_000)
+    started = time.perf_counter()
+    message = parse(raw, max_body=0)  # no body text: only the header block is read
+    assert time.perf_counter() - started < scaled(1.0)
+    assert message.returned == ()
