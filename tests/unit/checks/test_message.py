@@ -15,12 +15,13 @@ import threading
 import time
 import base64
 import io
+from email.message import Message
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from hypothesis import example, given
+from hypothesis import assume, example, given
 from hypothesis import strategies as st
 
 from asspng.checks import message as message_mod
@@ -460,14 +461,24 @@ def test_an_undecodable_returned_message_gives_nothing(content: bytes) -> None:
     assert parse(report("message/global", content, "base64")).returned == ()
 
 
-def test_a_returned_message_is_read_wherever_the_read_limit_cuts_it() -> None:
-    raw = report("message/global", base64.b64encode(_HEADERS + b"X-Long: " + b"a" * 300), "base64")
-    end = raw.index(b"\r\n--B--")
-    for limit in range(end - 40, end + 1):
+@pytest.mark.parametrize("encoding", list(_ENCODERS))
+def test_a_returned_message_is_read_wherever_the_read_limit_cuts_it(encoding: str) -> None:
+    """Also inside the boundary line after it, which is then a line of the part."""
+    content = _ENCODERS[encoding](_HEADERS + b"X-Long: " + b"a" * 300 + b"\r\n")
+    raw = report("message/global", content, encoding).replace(b"=B\r\n", b"=long-boundary\r\n")
+    raw = raw.replace(b"--B", b"--long-boundary") + b"Epilogue\r\n"
+    end = raw.index(b"\r\n--long-boundary--")
+    for limit in range(end - 40, len(raw) + 1):
         block, = parse(raw, raw_limit=limit).returned
-        assert "Message-ID: <1@x>" in block.split("\n")
+        assert "Message-ID: <1@x>" in block.split("\n"), limit
+
+
+def test_a_broken_part_of_a_cut_message_gives_nothing() -> None:
     broken = report("message/global", b"!!! not base64 !!!" * 9, "base64")
     assert parse(broken, raw_limit=len(broken) - 30).returned == ()
+    # a line that only looks like the start of a boundary line: the part goes on after it
+    broken = report("message/global", base64.b64encode(_HEADERS) + b"\r\n-xyz", "base64")
+    assert parse(broken, raw_limit=len(broken) - 2).returned == ()
 
 
 @pytest.mark.parametrize("encoding", list(_ENCODERS))
@@ -597,7 +608,9 @@ def test_no_charset_of_a_charset_hides_the_text(codec: str) -> None:
     f"boundary=B; x*{_HUGE}=1", f"x*{_HUGE}*=1; boundary=B", f"x*{_HUGE} ; boundary=B",
     f"boundary*0=B; boundary*{_HUGE}=C", f"boundary*{_HUGE}*=utf-8''C; boundary*=utf-8''B",
     f'x="\\";*{_HUGE}=1"; boundary="B"; x*{_HUGE}=1', f'boundary=B; x*{_HUGE}="',
-], ids=["after", "before", "bare", "last-section", "first-section", "quotes", "open-quote"])
+    f"boundary=B;\x1cx*{_HUGE}=1", f"boundary=B; x*{_HUGE}=1;",
+], ids=["after", "before", "bare", "last-section", "first-section", "quotes", "open-quote",
+        "separator", "semicolon"])
 def test_a_huge_section_number_does_not_hide_the_body(parameters: str) -> None:
     assert parse(hidden(parameters)).body_text == _MARKER
 
@@ -606,6 +619,20 @@ def test_a_huge_section_number_does_not_change_a_quoted_boundary() -> None:
     boundary = f"a;x*{_HUGE}=1"
     raw = hidden(f'boundary="{boundary}"; x*{_HUGE}=1').replace(b"--B", b"--" + boundary.encode())
     assert parse(raw).body_text == _MARKER
+
+
+def test_a_huge_section_number_does_not_change_an_open_quote() -> None:
+    raw = hidden(f'x*{_HUGE}=1; boundary="B').replace(b"--B", b'--"B')
+    assert parse(raw).body_text == _MARKER
+
+
+def test_no_byte_next_to_a_huge_section_number_hides_the_body() -> None:
+    """Python strips more from a name than blanks: also the bytes 0x1C to 0x1F."""
+    lost = [byte for byte in range(256) if chr(byte) not in "\r\n"
+            and any(parse(hidden(f"boundary=B;{field}=1")).body_text != _MARKER
+                    for field in (f"{chr(byte)}x*{_HUGE}", f"x*{_HUGE}{chr(byte)}",
+                                  f"x{chr(byte)}*{_HUGE}*", f"x*{_HUGE}*{chr(byte)}"))]
+    assert lost == []
 
 
 def test_a_huge_section_number_does_not_hide_the_charset() -> None:
@@ -618,7 +645,8 @@ _junk = st.lists(st.one_of(
     st.sampled_from([*_CODEC_NAMES, *_NO_NAMES]),
     st.sampled_from([";", ";", "=", "=", "'", "''", "*", "*0*", "*1", "*01*", f"*{_HUGE}", '"',
                      "\\", "%", "%41", "%00", "(", ")", "<", ">", ",", " ", "\r\n ", "\0", "\xff",
-                     "x", "boundary", "charset", "boundary*=", "charset*0*=", "B"]),
+                     "x", "boundary", "charset", "boundary*=", "charset*0*=", "B",
+                     *(chr(byte) for byte in range(1, 32) if chr(byte) not in "\r\n")]),
 ), max_size=12).map("".join)
 
 
@@ -629,6 +657,56 @@ def test_parameters_never_hide_the_body(junk: str, part_junk: str) -> None:
     """The first plain boundary= and charset= win, whatever a stranger writes after them."""
     raw = hidden(f"boundary=B; {junk}", f"charset=us-ascii; {part_junk}")
     assert parse(raw).body_text == _MARKER
+
+
+@pytest.mark.parametrize("parameters", [
+    'x="' + ";" * 200_000, "a=b;" * 50_000, "a*0=b;" * 33_000, "a*0*=b;" * 28_000,
+    f"x*{_HUGE}=1;" * 40, f"x*{_HUGE}=1;" + "a=b;" * 49_000,
+], ids=["quoted", "plain", "sections", "encoded", "huge", "huge-plain"])
+def test_the_parameters_of_a_field_are_split_in_linear_time(parameters: str) -> None:
+    """Python's own splitter counts the quotes again at every ";": 16 s for the first one."""
+    raw = hidden(f"boundary=B; {parameters}")
+    started = time.perf_counter()
+    message = parse(raw)
+    assert time.perf_counter() - started < scaled(0.5)
+    assert message.body_text == _MARKER
+
+
+def test_python_reads_every_parameter_with_our_splitter(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """``_get_params_preserve`` is a private method of Python's ``Message``: this fails when
+    another Python calls it by another name, and the slow splitter would be back."""
+    params = [("text/plain", ""), ("boundary", '"our boundary"'), ("charset", '"our charset"'),
+              ("filename", '"our filename"')]
+    monkeypatch.setattr(message_mod._Mail, "_get_params_preserve", lambda *args: params)
+    part = message_mod._Mail()
+    part["Content-Type"] = part["Content-Disposition"] = "text/plain; boundary=theirs"
+    assert hasattr(Message, "_get_params_preserve")
+    assert part.get_param("boundary") == part.get_boundary() == "our boundary"
+    assert part.get_content_charset() == "our charset"
+    assert part.get_filename() == "our filename"
+    assert part.get_params()[1] == ("boundary", "our boundary")
+
+
+_ACCESSORS = ("get_params", "get_boundary", "get_content_charset", "get_filename")
+
+
+@given(_junk)
+@example("; ;a;;boundary=B;")
+@example('boundary*0="a;b"; boundary*1*=%42; name="\\";c"; charset*=utf-8\'\'x')
+def test_parameters_are_read_as_python_reads_them(field: str) -> None:
+    ours, theirs = message_mod._Mail(), Message()
+    for part in (ours, theirs):
+        part["Content-Type"] = part["Content-Disposition"] = field
+    try:
+        params = theirs.get_params()
+        expected = [getattr(theirs, name)() for name in _ACCESSORS]
+    except ValueError:  # what the other tests are about
+        assume(False)
+    for _, value in params:  # ours never decodes with punycode, or with a name outside ASCII
+        if isinstance(value, tuple) and value[0]:
+            assume(value[0].isascii() and "punycode" not in value[0].lower())
+    assert [getattr(ours, name)() for name in _ACCESSORS] == expected
 
 
 @pytest.mark.parametrize("level", [

@@ -135,11 +135,10 @@ def _decode_words(value: str) -> str:
     return str(email.header.make_header(_known_words(value)))
 
 
-# One parameter of a field, split off as Python's parser does it: at a ";" outside quotes
-_PARAMETER = re.compile(r'(?:[^;"\\]++|\\"?|"(?:[^"\\]++|\\"?)*+"?)*+')
-# One whose RFC 2231 section number may have more digits than int() takes (4300, or what the
-# administrator set, but never less than 640)
-_LONG_SECTION = re.compile(r"\s*\w+\*\d{640,}", re.ASCII)
+# One parameter of a field after the ";" before it, up to the next ";" outside quotes: what
+# Python takes for one, which counts the quotes in front of every ";" again
+_PARAMETER = re.compile(r';((?:[^;"\\]++|\\"?|"(?:[^"\\]++|\\"?)*+"?)*+)')
+_SHORT_NAME = 640  # int() takes a number of so many digits, whatever limit Python was given
 
 
 class _Mail(Message):
@@ -148,15 +147,25 @@ class _Mail(Message):
     the charset of an RFC 2231 parameter (the boundary and the charset of a part), so only a
     charset that can decode the value is given out with it."""
 
+    def _get_params_preserve(self, failobj: Any, header: str) -> Any:
+        """Python's own method, private but the one place where its ``Message`` reads the
+        parameters of a field (a test pins that): in linear time, and without the parameters
+        whose section number (RFC 2231) has more digits than ``int()`` takes."""
+        field = self.get(header)
+        if field is None:
+            return failobj
+        params: list[tuple[str, str]] = []
+        for part in _PARAMETER.findall(f";{field}"):
+            name, equals, value = part.partition("=")
+            name = name.strip().lower() if equals else name.strip()
+            if params and len(name) > _SHORT_NAME and not _is_readable(name):
+                continue
+            params.append((name, value.strip()))
+        return email.utils.decode_params(params)
+
     def get_param(self, param: str, failobj: Any = None, header: str = "content-type",
                   unquote: bool = True) -> Any:
-        try:
-            value = super().get_param(param, failobj, header, unquote)
-        except ValueError:  # an absurd section number: read the field without it
-            field = Message()
-            field[header] = ";".join(part for part in _PARAMETER.findall(str(self.get(header)))
-                                     if not _LONG_SECTION.match(part))
-            value = field.get_param(param, failobj, header, unquote)
+        value = super().get_param(param, failobj, header, unquote)
         if not isinstance(value, tuple) or value[0] is None:
             return value
         if _has_codec(value[0]):
@@ -166,6 +175,15 @@ class _Mail(Message):
             except Exception:  # a codec that cannot replace what it does not know (idna)
                 pass
         return value[2]  # what Python makes of an unknown charset
+
+
+def _is_readable(name: str) -> bool:
+    """Whether Python can read a parameter with this name (its section number)."""
+    try:
+        email.utils.decode_params([("", ""), (name, "")])
+    except ValueError:
+        return False
+    return True
 
 
 def _decode_subject(value: str) -> str:
@@ -372,11 +390,19 @@ def parser_copy(header: bytes) -> bytes:
     return _OBS_FIELD_NAME.sub(rb"\1:", header)
 
 
+def _without_open_boundary(data: bytes) -> bytes:
+    """``data``, which was cut anywhere, without a last line that may be the start of a
+    boundary line: it would count as a line of the part before it."""
+    last = data.rfind(b"\n") + 1
+    return data[:last] if data.startswith(b"-", last) else data
+
+
 def parse_message(reader: BinaryIO, max_body_bytes: int,
                   raw_limit: int = 1 << 20) -> ParsedMessage:
     """Parse the first ``raw_limit`` bytes read from ``reader`` (header and body start). The
     text of a body whose MIME structure does not parse is the body as it is written."""
     raw = reader.read(raw_limit)
+    cut = len(raw) >= raw_limit
     end = _HEADER_END.search(raw)
     header_bytes = raw[:end.start()] if end else raw
     header_text = _unfold(header_bytes.decode("ascii", "surrogateescape"))
@@ -401,7 +427,8 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
     body_text, charsets = _walk(msg, max_body_bytes)
     found = _returns(msg, lambda: email.parser.BytesParser(
-        _class=_Sealed, policy=email.policy.compat32).parsebytes(data), len(raw) >= raw_limit)
+        _class=_Sealed, policy=email.policy.compat32).parsebytes(
+            _without_open_boundary(data) if cut else data), cut)
     # the From: fields as the author reader finds them (obs-from and UTF-8 included: Python's
     # parser drops "From :" lines), not as the email package does
     authors_values = _from_values(header_bytes)
