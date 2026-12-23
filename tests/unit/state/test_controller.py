@@ -1,15 +1,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from asspng.checks import statewait
+from asspng.checks.statewait import ask_state
 from asspng.state import MemoryStore, StateError, StateStore, StateTypeError
 from asspng.state.controller import StateController, StateMode
 from tests.conftest import FakeClock
+from tests.support.timing import scaled
+from tests.unit.checks.test_engine import Env
 
 N, D, T = StateMode.NORMAL, StateMode.DEGRADED, StateMode.TEMPFAIL
 
@@ -474,14 +480,174 @@ async def test_in_flight_failure_does_not_leave_tempfail(
     assert rig.fallback.calls == 0
 
 
-async def test_cancellation_is_not_a_failure(fake_clock: FakeClock) -> None:
-    rig = make(fake_clock)
-    rig.primary_down(asyncio.CancelledError())
-    for _ in range(3):
+# --- a primary that hangs: the caller gives up before the store reports a timeout -------------
+
+
+async def hang(key: str) -> str | None:
+    await asyncio.Event().wait()
+    return None
+
+
+class HangingRig:
+    """A controller whose primary never answers a ``get``. ``steady`` is its monotonic clock;
+    its wall clock is the fixture ``fake_clock``."""
+
+    def __init__(self, clock: FakeClock, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> None:
+        self.steady = FakeClock(100.0)
+        self.rig = make(clock, monotonic=self.steady.now, **kwargs)
+        self.ctl, self.changes = self.rig.ctl, self.rig.changes
+        monkeypatch.setattr(self.rig.primary, "get", hang)
+
+    async def started(self) -> asyncio.Task[str | None]:
+        """An operation that waits for its store."""
+        task = asyncio.ensure_future(self.ctl.get("secret-key"))
+        await asyncio.sleep(0)
+        assert not task.done()
+        return task
+
+    async def cancelled(self, after_s: float, task: asyncio.Task[str | None] | None = None
+                        ) -> None:
+        """An operation that its caller cancels after ``after_s``; the caller sees that."""
+        task = task or await self.started()
+        self.steady.advance(after_s)
+        task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await rig.ctl.incr("k", None)
-    assert rig.ctl.mode is N
-    assert rig.fallback.calls == 0
+            await task
+
+
+@pytest.mark.parametrize("after_s", [0.5, 1.0])
+async def test_a_primary_that_hangs_degrades(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, after_s: float
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch)
+    await hanging.cancelled(after_s)
+    await hanging.cancelled(after_s)
+    assert hanging.ctl.mode is N
+    await hanging.cancelled(after_s)
+    assert hanging.changes == [(N, D, "3 consecutive redis failures")]
+    assert hanging.rig.fallback.calls == 0  # nobody waits for an answer any more
+    assert await hanging.ctl.incr("k", None) == 1  # the next one is answered by the fallback
+    assert (hanging.rig.primary.calls, hanging.rig.fallback.calls) == (0, 1)
+
+
+async def test_a_primary_that_hangs_tempfails_when_strict(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch, strict=True)
+    for _ in range(3):
+        await hanging.cancelled(1.0)
+    assert hanging.changes == [(N, T, "3 consecutive redis failures")]
+    with pytest.raises(StateError, match="TEMPFAIL"):
+        await hanging.ctl.get("k")
+
+
+async def test_a_primary_that_hangs_is_unreachable_since_its_first_failure(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch)
+    await hanging.cancelled(1.0)
+    fake_clock.advance(2.0)
+    await hanging.cancelled(1.0)
+    assert hanging.changes == [(N, D, "redis unreachable for 2.0s")]
+
+
+async def test_an_operation_cancelled_soon_is_not_a_failure(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The client went away, for example: that says nothing about the store. The time is a
+    monotonic clock's: a step of the wall clock is not the store's."""
+    hanging = HangingRig(fake_clock, monkeypatch)
+    for _ in range(3):
+        task = await hanging.started()
+        fake_clock.advance(3600)
+        await hanging.cancelled(0.49, task)
+    assert hanging.changes == [] and caplog.records == []
+    assert hanging.rig.fallback.calls == 0
+    await hanging.cancelled(0.5)
+    await hanging.cancelled(0.5)
+    assert hanging.ctl.mode is N  # they left no count behind, either
+
+
+async def test_an_operation_cancelled_soon_keeps_the_failure_count(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch)
+    for after_s in (0.5, 0.5, 0.1):
+        await hanging.cancelled(after_s)
+    assert hanging.ctl.mode is N
+    await hanging.cancelled(0.5)
+    assert hanging.ctl.mode is D
+
+
+async def test_a_success_resets_the_count_of_a_primary_that_hangs(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch)
+    for _ in range(2):
+        await hanging.cancelled(0.5)
+        await hanging.cancelled(0.5)
+        await hanging.ctl.incr("k", None)
+    assert hanging.changes == []
+
+
+async def test_errors_and_hanging_operations_count_together(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch)
+    await hanging.cancelled(0.5)
+    hanging.rig.primary_down()
+    await hanging.ctl.incr("k", None)
+    assert hanging.ctl.mode is N
+    await hanging.cancelled(0.5)
+    assert hanging.changes == [(N, D, "3 consecutive redis failures")]
+
+
+async def test_an_operation_cancelled_in_degraded_counts_nothing(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Neither one of the fallback nor one that waited for the primary since before."""
+    hanging = HangingRig(fake_clock, monkeypatch)
+    monkeypatch.setattr(hanging.rig.fallback, "get", hang)
+    before = await hanging.started()
+    await hanging.rig.degrade()
+    caplog.clear()
+    await hanging.cancelled(10.0)
+    assert caplog.records == []
+    await hanging.cancelled(10.0, before)
+    assert hanging.changes == [(N, D, "3 consecutive redis failures")]
+    hanging.rig.primary.error = None
+    await hanging.ctl.probe()
+    await hanging.cancelled(0.5)
+    await hanging.cancelled(0.5)
+    assert hanging.ctl.mode is N  # so only these two count
+
+
+async def test_the_log_of_a_primary_that_hangs_names_no_key(
+    fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    hanging = HangingRig(fake_clock, monkeypatch)
+    with caplog.at_level(logging.WARNING, logger="asspng.state.controller"):
+        await hanging.cancelled(0.5)
+    assert [r.getMessage() for r in caplog.records] == [
+        "redis state operation failed (CancelledError)"]
+
+
+async def test_messages_do_not_wait_for_a_primary_that_hangs_for_ever(
+    fake_clock: FakeClock, etc_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ruling F10, on the real clocks. The check gives up before ``redis.op_timeout_ms`` ends
+    the operation, so the primary never reports a failure itself."""
+    monkeypatch.setattr(statewait, "STATE_WAIT_S", 0.6)
+    rig = make(fake_clock)
+    monkeypatch.setattr(rig.primary, "get", hang)
+    await rig.fallback.incr("k", None)
+    for _ in range(3):
+        assert rig.ctl.mode is N
+        assert await ask_state(Env(etc_dir).ctx, "trust", rig.ctl.get("k")) is None
+    assert rig.changes == [(N, D, "3 consecutive redis failures")]
+    started = time.monotonic()
+    assert await ask_state(Env(etc_dir).ctx, "trust", rig.ctl.get("k")) == "1"
+    assert time.monotonic() - started < scaled(0.3)
 
 
 async def test_probe_recovers_and_clears(fake_clock: FakeClock) -> None:

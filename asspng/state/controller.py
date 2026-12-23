@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Degraded-mode controller: hot state on Redis with an in-memory fallback (spec 6.2)."""
 
+import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from enum import Enum
 from functools import partial
@@ -15,6 +17,10 @@ log = logging.getLogger(__name__)
 _T = TypeVar("_T")
 ModeCallback = Callable[["StateMode", "StateMode", str], None]
 _TEMPFAIL_MESSAGE = "state unavailable (TEMPFAIL)"
+# An operation cancelled after this many seconds says that the store hangs (ruling F10). The
+# callers give up after a second (``ask_state``, most check timeouts), which is as long as
+# ``redis.op_timeout_ms`` and starts earlier, so the store does not get to report a timeout.
+_HANGING_S = 0.5
 
 
 class StateMode(Enum):
@@ -32,6 +38,9 @@ class StateController(StateStore):
       operation is answered by ``fallback`` instead. The ``failures_to_degrade``-th
       consecutive failure, or a failure ``unreachable_s`` or more after the first one, switches
       to DEGRADED (TEMPFAIL when ``strict``). A ``primary`` success resets the failure count.
+      An operation cancelled after ``_HANGING_S`` or more on ``primary`` is a failure, too, but
+      ``fallback`` is not asked: nobody waits for the answer. One cancelled sooner says nothing
+      about ``primary`` and changes nothing.
     - DEGRADED: operations run on ``fallback`` only. Any exception from it switches to TEMPFAIL.
     - TEMPFAIL: operations raise ``StateError`` without touching either store.
 
@@ -42,7 +51,8 @@ class StateController(StateStore):
     ``probe()``, called periodically, returns to NORMAL once ``primary`` answers a ping and
     discards the memory state. ``on_change(old, new, reason)`` is called once per transition,
     and so is every callback registered with ``watch()``.
-    Cancellation (``asyncio.CancelledError``) is not a failure.
+    Cancellation (``asyncio.CancelledError``) always reaches the caller, in every mode.
+    ``clock`` may be the wall clock; ``monotonic`` measures how long an operation ran.
     """
 
     def __init__(
@@ -55,6 +65,7 @@ class StateController(StateStore):
         strict: bool = False,
         clock: Callable[[], float],
         on_change: Callable[[StateMode, StateMode, str], None],
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._primary = primary
         self._fallback = fallback
@@ -63,6 +74,7 @@ class StateController(StateStore):
         self._mode_on_failure = StateMode.TEMPFAIL if strict else StateMode.DEGRADED
         self._clock = clock
         self._on_change = on_change
+        self._monotonic = monotonic
         self._watchers: set[ModeCallback] = set()
         self._mode = StateMode.NORMAL
         self._consecutive_failures = 0
@@ -114,7 +126,7 @@ class StateController(StateStore):
         self._consecutive_failures = 0
         self._first_failure_at = None
 
-    def _primary_failed(self, exc: Exception) -> None:
+    def _primary_failed(self, exc: BaseException) -> None:
         # Type names only: the messages of state errors may carry keys.
         cause = exc.__cause__
         log.warning("redis state operation failed (%s%s)", type(exc).__name__,
@@ -144,10 +156,15 @@ class StateController(StateStore):
 
     async def _dispatch(self, op: Callable[[StateStore], Awaitable[_T]]) -> _T:
         if self._mode is StateMode.NORMAL:
+            started = self._monotonic()
             try:
                 result = await op(self._primary)
             except StateTypeError:
                 raise  # the store answered: no failure, counters untouched
+            except asyncio.CancelledError as exc:
+                if self._monotonic() - started >= _HANGING_S:
+                    self._primary_failed(exc)
+                raise
             except Exception as exc:
                 self._primary_failed(exc)
             else:

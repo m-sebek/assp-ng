@@ -94,7 +94,8 @@ negligible at ASSP-NG's data size (megabytes). Recommended setup:
   `/etc/sysctl.d/90-redis.conf` containing `vm.overcommit_memory = 1`, then run
   `sysctl --system` and `systemctl restart redis-server`.
 
-If Redis is down, ASSP-NG keeps working in a degraded mode with in-memory state.
+If Redis is down or no longer answers, ASSP-NG keeps working in a degraded mode with in-memory
+state.
 
 A Redis on another host must use TLS and a password, so `redis.url` must then look like
 `rediss://:PASSWORD@redis.example.com:6380/0`; the configuration is refused otherwise. A
