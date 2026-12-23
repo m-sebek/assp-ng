@@ -1037,7 +1037,7 @@ $ systemctl reload assp-ng-proxy
 ```
 
 Without a key mail flows as before, but bounces are not judged. `assp-ng token rotate` replaces the
-key and reloads the service. The old key stays in the file for at least 15 days, so mail that is
+key and reloads the service. The old key stays in the file for at least 30 days, so mail that is
 under way keeps its proof. The command refuses to work while the clock is behind the date of the
 newest key.
 
@@ -1051,7 +1051,9 @@ others, with the same owner and mode (`root:assp-ng`, 0640), then reload them. T
 
 1. run `assp-ng token rotate --no-reload` on one proxy;
 2. copy `/etc/assp-ng/token-keys` to all others;
-3. run `systemctl reload assp-ng-proxy` on every proxy, also on the first.
+3. run `systemctl reload assp-ng-proxy` on every proxy, also on the first, at most 15 days after
+   step 1. Until the reload the old key goes on signing, and it must stay in the file until its last
+   signature has expired.
 
 To recognise replies and vacation notices they also need a common Redis.
 

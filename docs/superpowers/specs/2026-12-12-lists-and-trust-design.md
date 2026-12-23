@@ -451,10 +451,11 @@ an authenticated or trusted client the token is removed as well.
 
 The keys are in `/etc/assp-ng/token-keys` (0640, root:assp-ng), created by `assp-ng config init`, or
 by `assp-ng token init` on hosts that were installed earlier (2026-12-22; the installer runs it).
-`assp-ng token rotate` adds a new key and keeps old ones for at least 15 days, the validity of a
-token and a day of margin. It is refused while the clock is behind the date of the newest key.
-Instances that share mail need the same file: `token rotate --no-reload` leaves the running proxy
-alone until the file is on all of them, then all are reloaded (all 2026-12-22). Without a usable key
+`assp-ng token rotate` adds a new key and keeps the old one for at least 30 days (2026-12-23; first
+15). It is refused while the clock is behind the date of the newest key. Instances that share mail
+need the same file: `token rotate --no-reload` leaves the running proxy alone until the file is on
+all of them, then all are reloaded (all 2026-12-22). Until then the old key goes on signing. With 30
+days no valid token loses its key when the reload comes at most 15 days late. Without a usable key
 no token is added and the check below is neutral as a whole, also for references (2026-12-23), with a
 warning at start.
 
@@ -626,7 +627,7 @@ This holds for every check with such hits.
   also accepted on a stored `Message-ID`, and so are returned headers that contain one (2026-12-23).
 - The token of a foreign ASSP-NG stays in incoming mail (2026-12-22), and bounces to SRS addresses
   are not judged (2026-12-23).
-- Old keys stay for at least 15 days, not 14 (2026-12-22).
+- Old keys stay for at least 30 days, not 14 (2026-12-23).
 
 ---
 

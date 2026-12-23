@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 
 from asspng.config import editor
-from asspng.replies.keyfile import (KEEP_S, KEY_FILE, first_enabled, load_token_keys,
-                                    render_token_keys, rotated)
-from asspng.replies.tokens import TokenKey, TokenKeys, Tokens
+from asspng.replies.keyfile import (KEEP_S, KEY_FILE, RELOAD_DAYS, first_enabled,
+                                    load_token_keys, render_token_keys, rotated)
+from asspng.replies.tokens import TokenKey, TokenKeys, Tokens, day_of
 
 DAY = 86400
 T0 = 1_797_933_600  # 2026-12-22T10:00:00Z
@@ -101,10 +101,33 @@ def test_missing_and_unreadable_files(tmp_path: Path) -> None:
 
 def test_rotation_keeps_keys_while_their_tokens_live() -> None:
     keys = TokenKeys((key("0000000b", T0 + 10 * DAY), key("0000000a", T0)))
-    later = rotated(keys, T0 + 24 * DAY)
-    assert later.keys[1:] == keys.keys and later.keys[0].created == T0 + 24 * DAY
-    later = rotated(keys, T0 + 26 * DAY)
-    assert later.keys[1:] == keys.keys[:1]  # its successor is 16 days old
+    later = rotated(keys, T0 + 39 * DAY)
+    assert later.keys[1:] == keys.keys and later.keys[0].created == T0 + 39 * DAY
+    later = rotated(keys, T0 + 41 * DAY)
+    assert later.keys[1:] == keys.keys[:1]  # its successor is 31 days old
+
+
+def test_a_late_reload_costs_no_token() -> None:
+    """After ``token rotate --no-reload`` the old key signs until the reload."""
+    old = TokenKeys((key("0000000a", T0 - 100 * DAY),))
+    new = rotated(old, T0)
+    token = old.sign("jano@example.sk", day_of(T0 + 3 * DAY))  # just before the reload
+    again = T0 + 15 * DAY + 2 * 3600
+    assert rotated(new, again).proves(token, "jano@example.sk", day_of(again))
+
+
+@pytest.mark.parametrize("rotated_at", [T0, T0 - 10 * 3600, T0 + 14 * 3600 - 1],
+                         ids=["10:00", "00:00", "23:59:59"])
+def test_a_key_is_dropped_only_when_its_tokens_have_expired(rotated_at: int) -> None:
+    """Also those of the last day on which the reload may come."""
+    old = TokenKeys((key("0000000a", T0 - 100 * DAY),))
+    new = rotated(old, rotated_at)
+    signed = day_of(rotated_at) + RELOAD_DAYS
+    token = old.sign("jano@example.sk", signed)
+    dropped = rotated_at + KEEP_S + 1
+    assert rotated(new, dropped - 1).keys[1:] == new.keys
+    assert rotated(new, dropped).keys[1:] == new.keys[:1]
+    assert not old.proves(token, "jano@example.sk", day_of(dropped))
 
 
 def test_a_successor_exactly_at_the_limit_keeps_the_key() -> None:

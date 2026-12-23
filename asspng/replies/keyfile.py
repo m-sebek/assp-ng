@@ -20,7 +20,12 @@ from asspng.replies.tokens import VALID_DAYS, TokenKey, TokenKeys, Tokens
 _log = logging.getLogger(__name__)
 
 KEY_FILE = "token-keys"
-KEEP_S = (VALID_DAYS + 1) * 86400  # the validity of a token and one day of margin
+# How long an old key stays after the key that follows it was made (ruling F22). It signs until
+# the reload, which ``token rotate --no-reload`` leaves to the administrator. When that comes at
+# most RELOAD_DAYS later, all its tokens have expired before it is dropped.
+KEEP_DAYS = 30
+RELOAD_DAYS = KEEP_DAYS - VALID_DAYS - 1  # a token is valid until the end of its last day
+KEEP_S = KEEP_DAYS * 86400
 
 _ID_BYTES = 4
 _SECRET_BYTES = 32
@@ -89,7 +94,8 @@ def render_token_keys(keys: TokenKeys) -> str:
 
 def rotated(keys: TokenKeys, now: int) -> TokenKeys:
     """A new key first, then the old ones without those whose successor is older than
-    KEEP_S: no token that such a key signed is still valid.
+    KEEP_S: no token that such a key signed is still valid, if the proxy was reloaded within
+    RELOAD_DAYS of the rotation.
 
     ``now`` must not be before the date of the newest key: the new key would get that date
     instead of its own, and a later rotation could drop its predecessor too early.

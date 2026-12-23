@@ -125,8 +125,8 @@ def test_rotate_without_a_reload(etc_dir: Path, run: Callable[..., int], fakes: 
     added = load_token_keys(path).keys[0].id
     assert capsys.readouterr().out.splitlines() == [
         f"added key {added}, dropped 0 old keys",
-        f"Copy {path} to every other proxy that shares this mail, then reload all of them, "
-        "this one too: systemctl reload assp-ng-proxy"]
+        f"Copy {path} to every other proxy that shares this mail, then reload all of them within "
+        "15 days, this one too: systemctl reload assp-ng-proxy"]
     assert [audit["action"] for audit in fakes.audits] == ["token.rotate"]
 
 
@@ -147,6 +147,12 @@ def test_rotate_refuses_a_clock_behind_the_newest_key(
     monkeypatch.setattr("time.time", lambda: float(created))
     assert run("token", "rotate") == 0
     assert len(load_token_keys(path).keys) == 2
+
+
+def test_the_help_says_how_long_the_old_key_stays(capsys: pytest.CaptureFixture[str]) -> None:
+    for words, text in ((("--help",), "30 days"), (("rotate", "--help"), "within 15 days")):
+        assert main(["token", *words]) == 0
+        assert text in " ".join(capsys.readouterr().out.split())
 
 
 @pytest.mark.parametrize("command", ["init", "rotate"])
