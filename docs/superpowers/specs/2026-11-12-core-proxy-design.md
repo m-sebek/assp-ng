@@ -574,8 +574,9 @@ TEMPFAIL --(Redis healthy again)--> NORMAL
 ### 6.3 Redis persistence (recommendation for docs)
 
 Redis keeps serving requests while it persists data. RDB snapshots are written by a forked child
-process, and the fork pause is negligible at ASSP-NG's data size (megabytes). AOF `everysec`
-fsyncs in the background. The documentation will recommend keeping Debian's default RDB setup,
+process, and the fork pause is short: about 20 ms with 1 GB, the size at 50 000 outbound messages a
+day (corrected 2026-12-23; without the memory of sent messages the data is megabytes). AOF
+`everysec` fsyncs in the background. The documentation will recommend keeping Debian's default RDB setup,
 optionally enabling AOF `everysec`, and setting `vm.overcommit_memory = 1` so that the fork
 cannot fail.
 

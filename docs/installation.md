@@ -155,8 +155,9 @@ mail server does that by itself. A mail program shows its user an error instead.
 meet it, too: somebody writes to a colleague in the domain with its own setting and, in the same
 message, to somebody outside. Outside addresses have the settings of `default.toml`.
 
-Only the settings of greylisting, of spam traps and of the automatic whitelist (`checks.greylist.*`,
-`checks.spamtrap.*`, `whitelist.auto*`) may differ without this effect.
+These settings may differ without this effect: greylisting (`checks.greylist.*`), spam traps
+(`checks.spamtrap.*`), the automatic whitelist (`whitelist.auto*`) and the limits of your own users
+(`checks.user_rate.*`, `limits.user.*`).
 
 ### A local resolver, and `assp-ng dnsbl test`
 
