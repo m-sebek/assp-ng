@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import email.charset
+import email.header
 import email.parser
 import encodings
 import encodings.aliases
@@ -432,7 +434,8 @@ _PARSED_TYPES = [ctype for ctype in _RETURNED_TYPES if ctype.startswith("message
 @pytest.mark.parametrize("ctype", _PARSED_TYPES)
 @pytest.mark.parametrize("encoding,written", [
     ("base64", "base64"), ("base64", " (c) BASE64 "),
-    ("quoted-printable", "quoted-printable"), ("quoted-printable", "Quoted-Printable (c)")])
+    ("quoted-printable", "quoted-printable"), ("quoted-printable", "Quoted-Printable (c)"),
+    ("quoted-printable", "quoted-printable\r\n (c)"), ("base64", "\r\n\tbase64\r\n (c)")])
 def test_encoded_returned_messages_are_decoded(ctype: str, encoding: str,
                                                written: str) -> None:
     content = _ENCODERS[encoding](_LONG_HEADERS + b"\r\nsecret body\r\n")
@@ -455,6 +458,16 @@ def test_a_returned_multipart_message_in_quoted_printable() -> None:
 @pytest.mark.parametrize("content", [b"!!! not base64 !!!", b"U3ViamVjdDogeA", b""])
 def test_an_undecodable_returned_message_gives_nothing(content: bytes) -> None:
     assert parse(report("message/global", content, "base64")).returned == ()
+
+
+def test_a_returned_message_is_read_wherever_the_read_limit_cuts_it() -> None:
+    raw = report("message/global", base64.b64encode(_HEADERS + b"X-Long: " + b"a" * 300), "base64")
+    end = raw.index(b"\r\n--B--")
+    for limit in range(end - 40, end + 1):
+        block, = parse(raw, raw_limit=limit).returned
+        assert "Message-ID: <1@x>" in block.split("\n")
+    broken = report("message/global", b"!!! not base64 !!!" * 9, "base64")
+    assert parse(broken, raw_limit=len(broken) - 30).returned == ()
 
 
 @pytest.mark.parametrize("encoding", list(_ENCODERS))
@@ -644,3 +657,79 @@ def test_the_text_is_kept_when_not_even_the_header_parses(
     message = parse(b"Subject: hi\r\n\r\n" + _MARKER.encode())
     assert message.body_text == _MARKER and message.header_text == "Subject: hi"
     assert parse(b"Subject: hi").body_text == ""
+
+
+# --- Python keeps every unknown charset name for good (encodings._cache) ------------------
+
+def spellings(name: str) -> set[str]:
+    written = {name, name.replace("_", "-"), name.replace("_", " "), name.replace("_", "."),
+               name.replace("_", "--"), f" {name} "}
+    return written | {spelling.upper() for spelling in written} | {name.title()}
+
+
+def test_unknown_charset_names_are_not_kept() -> None:
+    names = [f"x-none-{number}" for number in range(12)]
+    words = " ".join(f"=?{name}?q?a?=" for name in names)
+    parts = "".join(f"--B\r\nContent-Type: text/plain; charset={name}\r\n\r\na\r\n"
+                    f"--B\r\nContent-Type: text/plain; charset*={name}''b\r\n\r\na\r\n"
+                    f"--B\r\nContent-Type: multipart/mixed; boundary*={name}''C\r\n\r\n--C--\r\n"
+                    for name in names)
+    message = parse((f"Subject: {words}\r\nFrom: {words}\r\nX-A: {words}\r\n"
+                     f"Content-Type: multipart/mixed; boundary*={names[0]}''B\r\n\r\n"
+                     f"{parts}--B--\r\n").encode())
+    parse(f"Subject: =?utf-8?q?a?= {words}\r\n\r\n".encode())
+    parse(report(f"text/rfc822-headers; charset={names[1]}", b"Subject: a\r\n"))
+    assert message.subject == words and message.charsets[::2] == tuple(names)
+    kept = [name for name in encodings._cache if "none" in name]  # type: ignore[attr-defined]
+    assert kept == []
+
+
+def test_every_spelling_of_every_charset_is_decoded_as_python_does() -> None:
+    sample = "Hello, Žltý kôň, Привет, 日本語"
+    wrong = []
+    for name in _CODEC_NAMES:
+        try:
+            data = sample.encode(name, "ignore")
+        except (LookupError, ValueError):  # no text codec, or none for mail (idna)
+            continue
+        for charset in spellings(name):
+            try:
+                expected = data.decode(charset, "replace")
+            except LookupError:  # Python knows the name without the dots only
+                expected = data.decode("utf-8", "replace")
+            if name == "punycode":
+                expected = data.decode("utf-8", "replace")
+            raw = f'Content-Type: text/plain; charset="{charset}"\r\n\r\n'.encode() + data
+            if parse(raw).body_text != expected:
+                wrong.append(charset)
+    assert wrong == []
+
+
+def python_reads(value: str) -> str:
+    try:
+        return str(email.header.make_header(email.header.decode_header(value)))
+    except (LookupError, ValueError):
+        return value
+
+
+@pytest.mark.filterwarnings("ignore:invalid escape sequence:DeprecationWarning")
+def test_encoded_words_are_decoded_as_python_does() -> None:
+    """The email package has names of its own, too: latin-10, unknown-8bit, and none at all."""
+    names = {*_CODEC_NAMES, *email.charset.ALIASES, *email.charset.CHARSETS, "unknown-8bit",
+             "", "x-unk"}
+    wrong = []
+    for charset in sorted({charset for name in names for charset in spellings(name)}):
+        for data in (b"Hello", b"\xe1\xc8", "日本".encode("iso-2022-jp")):
+            value = f"a =?{charset}?b?{base64.b64encode(data).decode()}?= b"
+            expected = value if charset.strip().lower() == "punycode" else python_reads(value)
+            if parse(f"Subject: {value}\r\n\r\n".encode()).subject != expected:
+                wrong.append((charset, data))
+    assert wrong == []
+
+
+@pytest.mark.parametrize("value", [
+    "=?x-unk?q?one?= =?utf-8?q?two?=", "=?utf-8?q?one?= =?x-unk?q?two?=",
+    "=?utf-8?q?one?= =?base64?q?two?=", "=?utf-8?q?one?= =?ž?q?two?="])
+def test_an_unknown_charset_keeps_all_words_as_written(value: str) -> None:
+    raw = value.replace("ž", "z\N{COMBINING CARON}").encode()
+    assert parse(b"Subject: " + raw + b"\r\n\r\n").subject == raw.decode()

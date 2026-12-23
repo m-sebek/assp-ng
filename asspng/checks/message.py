@@ -10,13 +10,17 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
+import email.charset
 import email.header
 import email.parser
 import email.policy
 import asyncio
 import email.utils
+import encodings
+import encodings.aliases
+import pkgutil
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from email.message import Message
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -87,21 +91,45 @@ def _readable(text: str) -> str:
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-def _safe_charset(charset: str) -> str:
-    """The charset name mail is decoded with: ``charset``, or a name no codec has in place of
-    punycode (ruling F11: it is quadratic, the sender chooses it and no mail uses it)."""
+# The names Python looks its codecs up with. Some of them have no text codec.
+_CODEC_NAMES = frozenset({*encodings.aliases.aliases, *encodings.aliases.aliases.values(),
+                          *(module.name for module in pkgutil.iter_modules(encodings.__path__))})
+_NAME_GAPS = re.compile(r"[^A-Za-z0-9.]+")
+_UNDECODED = "unknown-8bit"  # the email package's own name for bytes of an unknown charset
+
+
+def _has_codec(charset: str) -> bool:
+    """Whether mail is decoded with ``charset``: whether it names a text codec of Python, in
+    any spelling. Not punycode (ruling F11: it is quadratic, the sender chooses it and no mail
+    uses it).
+
+    Python is never asked for a name it does not know: it would keep the name for good
+    (``encodings._cache``), and a message can hold thousands."""
+    if not charset.isascii() or "\0" in charset:
+        return False
+    name = _NAME_GAPS.sub("_", charset).strip("_").lower()  # as Python normalises it
+    if name not in _CODEC_NAMES and name.replace(".", "_") not in encodings.aliases.aliases:
+        return False
     try:
-        codec = codecs.lookup(charset).name
-    except Exception:  # no codec, or no name at all: decoding with it fails as it did
-        return charset
-    return "x-unknown" if codec == "punycode" else charset
+        codec = codecs.lookup(charset)
+    except LookupError:  # a codec for Windows only, or another module of the package
+        return False
+    return codec._is_text_encoding and codec.name != "punycode"
+
+
+def _known_words(value: str) -> Iterator[tuple[Any, str | None]]:
+    """The RFC 2047 words of ``value``, up to the first one with an unknown charset: there it
+    raises."""
+    for word, charset in email.header.decode_header(value):
+        codec = email.charset.Charset(charset).input_codec if charset else None
+        if codec and codec != _UNDECODED and not _has_codec(codec):
+            raise LookupError("unknown charset")
+        yield word, charset
 
 
 def _decode_words(value: str) -> str:
     """``value`` with its RFC 2047 encoded words decoded; raises for what does not decode."""
-    words = [(word, _safe_charset(charset) if charset else charset)
-             for word, charset in email.header.decode_header(value)]
-    return str(email.header.make_header(words))
+    return str(email.header.make_header(_known_words(value)))
 
 
 # One parameter of a field, split off as Python's parser does it: at a ";" outside quotes
@@ -128,12 +156,13 @@ class _Mail(Message):
             value = field.get_param(param, failobj, header, unquote)
         if not isinstance(value, tuple) or value[0] is None:
             return value
-        value = (_safe_charset(value[0]), value[1], value[2])
-        try:
-            email.utils.collapse_rfc2231_value(value)  # as Python will do it
-        except Exception:  # a codec that cannot replace (idna, undefined), or no name at all
-            return value[2]  # what Python makes of an unknown charset
-        return value
+        if _has_codec(value[0]):
+            try:
+                email.utils.collapse_rfc2231_value(value)  # as Python will do it
+                return value
+            except Exception:  # a codec that cannot replace what it does not know (idna)
+                pass
+        return value[2]  # what Python makes of an unknown charset
 
 
 def _decode_subject(value: str) -> str:
@@ -164,7 +193,7 @@ def _decode_part(part: Message) -> str:
     except (LookupError, ValueError):
         charset = "utf-8"
     try:
-        return payload.decode(_safe_charset(charset), "replace")
+        return payload.decode(charset if _has_codec(charset) else "utf-8", "replace")
     except (LookupError, ValueError):
         return payload.decode("utf-8", "replace")
 
@@ -172,7 +201,7 @@ def _decode_part(part: Message) -> str:
 def _encoding(part: Message) -> str:
     """The Content-Transfer-Encoding of ``part`` if Python's parser must not read through it,
     else ""."""
-    value = bare_value(str(part.get("Content-Transfer-Encoding", "")))
+    value = bare_value(_unfold(str(part.get("Content-Transfer-Encoding", ""))))
     return value if value in _ENCODINGS else ""
 
 
@@ -196,9 +225,9 @@ def _header_message(data: bytes) -> Message:
     return parser.parsestr(text, headersonly=True)
 
 
-def _decoded_message(part: Message, encoding: str) -> Message | None:
+def _decoded_message(part: Message, encoding: str, cut: bool) -> Message | None:
     """The header of an encoded ``message/*`` part (of a ``_Sealed`` tree); None when it does
-    not decode."""
+    not decode. ``cut``: the message was not read to its end, so the part may lack its own."""
     written = part.__dict__.get("_payload")  # get_payload() would decode with its charset
     if not isinstance(written, str):
         return None
@@ -206,7 +235,7 @@ def _decoded_message(part: Message, encoding: str) -> Message | None:
     if encoding == "quoted-printable":
         return _header_message(binascii.a2b_qp(data))
     data = b"".join(data.split())
-    if len(written) > _ENCODED_BYTES:
+    if cut or len(written) > _ENCODED_BYTES:
         data = data[:len(data) // 4 * 4]  # whole groups of what was cut
     try:
         return _header_message(base64.b64decode(data, validate=True))
@@ -214,11 +243,11 @@ def _decoded_message(part: Message, encoding: str) -> Message | None:
         return None
 
 
-def _message_of(part: Message, content_type: str) -> Message | None:
+def _message_of(part: Message, cut: bool) -> Message | None:
     """The message inside a ``message/*`` part, decoded if the part is encoded."""
     encoding = _encoding(part)
     if encoding:
-        return _decoded_message(part, encoding)
+        return _decoded_message(part, encoding, cut)
     if part.is_multipart():  # as Python parsed it
         payload = part.get_payload()
         if isinstance(payload, list) and payload and isinstance(payload[0], Message):
@@ -247,17 +276,18 @@ class _Returns:
     messages and the ``Original-Message-ID`` values of disposition notifications. Text from a
     stranger: it may have surrogates."""
 
-    def __init__(self) -> None:
+    def __init__(self, cut: bool) -> None:
+        self._cut = cut  # the end of the message was not read
         self.blocks: list[str] = []
         self.original_ids: list[str] = []
 
     def add(self, part: Message) -> None:
         content_type = Message.get_content_type(part)  # the declared one, also when sealed
         if content_type in _NOTIFICATIONS and len(self.original_ids) < ORIGINAL_IDS:
-            self._add_original_ids(_message_of(part, content_type))
+            self._add_original_ids(_message_of(part, self._cut))
         elif len(self.blocks) < RETURNED_BLOCKS:
             if content_type in _MESSAGE_RETURNS:
-                inner = _message_of(part, content_type)
+                inner = _message_of(part, self._cut)
             elif content_type == "text/rfc822-headers":
                 data = part.get_payload(decode=True)
                 inner = _header_message(data) if isinstance(data, bytes) else None
@@ -276,11 +306,11 @@ class _Returns:
                     self.original_ids.append(value)
 
 
-def _returns(msg: Message, sealed: Callable[[], Message]) -> _Returns:
+def _returns(msg: Message, sealed: Callable[[], Message], cut: bool) -> _Returns:
     """Collect from every part of ``msg``. The walk is depth-first: a returned message comes
     before what is nested in it, so the limits keep the outer ones. ``sealed`` parses the
     message again as a ``_Sealed`` tree, which an encoded ``message/*`` part needs."""
-    found = _Returns()
+    found = _Returns(cut)
     try:
         if any(part.get_content_maintype() == "message" and _encoding(part)
                for part in msg.walk()):
@@ -368,7 +398,7 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
     body_text, charsets = _walk(msg, max_body_bytes)
     found = _returns(msg, lambda: email.parser.BytesParser(
-        _class=_Sealed, policy=email.policy.compat32).parsebytes(data))
+        _class=_Sealed, policy=email.policy.compat32).parsebytes(data), len(raw) >= raw_limit)
     # the From: fields as the author reader finds them (obs-from and UTF-8 included: Python's
     # parser drops "From :" lines), not as the email package does
     authors_values = _from_values(header_bytes)
