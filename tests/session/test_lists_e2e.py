@@ -62,8 +62,7 @@ def key() -> tuple[bytes, str]:
     return private, txt.decode("ascii")
 
 
-@pytest.fixture(autouse=True)
-def installation(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+def install(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     """The shipped regex files, as ``assp-ng config init`` writes them, and the domains of these
     tests. pyspf has its own way to the same records."""
     shutil.copytree(Path(asspng.__file__).parent / "data" / "regex", env.etc / "regex")
@@ -83,6 +82,11 @@ def installation(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
     env.system["dnsbl.zones"] = ["half.dnsbl.example=>0.5"]  # one listing is a partial one
     env.ptr = "mail.hosting.example"
     monkeypatch.setattr(spf, "DNSLookup", env.dns.spf_lookup)
+
+
+@pytest.fixture(autouse=True)
+def installation(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    install(env, monkeypatch)
 
 
 @pytest.fixture
@@ -155,20 +159,20 @@ async def transaction(c: SmtpDialog, sender: str, message: bytes,
 
 
 async def receive(env: Env, ip: str, sender: str, message: bytes,
-                  rcpts: Sequence[str] = (JANO,)) -> tuple[Answer, str]:
-    """One message from a client with the address ``ip``: the answer and the maillog line."""
+                  rcpts: Sequence[str] = (JANO,), helo: str = "") -> tuple[Answer, str]:
+    """One message from a client with the address ``ip``: the answer and the maillog line. The
+    client says ``helo``, or else a name in the domain of the sender."""
     seen = len(env.maillog())
     async with serve_as(env, ip, "inbound") as (host, port), smtp_dialog(host, port) as c:
         await c.expect_banner()
-        assert (await c.send(f"EHLO mail.{sender.rpartition('@')[2]}")).code == 250
+        assert (await c.send(f"EHLO {helo or 'mail.' + sender.rpartition('@')[2]}")).code == 250
         answer = await transaction(c, sender, message, rcpts)
         assert (await c.send("QUIT")).code == 221
     await wait_until(lambda: len(env.maillog()) > seen)
     return answer, env.maillog()[seen]
 
 
-@pytest.fixture
-def submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Submissions:
+def open_submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Submissions:
     """A second listener for users. ``await submissions(login, rcpts)`` sends one message as a
     user with a password; ``sender`` is the envelope sender when it is not the login."""
     monkeypatch.setattr(FakeMta, "_credentials_ok",
@@ -187,6 +191,11 @@ def submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Submissions:
                                      message or mail(sender or login, rcpts[0]), rcpts)
 
     return send
+
+
+@pytest.fixture
+def submissions(env: Env, monkeypatch: pytest.MonkeyPatch) -> Submissions:
+    return open_submissions(env, monkeypatch)
 
 
 # --- a partner with a bad server ---------------------------------------------------------------

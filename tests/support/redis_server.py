@@ -42,10 +42,12 @@ def _die_with_parent() -> Callable[[], None] | None:
 
 
 class RedisServer:
-    """A ``redis-server`` child process on a free loopback port; can be stopped and restarted."""
+    """A ``redis-server`` child process on a free loopback port; can be stopped and restarted.
+    With ``persistent`` its data outlives a restart, as on a server with ``appendonly yes``."""
 
-    def __init__(self, workdir: Path) -> None:
+    def __init__(self, workdir: Path, persistent: bool = False) -> None:
         self._dir = workdir
+        self._appendonly = "yes" if persistent else "no"
         self.port = _free_port()
         self._proc: subprocess.Popen[bytes] | None = None
 
@@ -76,7 +78,7 @@ class RedisServer:
                 self.port = _free_port()  # the previous port may have been taken meanwhile
             self._proc = subprocess.Popen(
                 [binary, "--port", str(self.port), "--bind", "127.0.0.1",
-                 "--save", "", "--appendonly", "no", "--dir", str(self._dir)],
+                 "--save", "", "--appendonly", self._appendonly, "--dir", str(self._dir)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 preexec_fn=_die_with_parent(),

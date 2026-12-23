@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import io
 import logging
 import re
 import time
@@ -12,28 +13,34 @@ from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 import pytest
-from hypothesis import example, given, settings
+from hypothesis import event, example, given, settings
 from hypothesis import strategies as st
 
 from asspng.auth.psl import PublicSuffixList
 from asspng.auth.results import DkimSignature, SpfResult
 from asspng.checks import statewait as statewait_module
 from asspng.checks import trust as trust_module
-from asspng.checks.base import TrustOutcome, wait_budget
+from asspng.checks.backscatter import BackscatterCheck
+from asspng.checks.base import CheckContext, CheckResult, Phase, TrustOutcome, wait_budget
 from asspng.checks.coverage import Level
+from asspng.checks.engine import CheckEngine, Outcome
 from asspng.checks.identity import Evidence, Identities, Status
+from asspng.checks.message import parse_message
 from asspng.checks.trust import Trust, grade, outlook
 from asspng.lists.index import ListIndex
 from asspng.lists.live import Lists
 from asspng.lists.model import ListEntry, ListName
 from asspng.net.ipnet import parse_ip
 from asspng.replies.sent import UNKNOWN, Sent, mark, remember
+from asspng.replies.tokens import GRACE_S, TOKEN_FIELD, TokenKey, TokenKeys, Tokens, day_of
 from asspng.smtp.address import Address, parse_path
+from asspng.smtp.headers import split_header
 from asspng.state.base import StateError, StateStore
 from asspng.state.memory_store import MemoryStore
-from tests.conftest import FakeClock
+from tests.conftest import MINIMAL_SYSTEM_TOML, FakeClock
 from tests.support.timing import scaled
 from tests.unit.checks.test_dnsbl import IP, DnsblEnv, Records, make
+from tests.unit.checks.test_engine import Stub
 
 PASS, NONE, FAIL = Status.PASS, Status.NONE, Status.FAIL
 NOW = 1_000_000.0
@@ -1071,3 +1078,145 @@ async def test_a_relayed_message_protects_its_origin(etc_dir: Path) -> None:
         assert await env.marked() == {}  # never the relay
         assert await env.ctx.state.keys("trust:net:*") == (
             ["trust:net:9.9.9.9/32"] if origin else [])
+
+
+# --- what a stranger writes into his message (spec 11) ----------------------------------------
+
+OURS = TokenKeys((TokenKey("k1", 0, bytes(32)),))
+THEIRS = TokenKeys((TokenKey("k1", 0, b"\1" * 32),))  # the same id with another secret
+EVAS, FORMS = "2@example.com", "3@example.com"  # what eva and a web form sent to firma.sk
+EVIL = "x@evil.sk"
+TOKENS = st.sampled_from([
+    THEIRS.sign(JANO, day_of(NOW)), OURS.sign(EVA, day_of(NOW)), OURS.sign(JANO, 1),
+    OURS.sign(JANO, day_of(NOW))[:-1], "v1.k1.11.", ""])
+
+
+def written(ids: Sequence[str]) -> st.SearchStrategy[str]:
+    """Header fields that refer to ``ids`` or carry tokens that prove nothing for jano."""
+    text = st.lists(st.sampled_from([*(f"<{found}>" for found in ids), "<", ">", "<>", "\r\n "]),
+                    max_size=6).map(" ".join)
+    return st.lists(st.one_of(
+        st.tuples(st.sampled_from(["In-Reply-To", "REFERENCES", "Message-ID",
+                                   "Original-Message-ID"]), text),
+        st.tuples(st.just(TOKEN_FIELD), TOKENS),
+        st.sampled_from([("Auto-Submitted", "auto-replied"), ("Precedence", "auto_reply")])),
+        max_size=5).map(lambda fields: "".join(f"{name}: {value}\r\n" for name, value in fields))
+
+
+def crafted(ids: Sequence[str]) -> st.SearchStrategy[tuple[str, str]]:
+    """The fields of a message and its body, which may bring back the header of another one."""
+    part = st.tuples(st.sampled_from(["text/plain", "message/rfc822-headers", "message/rfc822"]),
+                     written(ids)).map(lambda found: "--B\r\nContent-Type: {}\r\n\r\n{}\r\n".format(
+                         *found))
+    return st.tuples(written(ids), st.lists(part, max_size=3).map("".join))
+
+
+@pytest.fixture(scope="module")
+def etc(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("etc")
+    (path / "assp-ng.toml").write_text(MINIMAL_SYSTEM_TOML, encoding="utf-8")
+    (path / "default.toml").write_text("", encoding="utf-8")
+    return path
+
+
+async def received(etc: Path, sender: str, author: str, fields: str = "", body: str = "",
+                   **kwargs: Any) -> GateEnv:
+    """A message to jano, who wrote ``MESSAGE_ID`` to somebody at firma.sk. SPF passes for
+    ``EVIL``; for the partner it is what ``spf`` in ``kwargs`` says."""
+    raw = (f"From: {author}\r\n{fields}Content-Type: multipart/report; boundary=B\r\n\r\n"
+           f"{body}--B--\r\n").encode()
+    env = GateEnv(etc, header="", records={**SPF, ("evil.sk", "TXT"): ["v=spf1 +all"]}, **kwargs)
+    env.txn.header = split_header(raw)[0]
+    env.txn.mail_from = parse_path(f"<{sender}>")
+    if sender != PARTNER:
+        env.txn.auth.spf = SpfResult("pass", "evil.sk", "mailfrom" if sender else "helo")
+    env.txn.message = cast(Any, object())  # ``parsed`` only needs it to be set
+    env.txn.parsed = parse_message(io.BytesIO(raw), 65536)
+    assert env.ctx.services is not None
+    env.ctx.services = dataclasses.replace(env.ctx.services, tokens=Tokens(OURS, -GRACE_S))
+    for message_id, mailbox, domains in ((MESSAGE_ID, JANO, ["firma.sk"]),
+                                         (EVAS, EVA, ["firma.sk"]), (FORMS, JANO, [])):
+        await remember(env.ctx.state, message_id, mailbox, domains, 90)
+    return env
+
+
+Seen = tuple[list[tuple[Outcome, object]], list[tuple[str, int]], int, list[str], dict[str, str],
+             list[tuple[int, str]]]
+
+
+async def checked(env: GateEnv, *checks: Any, gate: Trust | None = None) -> Seen:
+    """The end of data: the decisions, and what the message and its network got."""
+    scored: list[tuple[int, str]] = []
+
+    async def sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
+        scored.append((score, reason))
+
+    def fail(name: str, exc: BaseException) -> None:
+        raise AssertionError(f"{name} failed") from exc
+    engine, decisions = CheckEngine(checks, sink, fail, fail, trust=gate), []
+    for phase in (Phase.HEADER, Phase.BODY):
+        decision = await engine.run_phase(phase, env.ctx)
+        decisions.append((decision.outcome, decision.reply))
+        if decision.outcome is not Outcome.CONTINUE:
+            break
+    txn = env.txn
+    return decisions, txn.reasons, txn.score, txn.marks, txn.log, scored
+
+
+@settings(deadline=None)
+@given(crafted([EVAS, FORMS, "0@x.example"]), st.sampled_from(["", PARTNER, EVIL]),
+       st.sampled_from([PARTNER, EVIL]), st.sampled_from(["pass", "fail"]),
+       st.sampled_from(["score", "block"]), st.sampled_from([0, 10, 45]))
+async def test_mail_that_answers_nothing_of_ours_is_treated_as_before(
+        etc: Path, message: tuple[str, str], sender: str, author: str, spf: str, mode: str,
+        points: int) -> None:
+    """Invariant 1 of spec 11: such a message is no candidate, and gets the replies, points and
+    marks of the time before the lists. Only ``backscatter`` adds its own."""
+    policy: dict[str, object] = {"checks.dnsbl.mode": mode, "checks.regex_black.mode": "score"}
+    others = (Stub("dnsbl", CheckResult(bool(points), reason="hit", msg_score=points, ip_score=3),
+                   phases=frozenset({Phase.HEADER})),
+              Stub("regex_black", CheckResult(True, reason="hit", msg_score=5),
+                   phases=frozenset({Phase.BODY})))
+    before = await checked(await received(etc, sender, author, *message, spf=spf, policy=policy),
+                           *others)
+    env = await received(etc, sender, author, *message, spf=spf, policy=policy)
+    assert await checked(env, *others, gate=Trust()) == before
+    assert env.txn.trust is None
+
+    env = await received(etc, sender, author, *message, spf=spf, policy=policy)
+    decisions, reasons, score, marks, log, scored = await checked(
+        env, *others, BackscatterCheck(), gate=Trust())
+    verdict = log.pop("backscatter", None)
+    event(f"backscatter: {verdict}")
+    added = [points for note, points in reasons if note.startswith("backscatter: ")]
+    assert (bool(added), bool(marks)) == (verdict in ("missing", "unknown"), verdict == "missing")
+    assert verdict != "valid" or FORMS in "".join(message)  # jano's own, but no person wrote it
+    assert ([reason for reason in reasons if not reason[0].startswith("backscatter: ")],
+            score - sum(added), log, scored) == (before[1], before[2], before[4], before[5])
+    if score < 50:
+        assert decisions == before[0]
+
+
+@settings(max_examples=300, deadline=None)
+@given(crafted([MESSAGE_ID, EVAS, FORMS, "0@x.example"]), st.sampled_from([
+    ("", PARTNER, "pass"), (EVIL, PARTNER, "pass"), (EVIL, EVIL, "pass"),
+    (PARTNER, PARTNER, "fail"), (PARTNER, PARTNER, "none"), (PARTNER, EVIL, "softfail")]),
+    st.sampled_from([(), (WHITE,), (NOPROC,)]))
+@example((REPLY, ""), (EVIL, PARTNER, "pass"), ())
+async def test_no_header_makes_a_forger_trusted(
+        etc: Path, message: tuple[str, str], who: tuple[str, str, str],
+        entries: tuple[str, ...]) -> None:
+    """Invariant 4 of spec 11, for a stranger who even knows the Message-ID that jano sent to the
+    partner: whatever he writes into his message, his level is what it is without that."""
+    sender, author, spf = who
+    levels = []
+    for fields, body in (("", ""), message):
+        env = await received(etc, sender, author, fields, body, spf=spf)
+        for text in entries:
+            env.lists.index.put(entry(text))
+        candidate = await env.gate.candidate(env.ctx)
+        found = await env.gate.settle(env.ctx) if candidate else NOTHING
+        event(f"{found.label}")
+        levels.append(found.level)
+        assert not found.protects
+    assert levels[0] is levels[1] and levels[0] < Level.WHITELIST

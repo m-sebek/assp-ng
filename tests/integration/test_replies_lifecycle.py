@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The token keys in the real ``Application`` (lists design 8.1)."""
+"""The token keys in the real ``Application``, and what the memory of sent messages costs in a
+real Redis (lists design 8.1)."""
 from __future__ import annotations
 
 import asyncio
@@ -7,14 +8,19 @@ import os
 import signal
 import stat
 import time
+from pathlib import Path
 
 import pytest
+import redis
 
 from asspng.cli.main import main
 from asspng.replies.keyfile import KEY_FILE, load_token_keys
+from asspng.replies.sent import find, remember
 from asspng.replies.tokens import Tokens, day_of
 from asspng.service.app import Application
+from asspng.state.redis_store import RedisStore
 from tests.support.e2e import LOCAL_DOMAIN, Env, deliver, wait_until
+from tests.support.redis_server import RedisServer
 
 JANO = f"jano@{LOCAL_DOMAIN}"
 WARNING = "no usable token keys (missing): outgoing mail gets no token and bounces are not judged"
@@ -124,3 +130,38 @@ async def test_a_refused_reload_keeps_the_keys_and_the_date(env: Env, broken: st
     assert await app.reload() is False
     assert tokens_of(app) is before
     assert (env.cache / "tokens.json").read_bytes() == record
+
+
+async def test_the_size_of_the_memory(tmp_path: Path) -> None:
+    """10 000 messages, each to one other domain. ``pytest -s`` prints the figure that
+    docs/performance.md has."""
+    count = 10_000
+    server = RedisServer(tmp_path)
+    server.start()
+    client = redis.Redis.from_url(server.url)
+    store = RedisStore(server.url, "asspng:", 5.0)
+
+    async def sent(number: int) -> None:
+        await remember(store, f"{number}@mail.example.com", JANO, [f"partner{number}.example"], 90)
+
+    async def used() -> int:
+        """Without the connections of the store, which take more than the messages."""
+        await store.close()
+        await wait_until(lambda: client.info("clients")["connected_clients"] == 1)
+        memory: int = client.info("memory")["used_memory"]
+        return memory
+    try:
+        await sent(0)  # the script stays in Redis and is not what is measured
+        client.flushdb()
+        before = await used()
+        for start in range(0, count, 100):
+            await asyncio.gather(*map(sent, range(start, start + 100)))
+        each = (await used() - before) / count
+        assert client.dbsize() == count
+        assert (await find(store, ["1@mail.example.com"])).to(JANO, "partner1.example")
+        print(f"{each:.0f} bytes per message, Redis {client.info('server')['redis_version']}")
+        assert 50 < each < 1000
+    finally:
+        await store.close()
+        client.close()
+        server.stop()
