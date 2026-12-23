@@ -251,9 +251,20 @@ async def test_the_grace_period(etc_dir: Path, mode: str) -> None:
 
 @MODES
 async def test_returned_headers_while_redis_is_down(etc_dir: Path, mode: str) -> None:
-    message = Incoming(etc_dir, mode=mode)
+    """An outage never refuses a bounce (ruling F16): the Message-ID may be a proof that the
+    store does not show now."""
+    for raw in (FORGED, bounce(returned(), REFERS)):
+        message = Incoming(etc_dir, raw, mode=mode)
+        message.lacks_the_rest()
+        assert await message.judged() == missing("returned headers")
+        message = Incoming(etc_dir, raw, mode=mode, since=NOW)
+        message.lacks_the_rest()
+        assert await message.judged() == in_grace("returned headers")
+    # without an id the store has no part in it
+    message = Incoming(etc_dir, bounce(returned()), mode=mode)
     message.lacks_the_rest()
     assert await message.judged() == missing("returned headers", mode)
+    assert message.asked == []
 
 
 # --- which messages ---------------------------------------------------------------------------
@@ -381,9 +392,12 @@ async def test_the_scores_are_settings(etc_dir: Path) -> None:
 
 
 async def test_mode_test_notes_only_what_block_would_reject(etc_dir: Path) -> None:
-    for raw, notes in ((FORGED, ["backscatter: returned headers without a proof"]),
-                       (bounce("", REFERS), []), (bounce(), [])):
+    for raw, answers, notes in (
+            (FORGED, True, ["backscatter: returned headers without a proof"]),
+            (FORGED, False, []), (bounce("", REFERS), True, []), (bounce(), True, [])):
         message = Incoming(etc_dir, raw, mode="test")
+        if not answers:
+            message.lacks_the_rest()
         verdict = await message.judged()
         assert (verdict.reply, verdict.points, verdict.marks) == (None, [], [])
         assert message.txn.would_reject == notes
@@ -397,7 +411,8 @@ async def test_a_store_that_fails(etc_dir: Path, error: Exception) -> None:
     async def find_hashes(keys: Sequence[str]) -> tuple[list[dict[str, str]], bool]:
         raise error
     for raw, verdict in ((bounce("", REFERS), NEUTRAL),
-                         (FORGED, missing("returned headers", "block"))):
+                         (FORGED, missing("returned headers")),
+                         (bounce(returned()), missing("returned headers", "block"))):
         message = Incoming(etc_dir, raw, mode="block")
         message.store.find_hashes = find_hashes  # type: ignore[method-assign]
         assert await message.judged() == verdict
@@ -405,7 +420,7 @@ async def test_a_store_that_fails(etc_dir: Path, error: Exception) -> None:
 
 @pytest.mark.parametrize("timeout_ms", [1000, 200])
 @pytest.mark.parametrize("raw, verdict", [
-    (bounce("", REFERS), NEUTRAL), (FORGED, missing("returned headers", "block"))],
+    (bounce("", REFERS), NEUTRAL), (FORGED, missing("returned headers"))],
     ids=["references", "returned headers"])
 async def test_a_store_that_hangs(
         etc_dir: Path, raw: bytes, verdict: Verdict, timeout_ms: int) -> None:

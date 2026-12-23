@@ -176,18 +176,23 @@ async def test_trust_does_not_cover_a_forged_bounce(start: Start) -> None:
 
 
 @pytest.mark.parametrize("timeout_ms", [1000, 300])
-async def test_a_hanging_store_never_tempfails(
+async def test_a_hanging_store_never_tempfails_or_refuses(
         start: Start, monkeypatch: pytest.MonkeyPatch, timeout_ms: int) -> None:
-    """Ruling F1. The trust gate asks the store before the check does; both share a second."""
+    """Rulings F1 and F16. The trust gate asks the store before the check does; both share a
+    second. A bounce that names no message is refused: nobody needs the store for that."""
     async def find_hashes(keys: Sequence[str]) -> None:
         await asyncio.Event().wait()
     layer = {**BLOCK, "checks.backscatter.timeout_ms": timeout_ms}
     for message, outcome in ((mail("x@firma.example", REFERS), (QUEUED, "neutral")),
-                             (FORGED, (REJECTED, "missing")),
-                             (bounce(mail(USER), REFERS), (REJECTED, "missing"))):
+                             (FORGED, (QUEUED, "missing")),
+                             (bounce(mail(USER), REFERS), (QUEUED, "missing")),
+                             (bounce(mail(USER)), (REJECTED, "missing"))):
         proxy = await start(layer=layer)
         monkeypatch.setattr(proxy.deps.state, "find_hashes", find_hashes)
         started = time.monotonic()
         reply, record = await bounced(proxy, message)
         assert (reply, record.extra["backscatter"]) == outcome
         assert time.monotonic() - started < 2.0
+        if outcome == (QUEUED, "missing"):
+            assert record.score == 20
+            assert fields(delivered(proxy), "X-ASSP-NG-Warning") == [MARK]

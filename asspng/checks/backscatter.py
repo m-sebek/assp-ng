@@ -42,7 +42,10 @@ class BackscatterCheck:
     """A message with a null sender, or an automatic reply, needs a proof for each recipient
     that he sent what it answers. Only one that brings back the header of a message, without
     a proof, can be refused: a token would be in there. References never refuse (``score_only``),
-    because the store can have gaps, and while it does not answer they say nothing."""
+    because the store can have gaps.
+
+    Trouble of the store never refuses a message: while its answer is not complete, references
+    say nothing, and returned headers that name a message only score (ruling F16)."""
 
     name = "backscatter"
     phases = frozenset({Phase.BODY})
@@ -85,7 +88,8 @@ async def _judge(ctx: CheckContext, txn: TransactionInfo, tokens: Tokens, starte
     rest = list(dropwhile(lambda mailboxes: any(map(signed, mailboxes)), recipients))
     if not rest:
         return "valid", NEUTRAL
-    ids, sent = _refers_to(header_block(txn), message), Sent()
+    ids = _refers_to(header_block(txn), message)
+    sent = Sent()  # complete: without an id there is nothing that the store could know
     if ids:
         left_s = started + wait_budget(budget_s) - time.monotonic()
         sent = await ask_state(ctx, "backscatter", find(ctx.state, ids), wait_s=left_s) or UNKNOWN
@@ -103,7 +107,7 @@ async def _judge(ctx: CheckContext, txn: TransactionInfo, tokens: Tokens, starte
     if tokens.in_grace(now):  # older messages have no token
         return "missing", _weak_hit(ctx, f"{reason} (grace period)")
     return "missing", CheckResult(True, reason=reason, reply=R_NOT_SENT, mark=MARK,
-                                  score_only=not message.returned)
+                                  score_only=not message.returned or not sent.complete)
 
 
 def _weak_hit(ctx: CheckContext, reason: str) -> CheckResult:
