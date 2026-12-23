@@ -104,16 +104,35 @@ def _decode_words(value: str) -> str:
     return str(email.header.make_header(words))
 
 
+# One parameter of a field, split off as Python's parser does it: at a ";" outside quotes
+_PARAMETER = re.compile(r'(?:[^;"\\]++|\\"?|"(?:[^"\\]++|\\"?)*+"?)*+')
+# One whose RFC 2231 section number may have more digits than int() takes (4300, or what the
+# administrator set, but never less than 640)
+_LONG_SECTION = re.compile(r"\s*\w+\*\d{640,}", re.ASCII)
+
+
 class _Mail(Message):
-    """The message class the parser uses. Python itself decodes with a charset the sender
-    names (an RFC 2231 parameter: the boundary and the charset of a part), so the parameters
-    are given out with a harmless name."""
+    """The message class the parser uses. No parameter that a sender writes makes it raise:
+    the parse would end there, and hide the body from the checks. Python itself decodes with
+    the charset of an RFC 2231 parameter (the boundary and the charset of a part), so only a
+    charset that can decode the value is given out with it."""
 
     def get_param(self, param: str, failobj: Any = None, header: str = "content-type",
                   unquote: bool = True) -> Any:
-        value = super().get_param(param, failobj, header, unquote)
-        if isinstance(value, tuple) and value[0]:
-            return (_safe_charset(value[0]), value[1], value[2])
+        try:
+            value = super().get_param(param, failobj, header, unquote)
+        except ValueError:  # an absurd section number: read the field without it
+            field = Message()
+            field[header] = ";".join(part for part in _PARAMETER.findall(str(self.get(header)))
+                                     if not _LONG_SECTION.match(part))
+            value = field.get_param(param, failobj, header, unquote)
+        if not isinstance(value, tuple) or value[0] is None:
+            return value
+        value = (_safe_charset(value[0]), value[1], value[2])
+        try:
+            email.utils.collapse_rfc2231_value(value)  # as Python will do it
+        except Exception:  # a codec that cannot replace (idna, undefined), or no name at all
+            return value[2]  # what Python makes of an unknown charset
         return value
 
 
@@ -322,7 +341,8 @@ def parser_copy(header: bytes) -> bytes:
 
 def parse_message(reader: BinaryIO, max_body_bytes: int,
                   raw_limit: int = 1 << 20) -> ParsedMessage:
-    """Parse the first ``raw_limit`` bytes read from ``reader`` (header and body start)."""
+    """Parse the first ``raw_limit`` bytes read from ``reader`` (header and body start). The
+    text of a body whose MIME structure does not parse is the body as it is written."""
     raw = reader.read(raw_limit)
     end = _HEADER_END.search(raw)
     header_bytes = raw[:end.start()] if end else raw
@@ -330,19 +350,23 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     copy = parser_copy(header_bytes)
     parser = email.parser.BytesParser(_class=_Mail, policy=email.policy.compat32)
     data = copy + raw[len(header_bytes):] if copy != header_bytes else raw
+    max_body_bytes = max(0, max_body_bytes)
+    written: str | None = None  # the body as it is written, if it does not parse
     try:
         msg = parser.parsebytes(data)
-    except Exception:  # e.g. RecursionError on absurd nesting: headers only
+    except Exception:  # e.g. RecursionError on absurd nesting: the checks still see the text
+        body = raw[end.end():] if end else b""
+        written = body[:max_body_bytes].decode("utf-8", "replace")
         try:
             msg = parser.parsebytes(copy, headersonly=True)
         except Exception:
-            return ParsedMessage((), "", (), 0, (), "", (), header_text)
+            return ParsedMessage((), "", (), 0, (), written, (), header_text)
     fields = tuple((name, _unfold(str(value))) for name, value in msg.raw_items())
     values: dict[str, list[str]] = {}
     for name, value in fields:
         values.setdefault(name.lower(), []).append(value)
     subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
-    body_text, charsets = _walk(msg, max(0, max_body_bytes))
+    body_text, charsets = _walk(msg, max_body_bytes)
     found = _returns(msg, lambda: email.parser.BytesParser(
         _class=_Sealed, policy=email.policy.compat32).parsebytes(data))
     # the From: fields as the author reader finds them (obs-from and UTF-8 included: Python's
@@ -354,7 +378,7 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
         from_addresses=from_addresses(authors_values),
         from_fields=len(authors_values),
         received=tuple(values.get("received", [])),
-        body_text=body_text,
+        body_text=body_text if written is None else written,
         charsets=charsets,
         header_text=header_text,
         returned=tuple(found.blocks),

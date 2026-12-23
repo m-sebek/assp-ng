@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import email.parser
+import encodings
+import encodings.aliases
 import ipaddress
+import pkgutil
 import quopri
 import threading
 import time
@@ -14,6 +18,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from asspng.checks import message as message_mod
 from asspng.checks.base import Unevaluated
@@ -528,3 +534,113 @@ def test_a_charset_that_is_no_name_never_raises(charset: bytes) -> None:
                     + charset + b"\r\n\r\nhello")
     assert "hello" in message.body_text
     parse(b"Content-Type: text/plain; charset*=" + charset + b"''hi\r\n\r\nhello")
+
+
+# --- no header parameter hides the body ----------------------------------------------------
+
+# Every codec name of Python, and names that are none
+_CODEC_NAMES = sorted({*encodings.aliases.aliases, *encodings.aliases.aliases.values(),
+                       *(module.name for module in pkgutil.iter_modules(encodings.__path__))})
+_NO_NAMES = ["", "x-unk", "a%00b", "utf%00-8", "%FF", "%0A", "\xe9", "..", "x" * 5000]
+_MARKER = "Cheap pills"
+_HUGE = "9" * 5000  # more digits than int() takes
+
+
+def hidden(parameters: str, part_parameters: str = "charset=us-ascii") -> bytes:
+    """A multipart whose text part holds the marker in base64: only a parsed one shows it."""
+    return (f"Content-Type: multipart/mixed; {parameters}\r\n\r\n"
+            f"--B\r\nContent-Type: text/plain; {part_parameters}\r\n"
+            "Content-Transfer-Encoding: base64\r\n\r\n"
+            f"{base64.b64encode(_MARKER.encode()).decode()}\r\n--B--\r\n").encode("latin-1")
+
+
+def reads_as_ascii(codec: str) -> bool:
+    """False for a codec that reads the ASCII "B" as something else (EBCDIC, UTF-16)."""
+    try:
+        return b"B".decode(codec, "replace") == "B"
+    except (LookupError, ValueError):
+        return True  # no charset: the value is read as it is
+
+
+@pytest.mark.parametrize("codec", ["undefined", "idna", "IDNA", "punycode", *_NO_NAMES])
+def test_no_charset_of_the_boundary_hides_the_body(codec: str) -> None:
+    assert parse(hidden(f"boundary*={codec}''B")).body_text == _MARKER
+    assert parse(hidden(f"boundary*0*={codec}'en'; boundary*1=B")).body_text == _MARKER
+
+
+def test_no_codec_of_python_hides_the_body() -> None:
+    lost = [codec for codec in _CODEC_NAMES if reads_as_ascii(codec)
+            and parse(hidden(f"boundary*={codec}''B")).body_text != _MARKER]
+    assert lost == []
+
+
+@pytest.mark.parametrize("codec", ["undefined", "idna", *_NO_NAMES])
+def test_no_charset_of_a_charset_hides_the_text(codec: str) -> None:
+    message = parse(hidden("boundary=B", f"charset*={codec}''utf-8"))
+    assert message.body_text == _MARKER and message.charsets == ("utf-8",)
+
+
+@pytest.mark.parametrize("parameters", [
+    f"boundary=B; x*{_HUGE}=1", f"x*{_HUGE}*=1; boundary=B", f"x*{_HUGE} ; boundary=B",
+    f"boundary*0=B; boundary*{_HUGE}=C", f"boundary*{_HUGE}*=utf-8''C; boundary*=utf-8''B",
+    f'x="\\";*{_HUGE}=1"; boundary="B"; x*{_HUGE}=1', f'boundary=B; x*{_HUGE}="',
+], ids=["after", "before", "bare", "last-section", "first-section", "quotes", "open-quote"])
+def test_a_huge_section_number_does_not_hide_the_body(parameters: str) -> None:
+    assert parse(hidden(parameters)).body_text == _MARKER
+
+
+def test_a_huge_section_number_does_not_change_a_quoted_boundary() -> None:
+    boundary = f"a;x*{_HUGE}=1"
+    raw = hidden(f'boundary="{boundary}"; x*{_HUGE}=1').replace(b"--B", b"--" + boundary.encode())
+    assert parse(raw).body_text == _MARKER
+
+
+def test_a_huge_section_number_does_not_hide_the_charset() -> None:
+    message = parse(b"Content-Type: text/plain; charset=windows-1250; x*" + _HUGE.encode()
+                    + b"=1\r\n\r\n" + "žltý".encode("windows-1250"))
+    assert message.body_text == "žltý" and message.charsets == ("windows-1250",)
+
+
+_junk = st.lists(st.one_of(
+    st.sampled_from([*_CODEC_NAMES, *_NO_NAMES]),
+    st.sampled_from([";", ";", "=", "=", "'", "''", "*", "*0*", "*1", "*01*", f"*{_HUGE}", '"',
+                     "\\", "%", "%41", "%00", "(", ")", "<", ">", ",", " ", "\r\n ", "\0", "\xff",
+                     "x", "boundary", "charset", "boundary*=", "charset*0*=", "B"]),
+), max_size=12).map("".join)
+
+
+@given(_junk, _junk)
+@example("boundary*=undefined''B", "charset*=idna''x")
+@example(f"boundary*{_HUGE}=B", f"charset*{_HUGE}*=B")
+def test_parameters_never_hide_the_body(junk: str, part_junk: str) -> None:
+    """The first plain boundary= and charset= win, whatever a stranger writes after them."""
+    raw = hidden(f"boundary=B; {junk}", f"charset=us-ascii; {part_junk}")
+    assert parse(raw).body_text == _MARKER
+
+
+@pytest.mark.parametrize("level", [
+    "Content-Type: message/rfc822\r\n\r\n",
+    "Content-Type: multipart/mixed; boundary=b{0}\r\n\r\n--b{0}\r\n",
+], ids=["message", "multipart"])
+def test_a_body_that_does_not_parse_is_kept_as_written(level: str) -> None:
+    """Python's parser gives up on absurd nesting (RecursionError)."""
+    text = "Lacné pilulky".encode()
+    raw = (b"Subject: hi\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\n"
+           + text + b" \xff\r\n--B\r\n"
+           + "".join(map(level.format, range(2000))).encode() + b"\r\nx")
+    message = parse(raw)
+    assert message.subject == "hi"
+    assert message.body_text.startswith("--B\r\n\r\nLacné pilulky \ufffd\r\n--B\r\n")
+    assert 9_990 < len(message.body_text) <= 10_000
+    assert parse(raw, max_body=0).body_text == ""
+
+
+def test_the_text_is_kept_when_not_even_the_header_parses(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(email.parser.BytesParser, "parsebytes", fail)
+    message = parse(b"Subject: hi\r\n\r\n" + _MARKER.encode())
+    assert message.body_text == _MARKER and message.header_text == "Subject: hi"
+    assert parse(b"Subject: hi").body_text == ""
