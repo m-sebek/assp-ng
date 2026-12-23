@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import email.header
 import email.parser
 import email.policy
@@ -18,7 +19,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from email.message import Message
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 
 from asspng.checks.automatic import bare_value
@@ -86,9 +87,39 @@ def _readable(text: str) -> str:
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
+def _safe_charset(charset: str) -> str:
+    """The charset name mail is decoded with: ``charset``, or a name no codec has in place of
+    punycode (ruling F11: it is quadratic, the sender chooses it and no mail uses it)."""
+    try:
+        codec = codecs.lookup(charset).name
+    except Exception:  # no codec, or no name at all: decoding with it fails as it did
+        return charset
+    return "x-unknown" if codec == "punycode" else charset
+
+
+def _decode_words(value: str) -> str:
+    """``value`` with its RFC 2047 encoded words decoded; raises for what does not decode."""
+    words = [(word, _safe_charset(charset) if charset else charset)
+             for word, charset in email.header.decode_header(value)]
+    return str(email.header.make_header(words))
+
+
+class _Mail(Message):
+    """The message class the parser uses. Python itself decodes with a charset the sender
+    names (an RFC 2231 parameter: the boundary and the charset of a part), so the parameters
+    are given out with a harmless name."""
+
+    def get_param(self, param: str, failobj: Any = None, header: str = "content-type",
+                  unquote: bool = True) -> Any:
+        value = super().get_param(param, failobj, header, unquote)
+        if isinstance(value, tuple) and value[0]:
+            return (_safe_charset(value[0]), value[1], value[2])
+        return value
+
+
 def _decode_subject(value: str) -> str:
     try:
-        text = str(email.header.make_header(email.header.decode_header(value)))
+        text = _decode_words(value)
     except Exception:  # unknown charset, bad padding, undecodable bytes
         text = value
     return _readable(text)
@@ -114,7 +145,7 @@ def _decode_part(part: Message) -> str:
     except (LookupError, ValueError):
         charset = "utf-8"
     try:
-        return payload.decode(charset, "replace")
+        return payload.decode(_safe_charset(charset), "replace")
     except (LookupError, ValueError):
         return payload.decode("utf-8", "replace")
 
@@ -126,7 +157,7 @@ def _encoding(part: Message) -> str:
     return value if value in _ENCODINGS else ""
 
 
-class _Sealed(Message):
+class _Sealed(_Mail):
     """A message whose encoded ``message/*`` parts the parser keeps as they are written:
     it reads a ``message/*`` part as a message without decoding it first. Such a part calls
     itself ``application/octet-stream``; ``Message.get_content_type`` still tells its type."""
@@ -142,7 +173,8 @@ def _header_message(data: bytes) -> Message:
     """The header of a decoded returned message: at most ``RETURNED_BLOCK_BYTES`` of ``data``,
     read as UTF-8 whatever charset the sender names (some codecs are quadratic)."""
     text = data[:RETURNED_BLOCK_BYTES].decode("utf-8", "surrogateescape")
-    return email.parser.Parser(policy=email.policy.compat32).parsestr(text, headersonly=True)
+    parser = email.parser.Parser(_class=_Mail, policy=email.policy.compat32)
+    return parser.parsestr(text, headersonly=True)
 
 
 def _decoded_message(part: Message, encoding: str) -> Message | None:
@@ -296,7 +328,7 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     header_bytes = raw[:end.start()] if end else raw
     header_text = _unfold(header_bytes.decode("ascii", "surrogateescape"))
     copy = parser_copy(header_bytes)
-    parser = email.parser.BytesParser(policy=email.policy.compat32)
+    parser = email.parser.BytesParser(_class=_Mail, policy=email.policy.compat32)
     data = copy + raw[len(header_bytes):] if copy != header_bytes else raw
     try:
         msg = parser.parsebytes(data)
@@ -416,7 +448,7 @@ def _decoded(value: str) -> str:
     """``value`` with its RFC 2047 encoded words decoded (as it is when it has none or they
     do not decode)."""
     try:
-        return str(email.header.make_header(email.header.decode_header(_unfold(value))))
+        return _decode_words(_unfold(value))
     except Exception:  # unknown charset, bad padding
         return value
 

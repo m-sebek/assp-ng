@@ -481,3 +481,50 @@ def test_a_punycode_header_block_is_read_in_linear_time() -> None:
     message = parse(raw, max_body=0)  # no body text: only the header block is read
     assert time.perf_counter() - started < scaled(1.0)
     assert message.returned == ()
+
+
+# --- ruling F11: mail is never decoded with the quadratic punycode codec -------------------
+
+_WORST = b"a" * 1_000_000  # no delimiter: punycode takes every letter as an extension
+_WORD = b"=?punycode?b?" + base64.b64encode(b"a" * 150_000) + b"?="
+
+
+@pytest.mark.parametrize("raw", [
+    b"Content-Type: text/plain; charset=punycode\r\n\r\n" + _WORST,
+    b"Content-Type: text/plain; charset=PunyCode\r\n\r\n" + _WORST,
+    b"Content-Type: text/plain; charset*=punycode''" + b"a" * 200_000 + b"\r\n\r\nx",
+    b"Content-Type: multipart/mixed; boundary*=punycode''" + b"a" * 200_000 + b"\r\n\r\nx",
+    b"Subject: " + _WORD + b"\r\n\r\nx",
+    b"From: " + _WORD + b"\r\n\r\nx",
+    report("text/plain; charset*=punycode''" + "a" * 200_000, b"x"),
+    report("message/rfc822", b"Content-Type: multipart/mixed; boundary*=punycode''"
+           + b"a" * 200_000 + b"\r\n\r\nx"),
+])
+def test_punycode_is_never_decoded(raw: bytes) -> None:
+    started = time.perf_counter()
+    parse(raw, max_body=100_000)
+    assert time.perf_counter() - started < scaled(0.3)
+
+
+def test_punycode_is_an_unknown_charset() -> None:
+    message = parse(b"Subject: =?PunyCode*en?q?abc-?=\r\n"
+                    b"Content-Type: text/plain; charset=PunyCode\r\n\r\nplain-text-")
+    assert message.subject == "=?PunyCode*en?q?abc-?="
+    assert message.body_text == "plain-text-" and message.charsets == ("punycode",)
+
+
+@pytest.mark.parametrize("charset", ["windows-1250", "iso-2022-jp"])
+def test_other_charsets_are_decoded_as_before(charset: str) -> None:
+    text = "Žltý kôň" if charset == "windows-1250" else "日本語"
+    word = b"=?" + charset.encode() + b"?b?" + base64.b64encode(text.encode(charset)) + b"?="
+    message = parse(b"Subject: " + word + b"\r\nContent-Type: text/plain; charset="
+                    + charset.encode() + b"\r\n\r\n" + text.encode(charset))
+    assert message.subject == text and message.body_text == text
+
+
+@pytest.mark.parametrize("charset", [b"a\x00b", "žž".encode(), b"x" * 100_000])
+def test_a_charset_that_is_no_name_never_raises(charset: bytes) -> None:
+    message = parse(b"Subject: =?" + charset + b"?q?hi?=\r\nContent-Type: text/plain; charset="
+                    + charset + b"\r\n\r\nhello")
+    assert "hello" in message.body_text
+    parse(b"Content-Type: text/plain; charset*=" + charset + b"''hi\r\n\r\nhello")
