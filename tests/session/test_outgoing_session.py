@@ -125,18 +125,19 @@ async def test_no_token(start: Start, case: str) -> None:
     assert delivered(proxy) == WITH_ID
 
 
-async def test_a_client_cannot_supply_a_token(start: Start) -> None:
+@pytest.mark.parametrize("trusted", [False, True], ids=["login", "trusted network"])
+async def test_a_client_cannot_supply_a_token(start: Start, trusted: bool) -> None:
     forged = (TOKEN + b"v1.x.1.A\r\n\tfolded\r\nx-assp-ng-thread-token : 2\r\n"
               b"X-ASSP-NG-Score: -5\r\n")
-    proxy = await start()
-    assert await send(proxy, message=forged + WITH_ID) == QUEUED
+    proxy = await start(trusted=trusted)
+    assert await send(proxy, message=forged + WITH_ID, login=not trusted) == QUEUED
     rest = delivered(proxy)
     [value] = fields(rest, TOKEN_FIELD)
     assert KEYS.proves(value, USER, day_of(time.time()))
     assert rest == TOKEN + value.encode() + b"\r\n" + WITH_ID
 
-    proxy = await start()  # to a colleague: removed all the same
-    assert await send(proxy, [EVA], message=forged + WITH_ID) == QUEUED
+    proxy = await start(trusted=trusted)  # to a colleague: removed all the same
+    assert await send(proxy, [EVA], message=forged + WITH_ID, login=not trusted) == QUEUED
     assert delivered(proxy) == WITH_ID
 
 
@@ -158,6 +159,24 @@ async def test_a_token_is_not_shown_in_the_debug_log(start: Start) -> None:
     [value] = fields(delivered(proxy), TOKEN_FIELD)
     assert f"P>M {TOKEN_FIELD}: <redacted>" in texts
     assert not [text for text in texts if value in text or value.rpartition(".")[2] in text]
+
+
+async def test_a_folded_foreign_token_is_not_shown_in_the_debug_log(start: Start) -> None:
+    """The name of the field stands in another line than its value, or than a part of it."""
+    token = "v1.abc.20809.MZFL44RB6OIXFSPMFQUXOAMEKI"
+    foreign = (f"{TOKEN_FIELD}:\r\n\t{token}\r\nSubject: folded\r\n too\r\n"
+               f"{TOKEN_FIELD}: v1.abc.\r\n 20809.\r\n\tMZFL44RB6OIXFSPMFQUXOAMEKI\r\n").encode()
+    proxy = await start(inbound=True)
+    proxy.deps.debug_rules.add(RuleKind.ALL, "", 600, True)
+    texts = record_debug_writes(proxy)
+    assert await send(proxy, [EVA], foreign + WITH_ID, "x@good.example", login=False) == QUEUED
+    assert delivered(proxy) == foreign + WITH_ID
+    tapped = [text.removeprefix("P>M ") for text in texts if text.startswith("P>M ")]
+    first = tapped.index(f"{TOKEN_FIELD}: <redacted>")
+    assert tapped[first:first + 7] == [
+        f"{TOKEN_FIELD}: <redacted>", " <redacted>", "Subject: folded", " too",
+        f"{TOKEN_FIELD}: <redacted>", " <redacted>", " <redacted>"]
+    assert not [text for text in texts if "20809" in text or "MZFL44" in text]
 
 
 # --- the Message-ID ---------------------------------------------------------------------------
