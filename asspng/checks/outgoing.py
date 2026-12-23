@@ -4,8 +4,8 @@ it leaves behind once the MTA accepted it.
 
 A signed token proves to its bounce that the message came from here. A Message-ID makes its
 replies recognisable: the state store remembers who sent it and, when a person wrote it and did
-not only pass it on, to which domains. Nothing here stops or changes the delivery, and no address, id or token is
-logged.
+not only pass it on, to which domains. Nothing here stops or changes the delivery, and no address,
+id or token is logged.
 """
 from __future__ import annotations
 

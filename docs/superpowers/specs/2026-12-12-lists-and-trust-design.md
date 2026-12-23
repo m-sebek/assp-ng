@@ -260,7 +260,9 @@ For one recipient, over all identities:
    it would have trust for at least one recipient if every identity passed. This needs only the
    in-memory index, and Redis when the message refers to another one. (The message's own level is
    still the lowest of its recipients, 4.3; but one recipient's trust protects the network, 5.5.)
-   All waits of one message for the state store together take at most one second (2026-12-22).
+   The waits for the memory of sent mail and for trust share one second for each message
+   (2026-12-22). `same_subject` has its own wait, also of about a second, so a Redis that hangs can
+   cost a reply or a bounce about two seconds in all (2026-12-23).
 2. Without a candidate the message takes today's path. The only thing lists can still change for
    it is the IP score of a protected network (5.5).
 3. With a candidate the checks run as today, but their results are only recorded: nothing is
@@ -577,7 +579,7 @@ This holds for every check with such hits.
 | MySQL down | the index in memory keeps working; automatic entries wait in the queue |
 | MySQL down at start | the snapshot; without one, empty lists and an alert |
 | Redis down | changes arrive by the one-minute read; replies give no trust, except to what was sent during the outage; references are neutral; returned headers without a proof are marked and scored, never refused (2026-12-23; exception in 8.3) |
-| Redis hangs | all waits of one message together end after one second (2026-12-22), and the hanging counts as a failure of Redis (core design 6.2) |
+| Redis hangs | the waits for the memory of sent mail and for trust together end after one second (2026-12-22), that of `same_subject` after another one: about two seconds in all for a reply or a bounce (2026-12-23). The hanging counts as a failure of Redis (core design 6.2) |
 | no usable token key | mail leaves without a token, `backscatter` is neutral, a warning in the log |
 | SPF or DKIM not evaluated | 451 as today; trust is never assumed |
 | an error in the trust code | the message is treated as having no candidate, counted in health |

@@ -80,13 +80,21 @@ no TLS.
 
 ## 3. Redis persistence
 
-ASSP-NG keeps rate counters, penalty-box scores and the memory of sent messages in Redis (for the
-size of that memory see [performance.md](performance.md#sent-messages)). Redis serves requests while
-it persists data: RDB snapshots are written by a forked child process, and the fork pause is
-negligible at ASSP-NG's data size (megabytes). Without persistence a restart of Redis forgets the
-sent messages. Answers to them then get no trust, and vacation notices for them are marked. With
-`checks.backscatter.mode = "block"` even a real bounce is refused if the foreign server kept the
-`Message-ID` of your message but dropped the token line. Recommended setup:
+ASSP-NG keeps rate counters, penalty-box scores and the memory of sent messages in Redis. That
+memory takes the most space: about 20 MB for a server that sends 1000 messages a day to outside
+addresses, about 1 GB for one that sends 50 000 (see [performance.md](performance.md#sent-messages)).
+
+Redis serves requests while it persists data, because a forked child process writes the RDB
+snapshots. Only the fork itself stops Redis for a moment, and the more data, the longer. With 1 GB it
+took 20 ms on a development machine (2026-12-23); a virtual machine may need longer.
+`redis-cli info stats` shows the last pause in microseconds (`latest_fork_usec`). ASSP-NG waits for
+up to a second, so mail is only delayed by the pause. Leave some memory free as well: during a
+snapshot Redis keeps a second copy of whatever changes meanwhile.
+
+Without persistence a restart of Redis forgets the sent messages. Answers to them then get no trust,
+and vacation notices for them are marked. With `checks.backscatter.mode = "block"` even a real bounce
+is refused if the foreign server kept the `Message-ID` of your message but dropped the token line.
+Recommended setup:
 
 - Keep Debian's default RDB snapshots (the `save` lines in `/etc/redis/redis.conf`).
 - Optionally enable AOF with background fsync, in `/etc/redis/redis.conf`:
@@ -131,6 +139,23 @@ dot; the hook refuses anything else. Make sure `hostname` and the `[[tls.certifi
 `/etc/assp-ng/assp-ng.toml` holds the system settings: instance name, database, Redis, listeners,
 certificates, penalty box and alerts. The example created by the installer follows the design.
 Policy lives in `default.toml`, `domain.d/<domain>.toml` and `user.d/<mailbox>.toml`.
+
+### Settings for one domain or mailbox
+
+A file in `domain.d/` or `user.d/` holds only what differs from `default.toml`. The command
+`assp-ng config set` writes it when you name the domain (`domain:example.com`) or the mailbox
+(`user:jano@example.com`) after the value.
+
+**If a setting holds for all your domains, put it into `default.toml`.** SMTP has one answer for a
+whole message, so ASSP-NG takes only recipients with the same settings together. When one message
+goes to recipients whose settings differ, the later ones get
+`452 4.5.3 Too many recipients, try again`, and the client has to send them the message again. A mail
+server does that by itself. A mail program shows its user an error instead. Your own users can meet
+it, too: somebody writes to a colleague in the domain with its own setting and, in the same message,
+to somebody outside. Outside addresses have the settings of `default.toml`.
+
+Only the settings of greylisting, of spam traps and of the automatic whitelist (`checks.greylist.*`,
+`checks.spamtrap.*`, `whitelist.auto*`) may differ without this effect.
 
 ### A local resolver, and `assp-ng dnsbl test`
 
@@ -393,8 +418,11 @@ whose evidence had a temporary error. The proxy also watches its own event loop:
 answer or a wait that a stall made late shows in the maillog field `late` and the counter
 `dns_late`. Before DATA (greylisting, the HELO and rate checks) a check that ran out of time
 is only logged and counted. A slow or failing state store (Redis) never tempfails:
-`same_subject` is then neutral and counts `same_subject_state`, and an outgoing message that
-was delivered but could not be remembered counts `sent_state`. A message whose `From:`
+`same_subject` is then neutral and counts `same_subject_state`. An outgoing message that was
+delivered but not remembered at all counts `sent_state`: Redis did not answer within a second, or
+the state mode is TEMPFAIL. When Redis is down, the proxy remembers the message in its own memory
+instead. That is not counted, although it is lost when Redis is back (see
+[Operation](#operation)). A message whose `From:`
 names no usable author (none, `From: root`, an address literal, a domain with invisible or
 direction characters or written as an invalid `xn--` label, a domain too long for DMARC, an
 underscore in a domain, more than ten domains) fails DMARC with the reject policy
@@ -646,6 +674,10 @@ this.
 version after the upgrade: it finds a schema that it does not know and works only with its domain
 snapshot, so it misses changes of the domains until you update it.
 
+The installer creates the key file on every host that has none, each with a different key. Proxies
+that share mail need the same one. So copy the file of one host to all others before you restart the
+services. The part on [the key](#the-key) says how.
+
 ### The eight lists
 
 | You want to | List | Entries |
@@ -881,9 +913,11 @@ mailboxes in its domain, 50 recipients per message. With `whitelist.auto_scope =
 entries would count for every customer. Leave it at `user` unless the server belongs to one
 organisation. The thief is also trusted when he answers the messages that he sent this way, from
 any address of the domain that he wrote to, for up to 90 days (see [Replies](#replies)). So after
-you change the password, delete the automatic entries and put his address or domain on the
-blacklist. `whitelist.auto = false` does not end this trust. `trust.enabled = false` for the
-mailboxes ends it at once.
+you change the password, look at the automatic entries, put the domains that he wrote to on the
+blacklist, and delete the entries. To blacklist only his address is not enough, because he can answer
+from another one of the same domain. You cannot blacklist the domain of a public mail provider. Set
+`trust.enabled = false` for the mailboxes instead until the 90 days are over: it ends this trust at
+once. `whitelist.auto = false` does not end it.
 
 **What you should tell your users.** A read receipt that the mail client signs or encrypts looks
 like normal mail, and so does an unsubscribe request sent by mail. Both put the other side on the
@@ -921,6 +955,12 @@ from the penalty box.
 - **Public mail providers.** At a provider such as a free webmail service, "the same domain" is
   everybody. There the only secret is the `Message-ID` of your user's message. Whoever gets that
   message, for example because it was forwarded, can write to your user with this trust.
+- **Public mailing lists.** The archive of a list shows the `Message-ID` to everybody, and the
+  message in its raw form also shows the token (see
+  [below](#bounces-and-automatic-replies)). Whoever can send through the server of the list, for
+  example by writing to a list there, gets the trust of an answer to your user's message for 90 days
+  (`replies.days`). With the token anybody can make a forged bounce to that user that counts as
+  `valid`, for 14 days.
 - **Aliases.** The memory belongs to the envelope address that the user sends from. If that is
   `jano@example.com` and the answer goes to the alias `novak@example.com`, it gets no trust, and an
   automatic reply to the alias is marked (see below).
@@ -991,7 +1031,12 @@ each domain. So wait 14 days before you set `block` when
 - a web site has begun to send through ASSP-NG;
 - the proxy ran for some time before you put it in front of Postfix.
 
-Then a message that brings back the header of a foreign message gets
+If all your domains meet these conditions, leave `domain:example.com` out: the setting then goes into
+`default.toml`. With a setting for one domain, a mail program shows an error to a user who writes to
+that domain and to somebody else in one message, see
+[Settings for one domain or mailbox](#settings-for-one-domain-or-mailbox).
+
+In `block` mode a message that brings back the header of a foreign message gets
 `550 5.7.1 This answers a message that was not sent from here`. The other cases are marked or get
 points as before. `block` also refuses some genuine messages:
 
@@ -999,7 +1044,9 @@ points as before. `block` also refuses some genuine messages:
 - a bounce that a user's mailbox at another provider forwards here. The message was sent from there;
 - the bounce of a message between your own users that an alias or a mailbox forwards to an outside
   address. A message to local recipients only gets no token;
-- an automatic reply that has somebody else's message attached.
+- any other message with an empty sender (`MAIL FROM:<>`) and any automatic reply that has a foreign
+  message attached: the notice of another server's quarantine, for example, or a report to your
+  `postmaster` about mail that was forged with your domain.
 
 `checks.backscatter.ip_score` (default 0) counts only for messages that `block` refuses or would
 refuse.
@@ -1010,8 +1057,9 @@ Postfix can allow only the user's own addresses. Set this for the submission ser
 (`127.0.0.1:10587`, see [Postfix](#6-postfix)), not for port 25:
 
 1. `smtpd_sender_login_maps` names a table with **every** address that your users send from, aliases
-   included, and the logins that may use it. Whoever sends from an address that is not in the table
-   is refused (`553`), so an incomplete table stops the mail of your users.
+   included, and the logins that may use it. With the restriction of step 2 Postfix refuses (`553`)
+   a user who is logged in and sends from an address that is not in the table, so an incomplete table
+   stops the mail of your users. Clients without a login are not affected.
 2. `reject_authenticated_sender_login_mismatch` goes into `smtpd_sender_restrictions`, before
    `permit_mynetworks` and `permit_sasl_authenticated`. The first entry that matches decides, so it
    has no effect after them.
@@ -1026,7 +1074,9 @@ send from an address in the table, such as a web site. `man 5 postconf` describe
 token in the part of the text that the word lists read (`regex.max_body_bytes`, by default 64 KiB),
 and never beyond 64 KiB.
 
-**The key** is in `/etc/assp-ng/token-keys`. Whoever reads it can forge the proof, so only root and
+#### The key
+
+The key is in `/etc/assp-ng/token-keys`. Whoever reads it can forge the proof, so only root and
 the group `assp-ng` may. `assp-ng config check` tells whether there is one, and warns when its mode
 is wider than 0640. If it is missing, create it:
 
@@ -1167,7 +1217,8 @@ $ assp-ng redlist del --all user:jano@example.com
   `block`; its 20 points still count towards the limit of 50 (`scoring.limit`). Vacation notices are
   not judged, and answers to earlier messages get no trust. What was sent during the outage is
   forgotten when Redis is back: a vacation notice for such a message is then marked, but never
-  refused for that alone.
+  refused for that alone. Its bounce still has the token as a proof. But if the foreign server
+  dropped the token line, `block` refuses the bounce.
 - **Clocks.** The hosts of the proxies and of the database need synchronised clocks (NTP). With a
   difference of some seconds, a message sent just before you delete an entry can bring it back.
 

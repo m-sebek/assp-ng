@@ -226,8 +226,8 @@ class TransactionInfo:
     # loop's time at which the wait for the evidence ends (None: it needs none), and what the
     # state store remembers of the messages it refers to.
     trust_waits: tuple[Identities, float | None, Sent] | None = None
-    # How long the message has waited for the state store so far, in seconds: all these waits
-    # share one limit (``statewait.ask_state``, ruling F9).
+    # How long the message has waited for the state store through ``statewait.ask_state``, in
+    # seconds: these waits share one limit (ruling F9). ``same_subject`` has its own.
     state_waited_s: float = 0.0
     # A recorded result of a candidate refuses the message unless trust takes it back; without
     # the lists the phase would have ended there (ruling P20).

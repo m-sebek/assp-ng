@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The bounded wait for the state store: the engine sets no time limit (ruling P21), and the
-store's trouble must not delay a message by more than a second, however often the store is asked
-about it (ruling F9).
+"""The bounded wait for the state store: the engine sets no time limit (ruling P21). All waits of
+one message that go through ``ask_state`` share one second, however often it asks (ruling F9).
+
+``same_subject`` does not go through it and waits for up to its own timeout. So a store that hangs
+can delay a reply or a bounce by about two seconds in all (ruling F25).
 """
 from __future__ import annotations
 
@@ -29,7 +31,7 @@ async def ask_state(ctx: CheckContext, who: str, operation: Awaitable[_T], *,
 
     The waits of one transaction must follow one another, never overlap: a wait is counted when
     it ends, so one that starts while another still runs does not know of it and gets that time
-    again. The message could then wait for longer than a second."""
+    again. The message could then wait here for longer than a second."""
     txn, clock = ctx.txn, asyncio.get_running_loop().time
     left = STATE_WAIT_S if txn is None else STATE_WAIT_S - txn.state_waited_s
     if wait_s is not None:
