@@ -49,6 +49,17 @@ def test_bytes_that_are_not_utf_8_do_not_raise() -> None:
     assert references(header) == ("\udcff@x",)
 
 
+def test_the_last_16_kib_of_a_value_are_read() -> None:
+    for longer, found in ((0, ["a@x"]), (1, [])):
+        value = "<a@x>".ljust(16 * 1024 + longer, "x")
+        assert message_ids(value) == found
+        for name in ("References", "In-Reply-To"):
+            assert references(f"{name}: {value}\r\n".encode()) == tuple(found)
+            # of all fields of one name together
+            assert references(f"{name}: <b@x>\r\n{name}: {value}\r\n".encode()) == tuple(found)
+        assert own_id(f"Message-ID: {value}\r\n".encode()) == "".join(found)
+
+
 def test_hostile_references_are_bounded() -> None:
     size = 200 * 1024
     for piece in (b"<", b"<a@x>", b"<\r\n ", b"\r\n <a@x>"):

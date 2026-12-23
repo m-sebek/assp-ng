@@ -41,11 +41,14 @@ _TEXT_CHARS = 65536  # so much of the text is searched for a quoted token
 class BackscatterCheck:
     """A message with a null sender, or an automatic reply, needs a proof for each recipient
     that he sent what it answers. Only one that brings back the header of a message, without
-    a proof, can be refused: a token would be in there. References never refuse (``score_only``),
-    because the store can have gaps.
+    a proof, can be refused: a token would be in there. References only add points and the
+    mark, because the store can have gaps.
 
     Trouble of the store never refuses a message: while its answer is not complete, references
-    say nothing, and returned headers that name a message only score (ruling F16)."""
+    say nothing, and returned headers that name a message only score (ruling F16).
+
+    Only a hit that can refuse adds the IP score (ruling F17): the servers that send genuine
+    bounces, too, would be locked out for the others."""
 
     name = "backscatter"
     phases = frozenset({Phase.BODY})
@@ -106,17 +109,19 @@ async def _judge(ctx: CheckContext, txn: TransactionInfo, tokens: Tokens, starte
         reason = "references without a proof"
     if tokens.in_grace(now):  # older messages have no token
         return "missing", _weak_hit(ctx, f"{reason} (grace period)")
+    weak = not message.returned or not sent.complete
     return "missing", CheckResult(True, reason=reason, reply=R_NOT_SENT, mark=MARK,
-                                  score_only=not message.returned or not sent.complete)
+                                  score_only=weak, skip_ip_score=weak)
 
 
 def _weak_hit(ctx: CheckContext, reason: str) -> CheckResult:
-    """A hit that adds ``score_unknown`` points and does nothing else. With 0 it is none: the
-    engine would read a 0 as "use the setting"."""
+    """A hit that adds ``score_unknown`` points to the message and does nothing else: no mark
+    and no IP score. With 0 it is none: the engine would read a 0 as "use the setting"."""
     points = cast(int, ctx.setting("checks.backscatter.score_unknown"))
     if not points:
         return NEUTRAL
-    return CheckResult(True, msg_score=points, score_only=True, reason=reason)
+    return CheckResult(True, msg_score=points, score_only=True, skip_ip_score=True,
+                       reason=reason)
 
 
 def _recipients(txn: TransactionInfo) -> list[tuple[str, ...]]:

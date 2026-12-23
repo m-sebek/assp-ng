@@ -16,8 +16,9 @@ from asspng.replies.sent import remember
 from asspng.replies.tokens import TOKEN_FIELD, Tokens
 from asspng.smtp.headers import field_values, split_header
 from asspng.smtp.replies import R_POLICY_SPLIT, Reply
+from asspng.state.base import StateError
 from asspng.tls.store import CertificateStore
-from tests.session.conftest import PUBLIC_PEER, FakeBackend, Proxy, StartProxy
+from tests.session.conftest import PUBLIC_NET, PUBLIC_PEER, FakeBackend, Proxy, StartProxy
 from tests.session.test_feed_session import EVA, OTHER, local, log_in, submission, write
 from tests.session.test_outgoing_session import KEYS
 from tests.session.test_session_data import split_id
@@ -173,6 +174,26 @@ async def test_trust_does_not_cover_a_forged_bounce(start: Start) -> None:
     wire = delivered(proxy)
     assert fields(wire, "X-ASSP-NG-Warning") == [MARK]
     assert fields(wire, "X-ASSP-NG-Score") == ["15 (dkim=-5; backscatter=20)"]  # no trust bonus
+
+
+async def test_only_a_forged_bounce_counts_against_its_server(
+        start: Start, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ruling F17: two bounces that only score must not refuse the server's next connection."""
+    async def find_hashes(keys: Sequence[str]) -> None:
+        raise StateError("down")
+    layer = {**BLOCK, "checks.backscatter.ip_score": 30}
+    nothing = mail("MAILER-DAEMON@mx.example", subject="Undelivered mail")
+    for message, outage in ((FORGED, True), (mail("x@firma.example", REFERS), False),
+                            (nothing, False)):
+        proxy = await start(layer=layer)
+        if outage:
+            monkeypatch.setattr(proxy.deps.state, "find_hashes", find_hashes)
+        for _ in range(3):
+            assert (await bounced(proxy, message))[0] == QUEUED
+        assert (await proxy.box.status(PUBLIC_NET)).score == 0
+    proxy = await start(layer=layer)
+    assert (await bounced(proxy, FORGED))[0] == REJECTED
+    assert (await proxy.box.status(PUBLIC_NET)).score == 30
 
 
 @pytest.mark.parametrize("timeout_ms", [1000, 300])

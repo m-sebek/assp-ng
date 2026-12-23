@@ -117,6 +117,7 @@ class Incoming:
             raw = parse_message(io.BytesIO(raw), 256 * 1024)
         self.txn.parsed = raw
         self.asked: list[int] = []  # how many ids each question to the store named
+        self.ip_scores: list[int] = []  # what was added to the client network
         self.failed: list[tuple[str, BaseException]] = []
 
     async def judged(self) -> Verdict:
@@ -128,7 +129,7 @@ class Incoming:
         self.store.find_hashes = find_hashes  # type: ignore[method-assign]
 
         async def sink(ctx: CheckContext, score: int, reason: str, net: str) -> None:
-            raise AssertionError("an IP score")
+            self.ip_scores.append(score)
         engine = CheckEngine([BackscatterCheck()], sink,
                              lambda name, exc: self.failed.append((name, exc)),
                              lambda name, exc: self.failed.append((name, exc)))
@@ -267,6 +268,29 @@ async def test_returned_headers_while_redis_is_down(etc_dir: Path, mode: str) ->
     assert message.asked == []
 
 
+@pytest.mark.parametrize("mode", ["score", "block", "monitor", "test"])
+@pytest.mark.parametrize("raw, answers, since, field, counts", [
+    (FORGED, True, 0.0, "missing", True), (bounce(returned()), True, 0.0, "missing", True),
+    (FORGED, False, 0.0, "missing", False), (FORGED, True, NOW, "missing", False),
+    (bounce(returned()), True, NOW, "missing", False),
+    (bounce("", REFERS), True, 0.0, "missing", False),
+    (bounce("", REFERS), False, 0.0, "neutral", False),
+    (bounce("", REFERS), True, NOW, "missing", False),
+    (bounce(), True, 0.0, "unknown", False), (bounce(with_token()), True, 0.0, "valid", False)],
+    ids=["returned headers", "returned headers without an id", "returned headers, outage",
+         "returned headers, grace", "returned headers without an id, grace", "references",
+         "references, outage", "references, grace", "nothing to judge", "proof"])
+async def test_only_what_can_be_refused_counts_against_the_server(
+        etc_dir: Path, raw: bytes, answers: bool, since: float, field: str, counts: bool,
+        mode: str) -> None:
+    """Ruling F17: a server that sends genuine bounces must not be locked out for the others."""
+    message = Incoming(etc_dir, raw, mode=mode, since=since, ip_score=30)
+    if not answers:
+        message.lacks_the_rest()
+    assert (await message.judged()).field == field
+    assert message.ip_scores == ([30] if counts else [])
+
+
 # --- which messages ---------------------------------------------------------------------------
 
 
@@ -284,6 +308,17 @@ async def test_an_automatic_reply_is_judged_whoever_sends_it(etc_dir: Path, fiel
     raw = bounce("", field, REFERS)
     assert await judge(etc_dir, raw, sender="x@firma.example") == missing("references")
     assert await judge(etc_dir, raw, sender="x@firma.example", sent=JANO) == VALID
+
+
+@MODES
+async def test_an_automatic_reply_that_returns_a_header(etc_dir: Path, mode: str) -> None:
+    """It is judged as a bounce is, also when the header is that of another message (ruling
+    F12): an answer that attaches ours has our token."""
+    settings: dict[str, Any] = {"mode": mode, "sender": "x@firma.example"}
+    forged = bounce(returned(f"Message-ID: <{ID}>"), VACATION)
+    assert await judge(etc_dir, forged, **settings) == missing("returned headers", mode)
+    assert await judge(etc_dir, forged, sent=JANO, **settings) == VALID
+    assert await judge(etc_dir, bounce(with_token(), VACATION), **settings) == VALID
 
 
 async def test_a_parse_that_is_not_evaluated(
@@ -347,6 +382,16 @@ async def test_a_remembered_message_is_a_proof(etc_dir: Path, raw: bytes) -> Non
     assert await judge(etc_dir, raw, sent=JANO) == VALID
     [(_, points)] = (await judge(etc_dir, raw, sent=EVA)).points
     assert points == 20
+
+
+async def test_only_the_end_of_a_long_field_is_read(etc_dir: Path) -> None:
+    """The same 16 KiB as of References:."""
+    for longer, known in ((0, True), (1, False)):
+        value = f"<{ID}>".ljust(16 * 1024 + longer, "x")
+        assert await judge(etc_dir, bounce("", f"Original-Message-ID: {value}"), sent=JANO) == (
+            VALID if known else UNKNOWN)
+        assert await judge(etc_dir, bounce(returned(f"Message-ID: {value}")), sent=JANO) == (
+            VALID if known else missing("returned headers"))
 
 
 async def test_the_mailbox_in_a_batv_address(etc_dir: Path) -> None:
