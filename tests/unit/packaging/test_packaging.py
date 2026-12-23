@@ -202,7 +202,27 @@ def test_every_script_has_spdx_and_exec_bit() -> None:
 def test_wrapper_content() -> None:
     lines = [ln for ln in WRAPPER.read_text().splitlines() if ln.strip()]
     assert lines[0] == "#!/bin/sh"
-    assert lines[-1] == 'exec env PYTHONPATH=/opt/assp-ng python3 -m asspng.cli "$@"'
+    assert lines[-1] == 'exec env PYTHONPATH=/opt/assp-ng python3 -P -m asspng.cli "$@"'
+
+
+def test_the_wrapper_runs_no_code_from_the_current_directory(tmp_path: Path) -> None:
+    """Root calls the command from anywhere, also from a directory others may write to."""
+    text = WRAPPER.read_text()
+    assert text.count("/opt/assp-ng") == 1
+    wrapper = tmp_path / "assp-ng"
+    wrapper.write_text(text.replace("/opt/assp-ng", str(ROOT)))
+    wrapper.chmod(0o755)
+    here, etc, marker = tmp_path / "here", tmp_path / "etc", tmp_path / "marker"
+    (here / "asspng").mkdir(parents=True)
+    etc.mkdir()
+    planted = f"open({str(marker)!r}, 'a').write(__name__ + '\\n')\n"
+    for name in ("asspng/__init__.py", "asspng/cli.py", "argparse.py"):
+        (here / name).write_text(planted)
+    result = subprocess.run([str(wrapper), "--config-dir", str(etc), "token", "init"], cwd=here,
+                            capture_output=True, text=True, check=False)
+    assert not marker.exists(), marker.read_text()
+    assert result.returncode == 0, result.stderr
+    assert (etc / "token-keys").exists()
 
 
 def test_logrotate_content() -> None:
