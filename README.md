@@ -14,6 +14,8 @@ What it does:
   lists for networks. The whitelist fills itself with the people your users write to. A listed
   sender is trusted only with a proof of identity. A forged address gets no trust, at most some
   points off when its domain publishes nothing to check.
+- It remembers what your users send, as hashes. Replies from the domain they wrote to are trusted,
+  and bounces and automatic replies to mail that was never sent from here are marked or refused.
 - Most checks can be set for the server, a domain or a mailbox. A test mode shows what would be
   refused before anything is.
 - An assistant moves an existing Postfix behind it, and back.

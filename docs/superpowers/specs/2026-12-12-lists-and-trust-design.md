@@ -260,6 +260,7 @@ For one recipient, over all identities:
    it would have trust for at least one recipient if every identity passed. This needs only the
    in-memory index, and Redis when the message refers to another one. (The message's own level is
    still the lowest of its recipients, 4.3; but one recipient's trust protects the network, 5.5.)
+   All waits of one message for the state store together take at most one second (2026-12-22).
 2. Without a candidate the message takes today's path. The only thing lists can still change for
    it is the IP score of a protected network (5.5).
 3. With a candidate the checks run as today, but their results are only recorded: nothing is
@@ -331,6 +332,7 @@ from there, which would not help a partner on a shared server; here the protecti
 - SPF must tie the sender to that network: the envelope has status pass and, when the trust comes
   from the author, is in the author's domain. DKIM proves a message, not the server that delivers
   it: one genuine signed message, sent again, would otherwise protect a spammer's own server.
+- A reply (8.2) never protects its network (2026-12-22): its secret is only a `Message-ID`.
 - Message checks add no IP score for a protected network, also for that same message, so spam from
   it is refused message by message but never blocks the whole server.
 - Abuse still counts: failed logins, address guessing, protocol errors and manual blocks work as
@@ -421,16 +423,40 @@ external recipient, accepted by the MTA):
 
 - it stores in Redis for 90 days, under a hash of the `Message-ID`, hashes of the envelope sender
   and of the recipients' domains, and whether the message meets the conditions of 7.1. No
-  addresses are stored in the clear (my call);
+  addresses are stored in the clear (my call). In detail (2026-12-22):
+  - the key is `sent:<mark(id)>`, a hash whose field names are the marks: `mark(id, sender)` for
+    every outbound message, and `mark(id, sender, domain)` for each external domain when the message
+    meets the conditions of 7.1. A mark is the first 16 bytes of SHA-256 over its parts. So every
+    address is hashed together with a `Message-ID` that Redis does not hold, and nobody can try
+    addresses against the marks;
+  - fields only add up: a second transaction or a second sender with the same `Message-ID` takes
+    nothing away. One `Message-ID` holds at most 1000 marks; further ones are not remembered;
+  - "meets the conditions of 7.1" means that the automatic whitelist was given this recipient. So
+    `whitelist.auto = false` also ends the trust in replies, and the domain of a redlisted recipient
+    is not remembered;
 - it never changes a `Message-ID`, but adds one when the client sent none (my call): Postfix would
   add its own after the proxy, and replies to it could not be recognised;
 - it adds the header `X-ASSP-NG-Thread-Token` with the signed token of the decisions document
   (5.2): `v1.<key id>.<day>.<mac>`, bound to the envelope sender, valid for 14 days.
 
-The keys are in `/etc/assp-ng/token-keys` (0640, root:assp-ng), created by `assp-ng config init`
-and renewed by `assp-ng token rotate`, which keeps old keys for at least 14 days. Instances that
-share mail need the same file. Without a usable key no token is added and the check below is
-neutral, with a warning at start.
+**Incoming mail keeps a foreign token** (2026-12-22). Other `X-ASSP-NG-*` fields are removed from it,
+but when the correspondent's server runs ASSP-NG too, its token must come back in our bounce. From
+an authenticated or trusted client the token is removed as well.
+
+The keys are in `/etc/assp-ng/token-keys` (0640, root:assp-ng), created by `assp-ng config init`, or
+by `assp-ng token init` on hosts that were installed earlier (2026-12-22; the installer runs it).
+`assp-ng token rotate` adds a new key and keeps old ones for at least 15 days, the validity of a
+token and a day of margin. It is refused while the clock is behind the date of the newest key.
+Instances that share mail need the same file: `token rotate --no-reload` leaves the running proxy
+alone until the file is on all of them, then all are reloaded (all 2026-12-22). Without a usable key
+no token is added and the check below is neutral as a whole, also for references (2026-12-23), with a
+warning at start.
+
+The start of the grace period (8.3) is in `<paths.cache>/tokens.json`, with the ids of the keys
+(2026-12-22). It counts only while the key that signed last, the first id of the record, is still in
+the key file: without it all tokens under way are worthless, and a new grace period starts. A running
+proxy keeps the date when the record cannot be written. The record is removed when there is no usable
+key. Losing it only starts a new grace period.
 
 ### 8.2 Replies
 
@@ -439,13 +465,20 @@ writes to `info@firma.sk` and `jan.novak@firma.sk` answers. A reply gives trust 
 this holds (user, 2026-12-12):
 
 - its `In-Reply-To:` or one of its last ten `References:` is a stored `Message-ID` of a message
-  that met the conditions of 7.1: a person wrote it, not a web form;
+  that met the conditions of 7.1 (see 8.1): a person wrote it, not a web form;
 - the recipient is the one who sent that message. Other recipients of the reply get nothing from
   it;
 - the envelope or the author has status pass, and its domain is one that message went to.
 
-It adds nothing to the whitelist. Known limit: at a public mail provider "the same domain" is
-everybody, so there the secret is only the `Message-ID`, which the correspondent may pass on.
+It adds nothing to the whitelist and protects no network (5.5). Known limit: at a public mail
+provider "the same domain" is everybody, so there the secret is only the `Message-ID`, which the
+correspondent may pass on.
+
+**When Redis is down** (2026-12-22), the memory of the process still proves what was sent meanwhile.
+The state store says whether its answer is complete, so that "not found" and "could not be asked"
+differ, and what is missing from an incomplete answer is neutral. Complete means only that Redis
+answered, not that the message was never sent: what was remembered during an outage is lost when
+Redis is back. That is why references alone never reject (8.3).
 
 ### 8.3 Bounces and automatic replies
 
@@ -455,8 +488,13 @@ replies (`Auto-Submitted: auto-replied`, `X-Autoreply:`, `X-Autorespond:`,
 
 - a valid token for the recipient, in the returned original headers (`message/rfc822-headers` or
   `message/rfc822`) or quoted in the first 64 KiB of the text;
-- or a stored `Message-ID` in `In-Reply-To:`, `References:` or `Original-Message-ID:` whose stored
-  sender is the recipient.
+- or a stored `Message-ID` in `In-Reply-To:`, `References:` or `Original-Message-ID:`, or in the
+  returned headers (2026-12-23), whose stored sender is the recipient. In the returned headers it
+  proves as much as in `In-Reply-To:`, and it helps when a server drops fields that it does not know.
+
+A recipient in BATV form (`prvs=…`) is judged as the mailbox in it. A recipient in SRS form
+(`SRS0=…`) is not judged: the message was only forwarded by this server and never had a token, and
+the MTA checks such an address itself (both 2026-12-23).
 
 | Found | Result | maillog |
 |---|---|---|
@@ -464,7 +502,9 @@ replies (`Auto-Submitted: auto-replied`, `X-Autoreply:`, `X-Autorespond:`,
 | returned original headers without a proof | the mode applies: marked and 20 points, or the rejection | `backscatter=missing` |
 | references without a proof | marked and 20 points, also in `block` mode | `backscatter=missing` |
 | nothing to judge | 10 points, also in `block` mode | `backscatter=unknown` |
+| returned original headers without a proof, and Redis is unavailable | marked and 20 points, also in `block` mode (2026-12-23) | `backscatter=missing` |
 | references only, and Redis is unavailable | neutral | `backscatter=neutral` |
+| no usable key, or only recipients in SRS form | neutral (2026-12-23) | `backscatter=neutral` |
 
 - **Default: marked and delivered** (user, 2026-12-12). The check sets the warning mark itself, so
   the message always arrives with `X-ASSP-NG-Warning` and a mailbox filter can move it to Junk.
@@ -476,8 +516,14 @@ replies (`Auto-Submitted: auto-replied`, `X-Autoreply:`, `X-Autorespond:`,
   Postfix, which gets no token.
 - **References alone never reject.** The store can have gaps: after a Redis outage, or for mail
   that did not pass the proxy.
+- **An outage never rejects** (2026-12-23). While the answer of the store is incomplete, returned
+  headers that name a `Message-ID` only score. Without a `Message-ID` there is nothing that the store
+  could know, and the mode applies.
+- **IP score** (2026-12-23): only returned headers without a proof add `checks.backscatter.ip_score`,
+  and neither in the grace period nor in the case of an outage. The servers that send forged bounces
+  also send genuine ones, and would otherwise be locked out for references and unjudged messages.
 - A domain whose mail all goes through ASSP-NG sets the mode to `block` (`550 5.7.1` after DATA).
-- **Grace period:** for 14 days after tokens were first enabled (recorded in `/var/lib/assp-ng`)
+- **Grace period:** for 14 days after tokens were first enabled (recorded as 8.1 says)
   `block` acts as `score`, and the result is 10 points without the mark (my call), because every
   older message lacks a token.
 - A message to several recipients passes only if the proof fits all of them.
@@ -503,8 +549,13 @@ the local envelope sender.
 | `checks.blacklist.*`, `checks.blacklistip.*` | `block`, 20 | mode and scores as for every check |
 | `checks.backscatter.mode` | `score` | the standard check modes |
 | `checks.backscatter.msg_score` | 20 | original headers or references without a proof |
-| `checks.backscatter.score_unknown` | 10 | nothing to judge |
+| `checks.backscatter.score_unknown` | 10 | nothing to judge, and no proof in the grace period |
+| `checks.backscatter.ip_score` | 0 | only for returned headers without a proof (8.3) |
 | `replies.days` (system) | 90 | how long sent messages are remembered |
+
+**Mode `test`** (2026-12-23): a hit that `block` would only score is logged as "would score" and no
+longer noted as "would reject". Otherwise `backscatter` would report rejections that never happen.
+This holds for every check with such hits.
 
 ---
 
@@ -514,7 +565,9 @@ the local envelope sender.
 |---|---|
 | MySQL down | the index in memory keeps working; automatic entries wait in the queue |
 | MySQL down at start | the snapshot; without one, empty lists and an alert |
-| Redis down | changes arrive by the one-minute read; replies give no trust; references are neutral |
+| Redis down | changes arrive by the one-minute read; replies give no trust, except to what was sent during the outage; references are neutral; returned headers without a proof are marked and scored, never refused (2026-12-23) |
+| Redis hangs | all waits of one message together end after one second (2026-12-22), and the hanging counts as a failure of Redis (core design 6.2) |
+| no usable token key | mail leaves without a token, `backscatter` is neutral, a warning in the log |
 | SPF or DKIM not evaluated | 451 as today; trust is never assumed |
 | an error in the trust code | the message is treated as having no candidate, counted in health |
 
@@ -561,7 +614,10 @@ the local envelope sender.
 - `backscatter.mode = off | score | reject` becomes the standard check setting
   `checks.backscatter.mode`, where `block` is the rejection, so `monitor` and `test` work too.
 - Messages with a null sender that are not delivery reports (vacation replies, read receipts) are
-  also accepted on a stored `Message-ID`.
+  also accepted on a stored `Message-ID`, and so are returned headers that contain one (2026-12-23).
+- The token of a foreign ASSP-NG stays in incoming mail (2026-12-22), and bounces to SRS addresses
+  are not judged (2026-12-23).
+- Old keys stay for at least 15 days, not 14 (2026-12-22).
 
 ---
 

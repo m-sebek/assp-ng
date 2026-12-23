@@ -559,6 +559,10 @@ TEMPFAIL --(Redis healthy again)--> NORMAL
   change the mode. (The first default, 200 ms, was exceeded under saturation by the proxy's own
   event-loop lag, not by Redis, and switched to DEGRADED in every load round; raised
   2026-11-18.)
+- An operation that its caller gives up after 0.5 s or more counts as a failure of Redis, too
+  (2026-12-23): otherwise a Redis that hangs would never lead to DEGRADED, because the callers wait
+  less than the timeout. Operations that hang at the same time count once, so it stays true that a
+  single slow reply does not change the mode.
 - **DEGRADED:** all checks keep running on `MemoryStore`. Health reports `degraded` and an alert
   is raised.
 - **TEMPFAIL:** new connections get `421 4.3.0 Service temporarily unavailable` at the greeting.

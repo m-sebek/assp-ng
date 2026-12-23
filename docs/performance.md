@@ -90,6 +90,23 @@ Entries with equal addresses share the text: with 60 000 different addresses the
 59 MiB. 10 000 lookups take about 35 ms. `tests/unit/lists/test_index_size.py` fails above 120 MiB
 for 200 000 entries or above 1 s for 10 000 lookups.
 
+## Sent messages
+
+Redis remembers every message that goes outside for `replies.days` (90 days), to recognise its
+replies and bounces. Measured on a development machine (2026-12-23, Redis 8.0.2) as the growth of
+`used_memory` in `INFO memory`, with 10 000 messages to one recipient each: **216 bytes per
+message**. With 20 000 to 100 000 messages it was 213 to 219 bytes. Each further recipient domain of
+the same message takes about 30 bytes, and one `Message-ID` keeps at most 1000 records (about
+82 KB).
+
+    memory = messages to outside per day x replies.days x 220 bytes
+
+A server that sends 1000 messages a day needs about 20 MB, one that sends 50 000 about 1 GB. Lower
+`replies.days` if that is too much: answers to older messages then get no trust, and automatic
+replies to them are marked. `test_the_size_of_the_memory` in
+`tests/integration/test_replies_lifecycle.py` prints the number for the installed Redis
+(`pytest -s`) and fails above 1000 bytes.
+
 ## Results
 
 | Run | Messages per round | Rounds | Sessions | Message size (bytes) | Messages/s | RSS baseline (MiB) | RSS peak (MiB) | RSS 90 s after round 1 (MiB) | RSS 90 s after the last round (MiB) |

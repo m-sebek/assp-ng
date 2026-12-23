@@ -67,6 +67,31 @@ has an SPF record that ends with `-all`, DKIM, and a DMARC record with `p=reject
       `systemctl unmask --runtime mariadb` and `systemctl start mariadb` the source is `db` within
       a minute.
 
+## Replies and bounces
+
+See [Replies](installation.md#replies) and
+[Bounces and automatic replies](installation.md#bounces-and-automatic-replies). A bounce without a
+proof is marked only 14 days after the key was created; before that it gets 10 points. The other
+items work from the first day.
+
+- [ ] A local user sends a message to an outside mailbox through port 587. The source of the
+      delivered message has the line `X-ASSP-NG-Thread-Token: v1.…`.
+- [ ] The user sends a message to an address that does not exist, at a provider whose server accepts
+      the message first or through a relay that sends the bounce. The bounce arrives without
+      `X-ASSP-NG-Warning`, and `maillog.log` shows `backscatter=valid`. (When the foreign server
+      refuses the address at once, your own Postfix writes the bounce, and it does not pass through
+      ASSP-NG.)
+- [ ] A forged bounce is marked. Send from a foreign server, with an empty `MAIL FROM`, a message of
+      the type `multipart/report` whose part `message/rfc822-headers` has any `Message-ID` that was
+      not sent from here (after a `451`, send it again some minutes later). It is delivered with
+      `X-ASSP-NG-Warning: backscatter: …`, and `maillog.log` shows `backscatter=missing`.
+- [ ] Switch on a vacation notice in the outside mailbox and write to it. The notice arrives without
+      the mark, and `maillog.log` shows `backscatter=valid`.
+- [ ] A local user writes to one mailbox of an outside domain, and another mailbox of that domain,
+      which is on no list, answers with "Reply" (forward the message there with its headers, or use
+      a shared mailbox). `maillog.log` shows `trust=whitelist(reply,user)`, and
+      `assp-ng whitelist list` does not show the second address.
+
 ## Real clients on 587 and 465
 
 - [ ] Thunderbird: account setup, sending and receiving on 587 with STARTTLS.

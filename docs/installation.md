@@ -41,7 +41,9 @@ It is safe to run again. It:
 5. installs the systemd units, the logrotate configuration and the certbot deploy hook;
 6. creates `/etc/assp-ng/assp-ng.toml` from the example and `default.toml` with
    `assp-ng config init`, but only if they do not exist yet. Existing files are never changed.
-   Files are `root:assp-ng`, mode 0640.
+   Files are `root:assp-ng`, mode 0640;
+7. creates `/etc/assp-ng/token-keys`, the secret key for
+   [bounces](#bounces-and-automatic-replies), if it does not exist yet.
 
 It does not touch Postfix, it does not create database users, and it does not start the service.
 
@@ -78,9 +80,11 @@ no TLS.
 
 ## 3. Redis persistence
 
-ASSP-NG keeps rate counters and penalty-box scores in Redis. Redis serves requests while it
-persists data: RDB snapshots are written by a forked child process, and the fork pause is
-negligible at ASSP-NG's data size (megabytes). Recommended setup:
+ASSP-NG keeps rate counters, penalty-box scores and the memory of sent messages in Redis (for the
+size of that memory see [performance.md](performance.md#sent-messages)). Redis serves requests while
+it persists data: RDB snapshots are written by a forked child process, and the fork pause is
+negligible at ASSP-NG's data size (megabytes). Without persistence a restart of Redis forgets the
+sent messages, and answers to them get no trust. Recommended setup:
 
 - Keep Debian's default RDB snapshots (the `save` lines in `/etc/redis/redis.conf`).
 - Optionally enable AOF with background fsync, in `/etc/redis/redis.conf`:
@@ -208,6 +212,10 @@ to 0 as well as its mode, for example in `default.toml`:
 checks.same_subject.mode = "monitor"
 checks.same_subject.ip_score = 0
 ```
+
+The mode `test` of a check logs what `block` would do. `would reject` in `assp-ng.log` means that
+`block` would refuse the message; only this is also noted in the message (`X-ASSP-NG-Test`).
+`would score` means that `block` would only add points for this hit.
 
 Register your local domains:
 
@@ -611,7 +619,8 @@ file is broken.
 
 Some senders must get through although their server is set up badly. Others must never get through.
 ASSP-NG has eight lists for this. You fill them with the `assp-ng` command, and your users fill the
-whitelist by writing mail.
+whitelist by writing mail. ASSP-NG also remembers what your users send. So it can trust the
+[replies](#replies) and mark [bounces](#bounces-and-automatic-replies) of mail that they never sent.
 
 **After an update from a version without lists**, create the new table before you restart the
 service:
@@ -622,9 +631,13 @@ schema at revision 0002
 $ systemctl restart assp-ng-proxy
 ```
 
-If you forget the upgrade, mail still flows. The proxy then works with the snapshot files of the
-domains and lists that it wrote earlier, stores nothing new and sends a `schema-mismatch` alert (if
-`alerts.email` is set). Run the upgrade and restart the service to end this.
+The installer also creates the key file for [bounces](#bounces-and-automatic-replies). If you
+updated in another way, run `assp-ng token init` before the restart.
+
+If you forget the upgrade of the database, mail still flows. The proxy then works with the snapshot
+files of the domains and lists that it wrote earlier, stores nothing new and sends a
+`schema-mismatch` alert (if `alerts.email` is set). Run the upgrade and restart the service to end
+this.
 
 **Several proxies on one database:** install the new version on all hosts first, run
 `assp-ng db upgrade` once, then restart the service on every host. Do not restart a proxy of the old
@@ -773,7 +786,7 @@ it. Trust changes what the checks count:
 | Words: `regex_black`, `regex_bomb`, `regex_header` | count | **points only** | **taken back** | **taken back** |
 | A badly set up server: `ptr`, `helo_format`, `sender_domain`, `early_talker`, `droplist` | count | count | **taken back** | **taken back** |
 | A forged sender: `spf`, `dkim`, `dmarc`, `local_spoof` | count | count | count | **taken back** |
-| **Never covered:** `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, connection and message limits, the penalty box | count | count | count | count |
+| **Never covered:** `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, `backscatter`, connection and message limits, the penalty box | count | count | count | count |
 | Points taken off at the end | 30 | 30 | 30 | 30 |
 
 - "Taken back" means that the check adds no points and cannot refuse the message. "Points only"
@@ -802,16 +815,19 @@ assp-ng config set trust.enabled false user:jano@example.com
 
 ### Reading the log
 
-Three fields of `maillog.log` tell what the lists did. They never contain a listed address. Without
-them no entry could have helped the message.
+Three fields of `maillog.log` tell what trust did. They never contain a listed address. Without
+them neither an entry nor a reply could have helped the message. For the field `backscatter` see
+[Bounces and automatic replies](#bounces-and-automatic-replies).
 
 | Field | Meaning |
 |---|---|
 | `untrusted=130` | the score that the message would have had without the lists |
 | `covered=dnsbl:100,regex_black` | `dnsbl` was taken back with 100 points; `regex_black` would have refused the message and only added its points |
 | `trust=whitelist(author,server)` | trusted: the level, what was proved (`author`, `envelope`, `list` or `network`) and the scope of the entry |
+| `trust=whitelist(reply,user)` | trusted as an answer to a message that the recipient sent, see [Replies](#replies) |
 | `trust=bonus(author,user)` | the sender cannot be proved: 30 points off, nothing else |
 | `trust=none(author:fail)` | the sender is on a list, but the proof failed |
+| `trust=none(reply:fail)` | the message answers one that the recipient sent, but its sender is not proved |
 | `trust=none(recipients)` | one of the recipients does not trust the sender |
 | `trust=none(blacklist)` | one of the recipients has the sender on the blacklist |
 | `trust=none(error)` | a fault in the trust code; please report it |
@@ -869,6 +885,133 @@ whitelist. Read receipts should not be sent automatically.
 
 Switch the automatic whitelist off with `whitelist.auto = false`, for the server, a domain or a
 mailbox.
+
+### Replies
+
+Your user writes to `info@firma.example`, and `jan.novak@firma.example` answers. He is on no list,
+but ASSP-NG trusts his answer like mail from a `whitelist` entry:
+
+```
+… from=<jan.novak@firma.example> rcpt=<jano@example.com> size=234 score=20 untrusted=50 trust=whitelist(reply,user) covered=regex_black spf=pass dkim=none dmarc=pass(reject) result=accepted …
+```
+
+All of this must be true:
+
+- the answer names the message of your user, as mail programs do when somebody clicks "Reply";
+- that message was sent in the last 90 days (`replies.days`), and it met the conditions of
+  [the automatic whitelist](#the-automatic-whitelist): a person wrote it, not a web form;
+- the recipient of the answer is the user who wrote. If the answer also goes to somebody else here,
+  it has only the trust that it has for both;
+- SPF or DKIM proves the sender, as [above](#who-is-trusted), and the sender's domain is one that the
+  message went to.
+
+You have nothing to set up. An answer puts nobody on the whitelist and does not protect its network
+from the penalty box.
+
+- **Public mail providers.** At a provider such as a free webmail service, "the same domain" is
+  everybody. There the only secret is the `Message-ID` of your user's message. Whoever gets that
+  message, for example because it was forwarded, can write to your user with this trust.
+- **Aliases.** The memory belongs to the envelope address that the user sends from. If that is
+  `jano@example.com` and the answer goes to the alias `novak@example.com`, it gets no trust, and an
+  automatic reply to the alias is marked (see below).
+- **Switching it off.** `whitelist.auto = false` ends trust in replies too, for the server, a domain
+  or a mailbox. Answers to mail that an address on the redlist sent get no trust either.
+
+### Bounces and automatic replies
+
+Spammers put addresses of your users into their mail as the sender. Servers that cannot deliver it
+send the error message, the *bounce*, to your user, who never wrote anything. ASSP-NG recognises
+such bounces, and automatic replies such as vacation notices, with the check `backscatter`.
+
+For this every message that a user or a trusted network sends to an outside address gets a signed
+line, `X-ASSP-NG-Thread-Token`. A real bounce brings it back. ASSP-NG also remembers the
+`Message-ID`, because a vacation notice names only that.
+
+The field `backscatter` in `maillog.log` tells the result:
+
+| Field | Meaning | What happens |
+|---|---|---|
+| `backscatter=valid` | it answers a message that the recipient sent | nothing |
+| `backscatter=missing` | it answers a message that was not sent from here | marked and 20 points (`checks.backscatter.msg_score`) |
+| `backscatter=unknown` | it does not say which message it answers | 10 points (`checks.backscatter.score_unknown`), no mark |
+| `backscatter=neutral` | not judged: there is no key, only Redis could tell and it is down, or it answers mail that this server only forwarded (SRS) | nothing |
+| `backscatter=unevaluated` | the check did not end in time | the sender gets 451 and tries again |
+
+**The mark.** By default your users still get the forged bounces, with this line in the header:
+
+```
+X-ASSP-NG-Warning: backscatter: it answers a message that was not sent from here
+```
+
+Senders cannot write this line themselves: ASSP-NG removes it from incoming mail. A filter of the
+mailbox can move such messages away, for example with Sieve:
+
+```
+require ["fileinto"];
+if header :contains "X-ASSP-NG-Warning" "backscatter:" {
+    fileinto "Junk";
+}
+```
+
+**The first 14 days.** Messages that left before the key existed have no token. For 14 days the check
+therefore refuses and marks nothing: a bounce or automatic reply without a proof gets only 10 points.
+`maillog.log` already shows `backscatter=missing`.
+
+**Mail that does not pass through ASSP-NG.** A web site that hands its mail directly to Postfix (PHP
+`mail()`, a cron job) gets no token. When such a message comes back, ASSP-NG marks the real bounce
+as well. It is not lost, but tell the people who wait for it.
+
+**Refusing instead of marking.** Use `block` only for a domain whose mail all goes through ASSP-NG:
+
+```
+assp-ng config set checks.backscatter.mode block domain:example.com
+```
+
+Then a message that brings back the header of a foreign message gets
+`550 5.7.1 This answers a message that was not sent from here`. The other cases are marked or get
+points as before. `block` also refuses some genuine messages:
+
+- the bounce of mail from a web site, as above;
+- the bounce of a message between your own users that an alias or a mailbox forwards to an outside
+  address. A message to local recipients only gets no token;
+- an automatic reply that has somebody else's message attached.
+
+`checks.backscatter.ip_score` (default 0) counts only for messages that `block` refuses or would
+refuse.
+
+**Senders and logins.** The token belongs to the envelope address, not to the login. If your mail
+server lets a user send with the address of a colleague, the user also gets tokens for that address.
+Let it accept only the user's own addresses: in Postfix with `reject_sender_login_mismatch` and
+`smtpd_sender_login_maps`.
+
+**Long texts.** Some servers only quote the original message in the text. ASSP-NG looks for the
+token in the part of the text that the word lists read (`regex.max_body_bytes`, by default 64 KiB),
+and never beyond 64 KiB.
+
+**The key** is in `/etc/assp-ng/token-keys`. Whoever reads it can forge the proof, so only root and
+the group `assp-ng` may. `assp-ng config check` tells whether there is one. If it is missing, create
+it:
+
+```
+$ assp-ng token init
+wrote /etc/assp-ng/token-keys
+$ systemctl reload assp-ng-proxy
+```
+
+Without a key mail flows as before, but bounces are not judged. `assp-ng token rotate` replaces the
+key and reloads the service. The old key stays in the file for at least 15 days, so mail that is
+under way keeps its proof. The command refuses to work while the clock is behind the date of the
+newest key. If somebody else has read the file, a rotation is not enough: delete the file, run
+`assp-ng token init` and reload the service. The 14 days then begin again.
+
+**Several proxies** that share mail need the same key file. Create it on one and copy it to the
+others, with the same owner and mode (`root:assp-ng`, 0640), then reload them. To change the key:
+
+1. run `assp-ng token rotate --no-reload` on one proxy;
+2. copy `/etc/assp-ng/token-keys` to all others;
+3. run `systemctl reload assp-ng-proxy` on every proxy, also on the first.
+
+To recognise replies and vacation notices they also need a common Redis.
 
 ### Blacklists
 
@@ -956,6 +1099,12 @@ $ assp-ng redlist del --all user:jano@example.com
   later.
 - To erase a correspondent, look them up with `assp-ng whitelist show partner@example.net` and
   delete each entry.
+- Redis holds, for 90 days (`replies.days`), which message was sent by whom and to which domains,
+  but only as hashes. They contain no address, domain or `Message-ID`. Only somebody who has the
+  `Message-ID` of a message can test whether an address sent it. These records cannot be looked up
+  or deleted for one person; they end by themselves.
+- The line `X-ASSP-NG-Thread-Token` in sent mail has the number of the key, the day and a signature,
+  but no address.
 - A deleted entry leaves the memory and the snapshot file at once and the database after a week.
   The audit log (the table `audit_log`) keeps the record of every change, with the address or
   mailbox.
@@ -969,6 +1118,12 @@ $ assp-ng redlist del --all user:jano@example.com
   then uses the snapshot `/var/lib/assp-ng/cache/lists.json` (`source snapshot`). Your own changes
   are in it at once, automatic entries up to 10 minutes later. Entries that still wait when the
   service stops are lost, and the log says how many. The list commands need the database.
+- **When Redis is down**, mail flows and gets its token. Bounces with a token are judged as always. A
+  bounce that brings back a foreign header with a `Message-ID` is marked but not refused, also with
+  `block`; its 20 points still count towards the limit of 50 (`scoring.limit`). Vacation notices are
+  not judged, and answers to earlier messages get no trust. What was sent during the outage is
+  forgotten when Redis is back: a vacation notice for such a message is then marked, but never
+  refused for that alone.
 - **Clocks.** The hosts of the proxies and of the database need synchronised clocks (NTP). With a
   difference of some seconds, a message sent just before you delete an entry can bring it back.
 
