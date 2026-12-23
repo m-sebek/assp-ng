@@ -35,7 +35,10 @@ def _count(key: str, default: int, desc: str, level: Level = S, minimum: int = 0
 def _check(name: str, ip_score: int, desc: str, level: Level = S, *, mode: str = "block",
            msg_score: int = 0, timeout_ms: int = 1000,
            modes: tuple[str, ...] = MODES, fingerprint: bool = True,
-           mode_desc: str | None = None) -> None:
+           mode_desc: str | None = None, ip_desc: str | None = None,
+           msg_desc: str | None = None) -> None:
+    """Register the settings that every check has. ``mode_desc``, ``ip_desc`` and ``msg_desc``
+    replace the usual text where it would be wrong."""
     p = f"checks.{name}"
     _add(f"{p}.mode", "str", mode,
          mode_desc or f"Mode of the {desc} check: off disables it, block rejects when it "
@@ -43,11 +46,11 @@ def _check(name: str, ip_score: int, desc: str, level: Level = S, *, mode: str =
          "what block would do. ip_score applies in every mode except off.",
          level, choices=modes, fingerprint=fingerprint)
     _add(f"{p}.ip_score", "int", ip_score,
-         f"Penalty-box score added to the client IP when the {desc} check fails, in every "
-         "mode except off; 0 adds nothing.",
+         ip_desc or f"Penalty-box score added to the client IP when the {desc} check fails, in "
+         "every mode except off; 0 adds nothing.",
          level, minimum=0, fingerprint=fingerprint)
     _add(f"{p}.msg_score", "int", msg_score,
-         f"Score added to the message when the {desc} check fails; used only in score "
+         msg_desc or f"Score added to the message when the {desc} check fails; used only in score "
          "mode, where 0 adds nothing.",
          level, minimum=0, fingerprint=fingerprint)
     _add(f"{p}.timeout_ms", "int", timeout_ms,
@@ -281,10 +284,23 @@ _check("blacklist", 0, "blacklist (sender or author address on the blacklist)", 
        msg_score=20)
 _check("blacklistip", 0, "IP blacklist (client network on the IP blacklist)", R, msg_score=20)
 _check("backscatter", 0, "backscatter (bounce or automatic reply to mail that was never sent)", R,
-       mode="score", msg_score=20)
+       mode="score", msg_score=20,
+       mode_desc="Mode of the backscatter (bounce or automatic reply to mail that was never sent) "
+       "check: off disables it, score adds msg_score and marks the message (X-ASSP-NG-Warning), "
+       "block rejects a message that brings back the header of another one without a proof that "
+       "it was sent from here and treats every other hit as score does, monitor only logs, test "
+       "logs what block would do.",
+       ip_desc="Penalty-box score added to the client IP, in every mode except off, for a "
+       "message that brings back the header of another one without a proof that it was sent from "
+       "here; no other hit of the backscatter check adds it, nor one that block mode would only "
+       "score (in the grace period, or while Redis does not answer); 0 adds nothing.",
+       msg_desc="Score added to a bounce or automatic reply without a proof that the message it "
+       "answers was sent from here, in score mode and for what block mode does not reject; 0 "
+       "adds nothing.")
 _add("checks.backscatter.score_unknown", "int", 10,
-     "Score added to a bounce or automatic reply that gives nothing to judge it by; 0 adds "
-     "nothing.", R, minimum=0)
+     "Score added to a bounce or automatic reply that gives nothing to judge it by, and in the "
+     "grace period (the first 14 days with token keys) to one without a proof; 0 adds nothing.",
+     R, minimum=0)
 
 # --- DNS blocklists and allowlists -------------------------------------------------
 _add("dnsbl.zones", "list[str]",

@@ -320,6 +320,11 @@ def test_setting_is_pinned(key: str, default: object, level: Level) -> None:
     ("checks.regex.processes", ["worker processes", "regular-expression", "restart"], []),
     ("checks.regex.per_network", ["client network", "451", "restart"], []),
     ("pool.queue", ["DKIM", "regex worker process"], []),
+    ("checks.backscatter.mode", ["brings back the header", "as score does"], ["ip_score"]),
+    ("checks.backscatter.ip_score", ["brings back the header", "no other hit", "Redis"],
+     ["check fails"]),  # ruling F17
+    ("checks.backscatter.msg_score", ["block mode does not reject"], ["only in score mode"]),
+    ("checks.backscatter.score_unknown", ["grace period"], []),
 ])
 def test_descriptions_match_the_code(key: str, present: list[str], absent: list[str]) -> None:
     """Review M1 (Task 3 deferred minors): the descriptions that contradicted the code."""
