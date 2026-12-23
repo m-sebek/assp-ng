@@ -436,6 +436,10 @@ external recipient, accepted by the MTA):
     domain of a redlisted recipient. Replies to earlier messages stay trusted for up to
     `replies.days`, because the setting is read only when a message is sent. `trust.enabled = false`
     ends the trust at once, that of the lists too (corrected 2026-12-23);
+  - a message with any `Resent-*` field is remembered for its sender, but for no domain
+    (2026-12-23). The user only passed it on: somebody else wrote it and may have chosen its
+    `Message-ID`, so a reply that names it must not be trusted. The sender is enough to recognise
+    its bounce (8.3);
 - it never changes a `Message-ID`, but adds one when the client sent none (my call): Postfix would
   add its own after the proxy, and replies to it could not be recognised;
 - it adds the header `X-ASSP-NG-Thread-Token` with the signed token of the decisions document
@@ -467,7 +471,8 @@ writes to `info@firma.sk` and `jan.novak@firma.sk` answers. A reply gives trust 
 this holds (user, 2026-12-12):
 
 - its `In-Reply-To:` or one of its last ten `References:` is a stored `Message-ID` of a message
-  that met the conditions of 7.1 (see 8.1): a person wrote it, not a web form;
+  that met the conditions of 7.1 (see 8.1): a person wrote it, not a web form. A message that he
+  only resent does not count (2026-12-23);
 - the recipient is the one who sent that message. Other recipients of the reply get nothing from
   it;
 - the envelope or the author has status pass, and its domain is one that message went to.

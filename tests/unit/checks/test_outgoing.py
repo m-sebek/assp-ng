@@ -150,6 +150,17 @@ def test_a_missing_id_is_made(etc_dir: Path, header: str, keys: TokenKeys) -> No
     assert bool(first.token) is bool(keys)
 
 
+@pytest.mark.parametrize("header, resent", [
+    ("", False), ("X-Resent-To: x\r\n", False), ("Resent-To: x@firma.sk\r\n", True),
+    ("RESENT-date :\r\n x\r\n", True)])
+@pytest.mark.parametrize("own_id", [ID, ""])
+def test_a_resent_message_is_known_by_its_fields(
+        etc_dir: Path, header: str, resent: bool, own_id: str) -> None:
+    out = Message(etc_dir, header=own_id + header).out()
+    assert out is not None and out.resent is resent
+    assert out.token and out.added is (not own_id)
+
+
 def test_a_full_header_costs_little(etc_dir: Path) -> None:
     for line in (b"Message-ID: " + b"<" * 250_000, b"Message-ID:\r\n" * 19_000,
                  b"Message-ID: <1\r\n" + b" x\r\n" * 60_000):
@@ -170,6 +181,15 @@ async def test_the_sender_and_the_domains_are_remembered(etc_dir: Path) -> None:
     assert len(sent.found["1@example.sk"]) == 3
     assert await message.store.ttl(f"sent:{mark('1@example.sk')}") == 7 * 86400
     assert message.health == []
+
+
+async def test_a_resent_message_is_remembered_for_its_sender_only(etc_dir: Path) -> None:
+    """A stranger may have written it and chosen its id: who names the id proves nothing."""
+    message = Message(etc_dir)
+    await remember_sent(message.ctx, dataclasses.replace(OUT, resent=True), [PARTNER])
+    sent = await find(message.store, ["1@example.sk"])
+    assert sent.by(JANO) and not sent.to(JANO, "firma.sk")
+    assert len(sent.found["1@example.sk"]) == 1 and message.health == []
 
 
 async def test_without_an_id_nothing_is_remembered(etc_dir: Path) -> None:

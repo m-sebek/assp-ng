@@ -152,6 +152,26 @@ async def test_a_colleague_may_answer_the_user_who_wrote(
     assert "check_error" not in counters(env)
 
 
+async def test_a_message_that_the_user_only_resent(env: Env, write: Write) -> None:
+    """jan.novak@ wrote it, with a Message-ID of his choice, and jano redirects it to info@. An
+    "answer" to that id gets no trust, but the bounce of the redirected message is genuine."""
+    env.default_toml = 'checks.backscatter.mode = "block"\n'
+    await env.start()
+    await restart_after_the_grace_period(env)
+    resent = (f"Resent-From: {JANO}\r\nResent-To: {INFO}\r\n"
+              "Resent-Date: Sun, 20 Dec 2026 11:00:00 +0100\r\n").encode()
+    sent = await write(JANO, INFO, resent + mail(JAN, JANO))
+    answer, line = await receive(env, FIRMA_IP.format(1), JAN, answer_to(sent))
+    assert answer == REFUSED and " trust=" not in line
+
+    [token] = fields(sent, TOKEN_FIELD)
+    without_token = sent.replace(f"{TOKEN_FIELD}: {token}\r\n".encode(), b"")
+    assert fields(without_token, TOKEN_FIELD) == []
+    for message in (bounce(sent), bounce(without_token), vacation(sent)):
+        assert await bounced(env, message) == (QUEUED, "valid")
+    assert "check_error" not in counters(env)
+
+
 # --- bounces and automatic replies ------------------------------------------------------------
 
 

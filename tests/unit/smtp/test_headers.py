@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+import time
+
 import pytest
 
 from asspng.smtp.headers import (
     field_values,
     fields_named,
     format_field,
+    has_field_like,
     split_header,
     strip_auth_results,
     strip_fields,
 )
+from tests.support.timing import scaled
 
 # --- split_header -------------------------------------------------------------------------
 
@@ -238,6 +242,24 @@ def test_field_values_lose_only_blanks_and_line_ends():
     """A no-break space or a control character beside the value belongs to it."""
     for odd in ("\u00a0", "\u2003", "\x0b", "\x0c", "\x1f", "\x85"):
         assert field_values(f"A: \t{odd}x{odd} \r\n".encode(), "A") == [f"{odd}x{odd}"]
+
+
+@pytest.mark.parametrize("header, found", [
+    (b"Resent-From: x\r\n", True), (b"To: x\r\nRESENT-DATE \t: x\r\n", True),
+    (b"Resent-: x\r\n", True), (b"To: x\r\nresent-x-anything:\r\n", True),
+    (b"", False), (b"To: x\r\n Resent-To: x\r\n", False), (b"X-Resent-To: x\r\n", False),
+    (b"Resent: x\r\n", False), (b"Resent-To\r\nTo: x\r\n", False),
+    (b"Resent-To x: y\r\n", False), (b"Subject: Resent-To: x\r\n", False)])
+def test_has_field_like(header: bytes, found: bool) -> None:
+    assert has_field_like(header, "Resent-") is found
+
+
+def test_has_field_like_is_linear() -> None:
+    for header in (b"Resent-" * 40_000, b"Resent-" + b" " * 250_000, b"Resent-\r\n" * 28_000,
+                   b"Resent-x \t" * 25_000):
+        started = time.perf_counter()
+        assert not has_field_like(header, "Resent-")
+        assert time.perf_counter() - started < scaled(0.05)
 
 
 def test_fields_named():

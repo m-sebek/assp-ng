@@ -3,8 +3,8 @@
 it leaves behind once the MTA accepted it.
 
 A signed token proves to its bounce that the message came from here. A Message-ID makes its
-replies recognisable: the state store remembers who sent it and, when a person wrote it, to
-which domains. Nothing here stops or changes the delivery, and no address, id or token is
+replies recognisable: the state store remembers who sent it and, when a person wrote it and did
+not only pass it on, to which domains. Nothing here stops or changes the delivery, and no address, id or token is
 logged.
 """
 from __future__ import annotations
@@ -23,6 +23,7 @@ from asspng.checks.statewait import ask_state
 from asspng.replies.ids import own_id
 from asspng.replies.sent import remember
 from asspng.replies.tokens import day_of
+from asspng.smtp.headers import has_field_like
 
 _log = logging.getLogger(__name__)
 
@@ -35,6 +36,9 @@ class Outgoing:
     message_id: str  # what is remembered; "" when the message's own field names no id
     added: bool  # the message has no Message-ID field: it gets one with ``message_id``
     token: str  # "" without a usable key
+    # It has ``Resent-*`` fields: the user passed on a message that he did not write. Its author
+    # may have chosen the id, so a reply that names it proves nothing (ruling F21).
+    resent: bool = False
 
 
 def outgoing(ctx: CheckContext, header: bytes) -> Outgoing | None:
@@ -67,19 +71,20 @@ def _outgoing(ctx: CheckContext, txn: TransactionInfo, services: CheckServices, 
     if message_id is None:
         message_id = f"{secrets.token_hex(16)}@{services.hostname}"
     return Outgoing(sender, message_id, added,
-                    services.tokens.keys.sign(sender, day_of(ctx.clock())))
+                    services.tokens.keys.sign(sender, day_of(ctx.clock())),
+                    has_field_like(header, "Resent-"))
 
 
 async def remember_sent(ctx: CheckContext, out: Outgoing, addresses: Sequence[str]) -> None:
-    """Remember a message that the MTA accepted: its sender, and the domains of ``addresses``,
-    the recipients that ``feed_whitelist`` handed on. Waits at most a second, and never raises:
-    trouble of the state store is counted as ``sent_state``, any other error as
-    ``check_error``. Only a cancellation passes."""
+    """Remember a message that the MTA accepted: its sender and, unless it was resent, the
+    domains of ``addresses``, the recipients that ``feed_whitelist`` handed on. Waits at most a
+    second, and never raises: trouble of the state store is counted as ``sent_state``, any other
+    error as ``check_error``. Only a cancellation passes."""
     services = ctx.services
     if services is None or not out.message_id:
         return
     try:
-        domains = dict.fromkeys(map(domain_of, addresses))
+        domains = dict.fromkeys(() if out.resent else map(domain_of, addresses))
         days = cast(int, ctx.config.get("replies.days"))
         if not await ask_state(ctx, "outgoing", _remember(ctx, out, domains, days)):
             services.health("sent_state")

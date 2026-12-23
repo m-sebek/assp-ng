@@ -906,6 +906,10 @@ All of this must be true:
 - the answer names the message of your user, as mail programs do when somebody clicks "Reply";
 - that message was sent in the last 90 days (`replies.days`), and it met the conditions of
   [the automatic whitelist](#the-automatic-whitelist): a person wrote it, not a web form;
+- your user wrote it himself. When he only passes on the message of somebody else and his mail
+  program adds `Resent-…` lines (the command is often called "Redirect" or "Resend"), answers to it
+  get no trust: the author of that message may have chosen its `Message-ID`. A bounce of the
+  redirected message is still recognised;
 - the recipient of the answer is the user who wrote. If the answer also goes to somebody else here,
   it has only the trust that it has for both;
 - SPF or DKIM proves the sender, as [above](#who-is-trusted), and the sender's domain is one that the

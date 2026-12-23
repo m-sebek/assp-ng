@@ -53,6 +53,14 @@ def fields_named(header: bytes, names: Sequence[str]) -> Iterator[str]:
             for match in pattern.finditer(b"\n" + header))
 
 
+def has_field_like(header: bytes, prefix: str) -> bool:
+    """Whether the name of a field starts with ``prefix`` (any case), read as
+    ``raw_field_values`` reads it."""
+    pattern = re.compile(rb"\n" + re.escape(prefix.encode("ascii")) + rb"[!-9;-~]*[ \t]*:",
+                         re.IGNORECASE)
+    return pattern.search(b"\n" + header) is not None
+
+
 def strip_fields(header: bytes, prefix: str, keep: str = "") -> bytes:
     """Remove every field whose name starts with ``prefix``, except those called ``keep``
     (both case-insensitive).
