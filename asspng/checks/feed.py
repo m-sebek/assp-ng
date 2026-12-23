@@ -12,10 +12,10 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import re
 from collections.abc import Mapping
 from typing import cast
 
+from asspng.checks.automatic import is_automatic
 from asspng.checks.base import CheckContext, SessionInfo, TransactionInfo
 from asspng.checks.services import CheckServices
 from asspng.config.policy import PolicyResolver
@@ -23,24 +23,8 @@ from asspng.domains.index import DomainIndex
 from asspng.lists.index import ListIndex
 from asspng.lists.model import ListName, scopes_of
 from asspng.smtp.address import Address, AddressError, normalize_domain
-from asspng.smtp.headers import field_values, fields_named
 
 _log = logging.getLogger(__name__)
-
-# The Precedence: of mail that no person sends
-_BULK = frozenset({"bulk", "junk", "list", "auto_reply", "auto-reply", "autoreply"})
-# Fields that only such mail has, whatever they say
-_AUTOMATIC_FIELDS = ("List-Unsubscribe", "X-Autoreply", "X-Autorespond")
-# The Content-Type: of receipts and delivery reports. An S/MIME receipt shares its type with
-# signed and encrypted mail: there a parameter tells (RFC 2634), outside any quoted string
-_REPORTS = frozenset({"multipart/report", "message/disposition-notification"})
-_SMIME = frozenset({"application/pkcs7-mime", "application/x-pkcs7-mime"})
-_SIGNED_RECEIPT = re.compile(
-    r'''(?:"(?:[^"\\]|\\.)*+"|[^"])*?;[ \t]*smime-type[ \t]*=[ \t]*'''
-    r'''("?)signed-receipt\1[ \t]*(?:[;(]|\Z)''', re.IGNORECASE | re.ASCII | re.DOTALL)
-_WORD = re.compile(r"[a-z0-9!#$%&'*+.^_`{|}~-]+")  # a token of RFC 2045, in lower case
-_MAX_VALUE = 998  # so much of a field value is read (RFC 5322 line length)
-_PART = re.compile(r"\\.?|[();]|[^\\();]+", re.DOTALL)
 
 
 def feed_whitelist(ctx: CheckContext, policies: PolicyResolver) -> tuple[str, ...]:
@@ -75,7 +59,7 @@ def _feed(ctx: CheckContext, txn: TransactionInfo, services: CheckServices,
             or len(txn.recipients) > cast(int, settings["whitelist.auto_max_recipients"])):
         return ()
     index, now = services.lists.index, ctx.clock()
-    if index.redlisted(sender, sender, now) or _is_automatic(txn.header):
+    if index.redlisted(sender, sender, now) or is_automatic(txn.header):
         return ()
     # Who will trust the recipients, as the index asks about it (``ListIndex.effective``)
     trusting = {"user": sender, "domain": f"@{domain_of(sender)}", "server": ""}[
@@ -134,54 +118,3 @@ def domain_of(key: str) -> str:
 
 def _is_local(domains: DomainIndex, key: str) -> bool:
     return domains.local_name(domain_of(key)) is not None
-
-
-# --- the header -------------------------------------------------------------------------------
-
-
-def _is_automatic(header: bytes) -> bool:
-    """Whether a program or a mailing list sent the message (RFC 3834), or may have: an
-    unreadable ``Auto-Submitted`` or ``Precedence`` counts. Every occurrence of a field is read.
-
-    A receipt or a delivery report counts, too (rulings P38 and P39): anybody gets one by
-    asking for it, and some mail clients send it over the user's login without asking him. One
-    that the client signs or encrypts is not seen: only its body says what it is."""
-    return (any(_bare(value) != "no" for value in field_values(header, "Auto-Submitted"))
-            or any(_is_bulk(_bare(value)) for value in field_values(header, "Precedence"))
-            or any(fields_named(header, _AUTOMATIC_FIELDS))
-            or any(map(_is_report, field_values(header, "Content-Type"))))
-
-
-def _is_bulk(precedence: str) -> bool:
-    return precedence in _BULK or _WORD.fullmatch(precedence) is None
-
-
-def _is_report(content_type: str) -> bool:
-    kind = "/".join(part.strip(" \t") for part in _bare(content_type).split("/"))
-    return kind in _REPORTS or (kind in _SMIME
-                                and _SIGNED_RECEIPT.match(content_type) is not None)
-
-
-def _bare(value: str) -> str:
-    """A field value in lower case, up to its parameters and without comments (they may be
-    nested, and a blank takes their place). "" when that cannot be told: a comment does not
-    begin or end, or neither the value nor the part before its parameters ends within
-    ``_MAX_VALUE`` characters."""
-    kept: list[str] = []
-    depth = 0
-    for part in _PART.findall(value, 0, _MAX_VALUE):
-        if part == "(":
-            depth += 1
-            kept.append(" ")
-        elif part == ")":
-            depth -= 1
-            if depth < 0:
-                return ""
-        elif not depth:
-            if part == ";":  # a boundary may hold anything, also a bracket
-                break
-            kept.append(part)
-    else:
-        if depth or len(value) > _MAX_VALUE:
-            return ""
-    return "".join(kept).strip(" \t").lower()

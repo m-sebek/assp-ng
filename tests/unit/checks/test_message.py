@@ -340,3 +340,80 @@ def test_the_field_name_rewrite_is_linear() -> None:
         started = time.perf_counter()
         assert parser_copy(head) == head
         assert time.perf_counter() - started < scaled(0.05)
+
+
+# --- returned headers and read receipts (spec 8.3) ----------------------------------------
+
+_TOKEN = "v1.k1.20000.abcdef0123456789"
+_HEADERS = (b"From: a@b.example\r\nX-ASSP-NG-Thread-Token:\r\n " + _TOKEN.encode()
+            + b"\r\nMessage-ID: <1@x>\r\n")
+_RETURNED_TYPES = ["message/rfc822", "message/global", "text/rfc822-headers",
+                   "message/rfc822-headers", "message/global-headers"]
+
+
+def report(ctype: str, content: bytes, encoding: str = "") -> bytes:
+    head = b"Content-Type: " + ctype.encode() + b"\r\n"
+    if encoding:
+        head += b"Content-Transfer-Encoding: " + encoding.encode() + b"\r\n"
+    return (b"Content-Type: multipart/report; boundary=B\r\n\r\n"
+            b"--B\r\nContent-Type: text/plain\r\n\r\nfailed\r\n"
+            b"--B\r\n" + head + b"\r\n" + content + b"\r\n--B--\r\n")
+
+
+@pytest.mark.parametrize("ctype", _RETURNED_TYPES)
+def test_returned_headers(ctype: str) -> None:
+    message = parse(report(ctype, _HEADERS + b"\r\nsecret body\r\n"))
+    assert len(message.returned) == 1
+    lines = message.returned[0].split("\n")
+    assert f"X-ASSP-NG-Thread-Token: {_TOKEN}" in lines
+    assert "Message-ID: <1@x>" in lines
+    assert "secret body" not in message.returned[0]
+    assert parse(report(ctype, b"")).returned == ()
+
+
+def test_returned_headers_in_base64_and_plain_mail() -> None:
+    message = parse(report("text/rfc822-headers", base64.encodebytes(_HEADERS), "base64"))
+    assert len(message.returned) == 1
+    assert "Message-ID: <1@x>" in message.returned[0].split("\n")
+    # Python does not decode an encoded message/* part: nothing is found, nothing raises
+    assert parse(report("message/rfc822", base64.encodebytes(_HEADERS),
+                        "base64")).returned == ()
+    plain = parse(b"Subject: hi\r\n\r\nhello\r\n")
+    assert plain.returned == () and plain.original_ids == ()
+
+
+def test_returned_headers_do_not_depend_on_the_body_limit() -> None:
+    raw = report("message/rfc822", _HEADERS)
+    assert len(parse(raw, max_body=0).returned) == 1
+
+
+def test_returned_headers_of_strangers_never_raise() -> None:
+    bad = b"Subject: \xff\xfe\r\nMessage-ID: <1@x>\r\n"
+    assert "<1@x>" in parse(report("message/rfc822", bad)).returned[0]
+    utf7 = report('text/rfc822-headers; charset="utf-7"', b"Subject: +2AA-\r\n")
+    assert len(parse(utf7).returned) == 1
+
+
+def test_a_read_receipt_names_the_original() -> None:
+    fields = b"Reporting-UA: x\r\nOriginal-Message-ID:\r\n <o@x>\r\n"
+    assert parse(report("message/disposition-notification",
+                        fields)).original_ids == ("<o@x>",)
+    assert parse(report("message/delivery-status", fields)).original_ids == ()
+    many = b"".join(b"Original-Message-ID: <%d@x>\r\n" % i for i in range(9))
+    assert parse(report("message/disposition-notification",
+                        many)).original_ids == tuple(f"<{i}@x>" for i in range(5))
+    huge = b"Original-Message-ID: <" + b"a" * 100_000 + b">\r\n"
+    assert len(parse(report("message/disposition-notification",
+                            huge)).original_ids[0]) == 998
+
+
+def test_nested_messages_are_bounded() -> None:
+    nested = b"Content-Type: message/rfc822\r\n\r\n" * 500 + b"Subject: deep\r\n\r\nx\r\n"
+    message = parse(nested)
+    assert len(message.returned) == 5
+
+    big = b"".join(b"X-%d: %s\r\n" % (i, b"a" * 900) for i in range(340))  # 300 KiB
+    for content in (big, b"X-Big: " + b"a" * 300_000 + b"\r\n"):
+        for ctype in ("message/rfc822", "text/rfc822-headers"):
+            block = parse(report(ctype, content)).returned[0]
+            assert 64 * 1024 - 1000 <= len(block) <= 64 * 1024
