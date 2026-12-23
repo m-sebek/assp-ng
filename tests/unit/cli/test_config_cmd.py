@@ -452,6 +452,27 @@ def test_check_reports_the_token_keys(etc_dir: Path, run: Callable[..., int],
     assert (b"k" * 32).hex() not in out
 
 
+@pytest.mark.parametrize("mode, wide", [
+    (0o640, False), (0o600, False), (0o440, False), (0o644, True), (0o660, True), (0o642, True),
+    (0o666, True)])
+@pytest.mark.parametrize("usable", [True, False])
+def test_check_warns_when_others_can_get_at_the_token_keys(
+        etc_dir: Path, run: Callable[..., int], capsys: pytest.CaptureFixture[str], mode: int,
+        wide: bool, usable: bool) -> None:
+    """A warning: the proxy works, and the exit code stays as it is."""
+    path, secret = etc_dir / "token-keys", (b"k" * 32).hex()
+    path.write_text(render_token_keys(TokenKeys((TokenKey("aaaa", 1_797_933_600, b"k" * 32),)))
+                    if usable else f"aaaa {secret}\n")
+    path.chmod(mode)
+    assert run("config", "check", probes=good_probes()) == (0 if usable else 1)
+    captured = capsys.readouterr()
+    warnings = [line for line in captured.out.splitlines() if line.startswith("WARN")]
+    assert warnings == ([f"WARN token-keys: its mode {mode:04o} is wider than 0640, and whoever "
+                         f"has the keys can forge a proof: run 'chmod 0640 {path}'"]
+                        if wide else [])
+    assert secret not in captured.out + captured.err
+
+
 def test_check_fails_for_unusable_token_keys(etc_dir: Path, run: Callable[..., int],
                                              capsys: pytest.CaptureFixture[str]) -> None:
     (etc_dir / "token-keys").write_text("nonsense\n")

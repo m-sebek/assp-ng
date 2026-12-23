@@ -11,6 +11,7 @@ import argparse
 import getpass
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -379,8 +380,21 @@ def cmd_check(args: argparse.Namespace, deps: Deps) -> int:
         print(f"WARN {KEY_FILE}: missing: run 'assp-ng token init'")
     else:
         report(False, KEY_FILE, keys.problem)
+    _check_key_mode(_etc(args) / KEY_FILE)
     _check_spamtraps(snap, deps)
     return 1 if failed else 0
+
+
+def _check_key_mode(path: Path) -> None:
+    """A WARN line (it never changes the exit code) when others can read the key file, or
+    others or its group can write it."""
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        return  # missing, or its own line says why it cannot be read
+    if mode & (stat.S_IROTH | stat.S_IWOTH | stat.S_IWGRP):
+        print(f"WARN {KEY_FILE}: its mode {mode:04o} is wider than 0640, and whoever has the keys "
+              f"can forge a proof: run 'chmod 0640 {path}'")
 
 
 def _check_spamtraps(snap: ConfigSnapshot, deps: Deps) -> None:

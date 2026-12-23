@@ -451,6 +451,7 @@ an authenticated or trusted client the token is removed as well.
 
 The keys are in `/etc/assp-ng/token-keys` (0640, root:assp-ng), created by `assp-ng config init`, or
 by `assp-ng token init` on hosts that were installed earlier (2026-12-22; the installer runs it).
+`assp-ng config check` warns when others can read the file or its group can write it (2026-12-23).
 `assp-ng token rotate` adds a new key and keeps the old one for at least 30 days (2026-12-23; first
 15). It is refused while the clock is behind the date of the newest key. Instances that share mail
 need the same file: `token rotate --no-reload` leaves the running proxy alone until the file is on

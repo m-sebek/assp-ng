@@ -1027,8 +1027,8 @@ token in the part of the text that the word lists read (`regex.max_body_bytes`, 
 and never beyond 64 KiB.
 
 **The key** is in `/etc/assp-ng/token-keys`. Whoever reads it can forge the proof, so only root and
-the group `assp-ng` may. `assp-ng config check` tells whether there is one. If it is missing, create
-it:
+the group `assp-ng` may. `assp-ng config check` tells whether there is one, and warns when its mode
+is wider than 0640. If it is missing, create it:
 
 ```
 $ assp-ng token init
