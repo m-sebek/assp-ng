@@ -6,6 +6,7 @@ import contextlib
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from functools import partial
 from typing import Any, TypeVar
 
 import redis.asyncio
@@ -202,16 +203,17 @@ class RedisStore(StateStore):
         return removed
 
     async def keys(self, pattern: str) -> list[str]:
+        """The time limit holds for each round trip: a scan of millions of keys has thousands."""
         match = _escape_glob(self._prefix) + pattern
         cut = len(self._prefix)
-
-        async def scan() -> list[str]:
-            found: set[str] = set()  # SCAN may return a key more than once
-            async for key in self._redis.scan_iter(match=match, count=_SCAN_COUNT):
-                found.add(key[cut:])
-            return list(found)
-
-        return await self._run("keys", scan)
+        found: set[str] = set()  # SCAN may return a key more than once
+        cursor = 0
+        while True:
+            cursor, page = await self._run("keys", partial(
+                self._redis.scan, cursor=cursor, match=match, count=_SCAN_COUNT))
+            found.update(key[cut:] for key in page)
+            if not cursor:
+                return list(found)
 
     async def ttl(self, key: str) -> int | None:
         ms: int = await self._run("ttl", lambda: self._redis.pttl(self._prefix + key))

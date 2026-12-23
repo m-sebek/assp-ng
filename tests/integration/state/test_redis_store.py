@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import asyncio
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -77,6 +78,61 @@ async def test_keys_escapes_glob_chars_in_prefix(redis_server: RedisServer) -> N
         await other.delete("k2")
         await weird.close()
         await other.close()
+
+
+def delay_scans(monkeypatch: pytest.MonkeyPatch, store: RedisStore,
+                delay_s: Callable[[int], float]) -> list[float]:
+    """Hold back the n-th SCAN of ``store`` by ``delay_s(n)`` seconds, counted from 1. Returns
+    the times at which they were sent."""
+    send, sent = store._redis.execute_command, list[float]()
+
+    async def execute_command(*args: Any, **options: Any) -> Any:
+        assert args[0] == "SCAN"
+        sent.append(time.monotonic())
+        await asyncio.sleep(delay_s(len(sent)))
+        return await send(*args, **options)
+
+    monkeypatch.setattr(store._redis, "execute_command", execute_command)
+    return sent
+
+
+@pytest.fixture
+async def many_keys(redis_server: RedisServer, raw: "redis.asyncio.Redis") -> AsyncIterator[str]:
+    """The prefix of 3000 keys, which take six round trips or more."""
+    prefix = new_prefix()
+    names = [f"{prefix}k{n}" for n in range(3000)]
+    await raw.mset(dict.fromkeys(names, "1"))
+    try:
+        yield prefix
+    finally:
+        await raw.delete(*names)
+
+
+async def test_keys_may_take_longer_than_one_operation(
+        redis_server: RedisServer, many_keys: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The limit holds for each round trip: a scan of millions of keys has thousands."""
+    limit = 1.0
+    store = RedisStore(redis_server.url, many_keys, op_timeout_s=limit)
+    try:
+        sent = delay_scans(monkeypatch, store, lambda n: limit / 4)
+        started = time.monotonic()
+        assert sorted(await store.keys("*")) == sorted(f"k{n}" for n in range(3000))
+        assert len(sent) >= 6 and time.monotonic() - started > limit
+    finally:
+        await store.close()
+
+
+async def test_keys_ends_when_one_round_trip_hangs(
+        redis_server: RedisServer, many_keys: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = RedisStore(redis_server.url, many_keys, op_timeout_s=0.3)
+    try:
+        sent = delay_scans(monkeypatch, store, lambda n: 3600 if n == 3 else 0)
+        async with asyncio.timeout(10):
+            with pytest.raises(StateError, match="redis keys failed: TimeoutError"):
+                await store.keys("*")
+        assert len(sent) == 3 and time.monotonic() - sent[-1] >= 0.29  # it had its time
+    finally:
+        await store.close()
 
 
 async def test_incr_window_always_has_ttl(redis_server: RedisServer,

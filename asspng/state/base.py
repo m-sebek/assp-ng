@@ -66,6 +66,8 @@ class StateStore(Protocol):
         """Return the keys matching a glob pattern, in unspecified order.
 
         Only the ``*`` and ``?`` wildcards are portable between ``MemoryStore`` and Redis.
+        It reads the names of all keys, which may take many seconds in Redis: only for commands
+        of the administrator, never for a mail session.
         """
         ...
 
