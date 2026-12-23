@@ -50,6 +50,7 @@ _PREFIXES = re.compile(r"(?:\s*(?:re|fwd|fw|aw|wg|sv|odp)\s*(?:\[\d*\]\s*)?:\s*)
 _SUBJECT_KEY_CHARS = 1000  # the subject is only hashed: its start is key enough
 _DIGITS = re.compile(r"\d+")
 _SPACE = re.compile(r"\s+")
+_NO_BYTE = re.compile("[\ud800-\udc7f\udd00-\udfff]")  # surrogateescape uses the others
 _HEADER_END = re.compile(rb"\r?\n\r?\n")
 # What a bounce or a read receipt brings back (spec 8.3): collected within these limits
 RETURNED_BLOCKS = 5
@@ -87,7 +88,9 @@ def _unfold(value: str) -> str:
 
 
 def _readable(text: str) -> str:
-    """Replace surrogate-escaped (non-UTF-8) bytes by U+FFFD."""
+    """Replace surrogate-escaped (non-UTF-8) bytes by U+FFFD, and the surrogates that stand
+    for no byte, as utf-7 decodes them."""
+    text = _NO_BYTE.sub("\ufffd", text)
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 

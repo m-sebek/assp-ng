@@ -733,3 +733,23 @@ def test_encoded_words_are_decoded_as_python_does() -> None:
 def test_an_unknown_charset_keeps_all_words_as_written(value: str) -> None:
     raw = value.replace("ž", "z\N{COMBINING CARON}").encode()
     assert parse(b"Subject: " + raw + b"\r\n\r\n").subject == raw.decode()
+
+
+@pytest.mark.parametrize("word", ["=?utf-7?q?Hi+2AA-?=", "=?utf-7?q?Hi+3/8-?=",
+                                  "=?unicode-escape?q?Hi=5Cud800?="])
+def test_a_surrogate_in_the_subject_does_not_end_the_parse(word: str) -> None:
+    """Some codecs decode to surrogates that stand for no byte."""
+    message = parse(f"Subject: {word} =?utf-8?b?xb7DqQ==?=\r\n\r\n{_MARKER}".encode())
+    assert message.subject == "Hi\ufffdžé" and message.body_text == _MARKER
+
+
+@pytest.mark.filterwarnings("ignore:invalid escape sequence:DeprecationWarning")
+@given(st.sampled_from(_CODEC_NAMES), st.binary(max_size=12) | st.sampled_from(
+    [b"+2AA-", b"+3/8-", b"\\udfff", b"\\N{x}"]))
+@example("utf_7", b"+2AA-")
+@example("utf_7", b"+3/8-")
+def test_no_encoded_word_ends_the_parse(charset: str, data: bytes) -> None:
+    word = f"=?{charset}?b?{base64.b64encode(data).decode()}?="
+    message = parse(f"Subject: {word}\r\nFrom: {word}\r\n\r\n{_MARKER}".encode())
+    assert message.body_text == _MARKER
+    message.subject.encode()  # text without surrogates
