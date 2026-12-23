@@ -82,19 +82,20 @@ no TLS.
 
 ASSP-NG keeps rate counters, penalty-box scores and the memory of sent messages in Redis. That
 memory takes the most space: about 20 MB for a server that sends 1000 messages a day to outside
-addresses, about 1 GB for one that sends 50 000 (see [performance.md](performance.md#sent-messages)).
+addresses, about 1 GB for one that sends 50 000 (see
+[performance.md](performance.md#sent-messages)).
 
 Redis serves requests while it persists data, because a forked child process writes the RDB
-snapshots. Only the fork itself stops Redis for a moment, and the more data, the longer. With 1 GB it
-took 20 ms on a development machine (2026-12-23); a virtual machine may need longer.
+snapshots. Only the fork itself stops Redis for a moment, and the more data, the longer. With 1 GB
+it took 20 ms on a development machine (2026-12-23); a virtual machine may need longer.
 `redis-cli info stats` shows the last pause in microseconds (`latest_fork_usec`). ASSP-NG waits for
 up to a second, so mail is only delayed by the pause. Leave some memory free as well: during a
 snapshot Redis keeps a second copy of whatever changes meanwhile.
 
 Without persistence a restart of Redis forgets the sent messages. Answers to them then get no trust,
-and vacation notices for them are marked. With `checks.backscatter.mode = "block"` even a real bounce
-is refused if the foreign server kept the `Message-ID` of your message but dropped the token line.
-Recommended setup:
+and vacation notices for them are marked. With `checks.backscatter.mode = "block"` even a real
+bounce is refused if the foreign server kept the `Message-ID` of your message but dropped the token
+line. Recommended setup:
 
 - Keep Debian's default RDB snapshots (the `save` lines in `/etc/redis/redis.conf`).
 - Optionally enable AOF with background fsync, in `/etc/redis/redis.conf`:
@@ -149,10 +150,10 @@ A file in `domain.d/` or `user.d/` holds only what differs from `default.toml`. 
 **If a setting holds for all your domains, put it into `default.toml`.** SMTP has one answer for a
 whole message, so ASSP-NG takes only recipients with the same settings together. When one message
 goes to recipients whose settings differ, the later ones get
-`452 4.5.3 Too many recipients, try again`, and the client has to send them the message again. A mail
-server does that by itself. A mail program shows its user an error instead. Your own users can meet
-it, too: somebody writes to a colleague in the domain with its own setting and, in the same message,
-to somebody outside. Outside addresses have the settings of `default.toml`.
+`452 4.5.3 Too many recipients, try again`, and the client has to send them the message again. A
+mail server does that by itself. A mail program shows its user an error instead. Your own users can
+meet it, too: somebody writes to a colleague in the domain with its own setting and, in the same
+message, to somebody outside. Outside addresses have the settings of `default.toml`.
 
 Only the settings of greylisting, of spam traps and of the automatic whitelist (`checks.greylist.*`,
 `checks.spamtrap.*`, `whitelist.auto*`) may differ without this effect.
@@ -914,10 +915,10 @@ entries would count for every customer. Leave it at `user` unless the server bel
 organisation. The thief is also trusted when he answers the messages that he sent this way, from
 any address of the domain that he wrote to, for up to 90 days (see [Replies](#replies)). So after
 you change the password, look at the automatic entries, put the domains that he wrote to on the
-blacklist, and delete the entries. To blacklist only his address is not enough, because he can answer
-from another one of the same domain. You cannot blacklist the domain of a public mail provider. Set
-`trust.enabled = false` for the mailboxes instead until the 90 days are over: it ends this trust at
-once. `whitelist.auto = false` does not end it.
+blacklist, and delete the entries. To blacklist only his address is not enough, because he can
+answer from another one of the same domain. You cannot blacklist the domain of a public mail
+provider. Set `trust.enabled = false` for the mailboxes instead until the 90 days are over: it ends
+this trust at once. `whitelist.auto = false` does not end it.
 
 **What you should tell your users.** A read receipt that the mail client signs or encrypts looks
 like normal mail, and so does an unsubscribe request sent by mail. Both put the other side on the
@@ -956,11 +957,10 @@ from the penalty box.
   everybody. There the only secret is the `Message-ID` of your user's message. Whoever gets that
   message, for example because it was forwarded, can write to your user with this trust.
 - **Public mailing lists.** The archive of a list shows the `Message-ID` to everybody, and the
-  message in its raw form also shows the token (see
-  [below](#bounces-and-automatic-replies)). Whoever can send through the server of the list, for
-  example by writing to a list there, gets the trust of an answer to your user's message for 90 days
-  (`replies.days`). With the token anybody can make a forged bounce to that user that counts as
-  `valid`, for 14 days.
+  message in its raw form also shows the token (see [below](#bounces-and-automatic-replies)).
+  Whoever can send through the server of the list, for example by writing to a list there, gets the
+  trust of an answer to your user's message for 90 days (`replies.days`). With the token anybody can
+  make a forged bounce to that user that counts as `valid`, for 14 days.
 - **Aliases.** The memory belongs to the envelope address that the user sends from. If that is
   `jano@example.com` and the answer goes to the alias `novak@example.com`, it gets no trust, and an
   automatic reply to the alias is marked (see below).
@@ -1031,9 +1031,9 @@ each domain. So wait 14 days before you set `block` when
 - a web site has begun to send through ASSP-NG;
 - the proxy ran for some time before you put it in front of Postfix.
 
-If all your domains meet these conditions, leave `domain:example.com` out: the setting then goes into
-`default.toml`. With a setting for one domain, a mail program shows an error to a user who writes to
-that domain and to somebody else in one message, see
+If all your domains meet these conditions, leave `domain:example.com` out: the setting then goes
+into `default.toml`. With a setting for one domain, a mail program shows an error to a user who
+writes to that domain and to somebody else in one message, see
 [Settings for one domain or mailbox](#settings-for-one-domain-or-mailbox).
 
 In `block` mode a message that brings back the header of a foreign message gets
@@ -1058,8 +1058,8 @@ Postfix can allow only the user's own addresses. Set this for the submission ser
 
 1. `smtpd_sender_login_maps` names a table with **every** address that your users send from, aliases
    included, and the logins that may use it. With the restriction of step 2 Postfix refuses (`553`)
-   a user who is logged in and sends from an address that is not in the table, so an incomplete table
-   stops the mail of your users. Clients without a login are not affected.
+   a user who is logged in and sends from an address that is not in the table, so an incomplete
+   table stops the mail of your users. Clients without a login are not affected.
 2. `reject_authenticated_sender_login_mismatch` goes into `smtpd_sender_restrictions`, before
    `permit_mynetworks` and `permit_sasl_authenticated`. The first entry that matches decides, so it
    has no effect after them.

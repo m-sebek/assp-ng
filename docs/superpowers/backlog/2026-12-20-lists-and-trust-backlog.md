@@ -1,11 +1,12 @@
-# Subproject 2b, stage 1 (lists and trust) — deferred findings
+# Subproject 2b (lists and trust) — deferred findings
 
 | | |
 |---|---|
-| Source | Task reviews and their re-reviews, and the end-to-end tests of Task 14 |
-| Date | 2026-12-20 |
+| Source | Task reviews and their re-reviews, and the end-to-end tests of Task 14; for stage 2 the final reviews |
+| Date | 2026-12-20; stage 2 (section 8) 2026-12-23 |
 | Related | [Spec](../specs/2026-12-12-lists-and-trust-design.md) |
-| | [Plan](../plans/2026-12-12-lists-and-trust-stage1.md) |
+| | [Plan of stage 1](../plans/2026-12-12-lists-and-trust-stage1.md) |
+| | [Plan of stage 2](../plans/2026-12-22-replies-and-bounces-stage2.md) and its [rulings](../rulings/2026-12-23-replies-and-bounces-rulings.md) |
 | | [Subproject 2a backlog](2026-12-06-v1-checks-backlog.md) |
 
 The reviewers found these small issues, hardening ideas and test gaps and deliberately left them
@@ -113,3 +114,19 @@ in section 1 may be its cause (T8).
 - A recipient refused by the score limit at `RCPT TO` gets no `refused=` in the maillog.
 - Two lines `Task was destroyed but it is pending` (`asspng/checks/lookups.py`) were seen in one run
   of `tests/unit/checks` and not traced.
+
+## 8. Stage 2 (replies and bounces)
+
+- `asspng/checks/message.py` has over 770 lines. The part that reads returned messages (`_Returns`,
+  `_returns`, `_message_of` and their helpers) deserves a module of its own. `_refers_to` in
+  `asspng/checks/backscatter.py` encodes the text of the returned headers only to parse it again: the
+  new module could hand over their `Message-ID` as well (final review).
+- `find` in `asspng/replies/sent.py` loads whole hashes, up to 1000 marks for each of the ids. The
+  callers know which mailboxes and domains they will ask for, so an `HMGET` of these marks would do
+  (final review).
+- A message of a logged-in user is split (`452 4.5.3`) when its recipients differ in the settings of
+  checks that do not apply to him, such as `checks.backscatter.mode`. A mail program shows that as an
+  error. The fingerprint of the policy (core design 4.11) could leave out the checks that the session
+  is exempt from. The guide warns until then (final review, ruling F24).
+- No test measures the whole delay of a reply or a bounce while every operation of the state store
+  hangs, with `same_subject` on. It should be about two seconds (final review, ruling F25).
