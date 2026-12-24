@@ -206,7 +206,8 @@ class Part:
 @dataclass(frozen=True)
 class Structure:
     parts: tuple[Part, ...]  # as they are written: a container before what it holds
-    doubtful: bool  # other programs may read the message in another way
+    # What other programs may read in another way: the message, or an encoded one in it (decoded)
+    unclear: tuple[bytes, ...]
     exceeded: str  # the limit that the message passed, or ""
 
 
@@ -262,7 +263,7 @@ def read_structure(data: bytes) -> Structure:
         reader.read(data)
     except _Stop:
         pass
-    return Structure(tuple(reader.parts), reader.doubtful, reader.exceeded)
+    return Structure(tuple(reader.parts), tuple(reader.unclear), reader.exceeded)
 
 
 # --- reading -------------------------------------------------------------------------------
@@ -293,7 +294,8 @@ class _Reader:
 
     def __init__(self) -> None:
         self.parts: list[Part] = []
-        self.doubtful = False
+        self.unclear: list[bytes] = []
+        self.doubtful = False  # whether the message that is being read is unclear
         self.exceeded = ""
         self._count = 0  # parts, and delimiters without a part behind them
         self._dashed_lines = 0
@@ -302,7 +304,18 @@ class _Reader:
              holder: Part | None = None) -> None:
         """Read ``message``, which is within ``level`` others, ``encoded`` of them encoded;
         ``holder`` is the part that holds it."""
-        text = _Text(self, message)
+        outer, self.doubtful = self.doubtful, False
+        try:
+            self._read(_Text(self, message), level, encoded, holder)
+        except _Stop:
+            outer = True  # the rest of the message around it is not read either
+            raise
+        finally:
+            if self.doubtful:
+                self.unclear.append(message)
+            self.doubtful = outer
+
+    def _read(self, text: _Text, level: int, encoded: int, holder: Part | None) -> None:
         start: int | None = 1
         while start is not None:
             self._count_part()
@@ -321,6 +334,9 @@ class _Reader:
             if part.container and level + len(text.frames) >= MAX_LEVELS:
                 self.exceed(f"more than {MAX_LEVELS} levels")
                 raise _Stop
+            if (body == header_end < len(text.data) and not text.has_delimiter_at(body)
+                    and delimiter is None and (part.holds_message or part.encoding == "base64")):
+                self.doubtful = True  # does the body begin with this line that is no field?
             if frame is not None:
                 if delimiter is not None:
                     self.doubtful = True  # it ends before anything can begin in it

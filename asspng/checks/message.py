@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, BinaryIO
 from asspng.checks.base import Unevaluated, wait_budget
 from asspng.checks.mime import (
     BASE64,
+    MAX_ENCODED_LEVELS,
     MAX_PARTS,
     Part,
     Structure,
@@ -180,10 +181,10 @@ class _Text:
         return "\n".join(self._texts)[:self._room]
 
 
-def _body_text(structure: Structure, raw: bytes, charsets: Sequence[str], room: int) -> str:
-    """The text that a reader of the message ``raw`` sees (message reading design, 4): first
-    what is shown as the message, then what is attached to it as text, and of a doubtful
-    message also what else can be read in its body."""
+def _body_text(structure: Structure, charsets: Sequence[str], room: int) -> str:
+    """The text that a reader of the message sees (message reading design, 4): first
+    what is shown as the message, then what is attached to it as text, and at last what else
+    can be read where the message is unclear."""
     text = _Text(room)
     leaves = [part for part in structure.parts if not part.container]
     for part in leaves:
@@ -195,26 +196,31 @@ def _body_text(structure: Structure, raw: bytes, charsets: Sequence[str], room: 
         if part.is_report or part.is_text:
             for other in part.other_readings():
                 text.add(other, part.charset)
-    if structure.doubtful and not text.is_full:
-        body = header_and_body(raw)[1]
-        readings = [*_without_structure(raw.lower(), body), body]
-        named = next((name for name in map(_codec, charsets)
-                      if codecs.lookup(name).name not in ("ascii", "utf-8")), "")
+    named = next((name for name in map(_codec, charsets)
+                  if codecs.lookup(name).name not in ("ascii", "utf-8")), "")
+    for message in structure.unclear:
+        if text.is_full:
+            break
+        body = header_and_body(message)[1]
+        readings = [*_without_structure(message.lower(), body), body]
         for found, charset in product(readings, filter(None, ("utf-8", named))):
             if found is not body or _decode(body, charset).strip() not in str(text):
                 text.add(found, charset)
     return str(text)
 
 
-def _without_structure(names: bytes, body: bytes) -> Iterator[bytes]:
+def _without_structure(names: bytes, body: bytes, levels: int = MAX_ENCODED_LEVELS
+                       ) -> Iterator[bytes]:
     """What the encodings named in ``names`` make of ``body``, wherever its parts are: every
-    paragraph that is text in base64, then all of it as quoted-printable."""
-    if b"base64" in names:
+    paragraph that is text in base64 (it may hold encoded text again), then all of it as
+    quoted-printable."""
+    if b"base64" in names and levels:
         for paragraph in map(bytes.strip, _PARAGRAPH_END.split(body)):
             if len(paragraph) >= _MIN_BASE64:
                 found = decode_base64(paragraph)
                 if _is_text(paragraph, found):
                     yield found
+                    yield from _without_structure(found.lower(), found, levels - 1)
     if b"quoted-printable" in names:
         yield binascii.a2b_qp(body)
 
@@ -227,11 +233,11 @@ def _is_text(written: bytes, found: bytes) -> bool:
     return len(found) >= 64 or len(written.translate(None, _BASE64_LINES)) * 20 <= len(written)
 
 
-def _charsets(structure: Structure, raw: bytes) -> tuple[str, ...]:
+def _charsets(structure: Structure) -> tuple[str, ...]:
     found = [part.charset for part in structure.parts if part.charset]
-    if structure.doubtful:
-        named = (match[1].decode("ascii").lower() for match in _CHARSET.finditer(raw))
-        found += dict.fromkeys(name for name in islice(named, MAX_PARTS) if name not in found)
+    named = (match[1].decode("ascii").lower() for message in structure.unclear
+             for match in _CHARSET.finditer(message))
+    found += dict.fromkeys(name for name in islice(named, MAX_PARTS) if name not in found)
     return tuple(found)
 
 
@@ -284,13 +290,13 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
     try:
         structure = read_structure(raw)
     except Exception:  # a defect of the reader must not hide the text
-        structure = Structure((), True, "")
+        structure = Structure((), (raw,), "")
     fields = tuple((name.decode("ascii"), unfold(value.decode("ascii", "surrogateescape")))
                    for name, value in header_fields(header))
     values: dict[str, list[str]] = {}
     for name, value in fields:
         values.setdefault(name.lower(), []).append(value)
-    charsets = _charsets(structure, raw)
+    charsets = _charsets(structure)
     returned, original_ids = _returns(structure.parts)
     # the From: fields as the author reader finds them (obs-from and UTF-8 included)
     authors_values = _from_values(header)
@@ -300,7 +306,7 @@ def parse_message(reader: BinaryIO, max_body_bytes: int,
         from_addresses=from_addresses(authors_values),
         from_fields=len(authors_values),
         received=tuple(values.get("received", [])),
-        body_text=_body_text(structure, raw, charsets, max(0, max_body_bytes)),
+        body_text=_body_text(structure, charsets, max(0, max_body_bytes)),
         charsets=charsets,
         header_text=unfold(header.decode("ascii", "surrogateescape")),
         returned=returned,

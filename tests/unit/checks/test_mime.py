@@ -39,7 +39,7 @@ def leaves(data: bytes) -> list[tuple[str, bytes]]:
 def clean(data: bytes) -> Structure:
     """The structure of a message that can be read in one way only."""
     found = read_structure(data)
-    assert not found.doubtful and not found.exceeded
+    assert not found.unclear and not found.exceeded
     return found
 
 
@@ -104,7 +104,7 @@ def test_a_line_that_is_no_field_ends_the_header() -> None:
     """As Python, Postfix and Dovecot read it. Others read on to the empty line."""
     rest = b"no field\r\nContent-Type: image/png\r\n\r\nx"
     found = read_structure(multipart(b"Content-Type: text/html\r\n" + rest))
-    assert found.doubtful and found.parts[1].body == rest
+    assert found.unclear and found.parts[1].body == rest
     inner = b"Content-Type: multipart/mixed; boundary=C\r\n--C\r\n" + TEXT + b"\r\ntwo"
     assert leaves(multipart(inner)) == [("text/plain", b"two")]
 
@@ -168,7 +168,7 @@ def test_a_message_that_only_claims_to_be_encoded_is_read_as_it_is() -> None:
     raw = multipart(b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n"
                     b"Subject: in\r\n\r\nplain")
     found = read_structure(raw)
-    assert found.doubtful and found.parts[1].enclosed == b"Subject: in\r\n"
+    assert found.unclear and found.parts[1].enclosed == b"Subject: in\r\n"
     assert leaves(raw) == [("text/plain", b"plain")]
 
 
@@ -308,7 +308,24 @@ def test_no_doubt_about_ordinary_mail() -> None:
         "odd-line", "odd-line-main", "blank-first", "two-types", "two-encodings", "blank-in-type",
         "odd-type", "encoding-list", "unknown-encoding", "message-not-in-base64"])
 def test_doubt(raw: bytes) -> None:
-    assert read_structure(raw).doubtful
+    assert read_structure(raw).unclear == (raw,)
+
+
+def test_only_the_message_with_the_doubt_is_unclear() -> None:
+    inner = b"Subject: in\r\nContent-Type: multipart/mixed\r\n\r\nx"
+    holder = (b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+              + base64.encodebytes(inner))
+    raw = multipart(holder, TEXT + b"\r\nafter")
+    assert read_structure(raw).unclear == (inner,)
+    raw = raw.replace(b'"B"', b'"B"; boundary=C')
+    assert read_structure(raw).unclear == (inner, raw)
+
+
+def test_a_limit_leaves_everything_around_it_unread() -> None:
+    inner = nested(100)
+    raw = multipart(b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+                    + base64.encodebytes(inner), TEXT + b"\r\nafter")
+    assert read_structure(raw).unclear == (inner, raw)
 
 
 # --- limits --------------------------------------------------------------------------------
@@ -341,9 +358,9 @@ def encoded(levels: int) -> bytes:
 def test_limits(make: object, limit: int, what: str) -> None:
     assert callable(make)
     at_limit = read_structure(make(limit))
-    assert at_limit.exceeded == "" and not at_limit.doubtful
+    assert at_limit.exceeded == "" and not at_limit.unclear
     above = read_structure(make(limit + 1))
-    assert above.exceeded == what and above.doubtful
+    assert above.exceeded == what and above.unclear
     assert len(above.parts) <= mime.MAX_PARTS
 
 

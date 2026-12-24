@@ -32,6 +32,7 @@ from asspng.checks.message import ParsedMessage, normalize_subject, parse_messag
 from asspng.checks.mime import ParameterMessage
 from asspng.checks.pool import CheckPool
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
+from tests.support.broken_mail import TEXT, broken_message
 from tests.support.python_mail import ordinary_message, python_reading, without_empty_lines
 from tests.support.timing import scaled
 from tests.unit.checks.test_mime import HOSTILE, PIECES, fill
@@ -906,6 +907,38 @@ def test_a_charset_with_more_than_its_name(written: str) -> None:
     assert len(message.charsets) == 1 and "windows-1251" in message.charsets[0]
 
 
+@pytest.mark.parametrize("levels", [1, 2, 4])
+@pytest.mark.parametrize("shape", _DOUBTFUL)
+def test_several_readings_within_encoded_messages(shape: str, levels: int) -> None:
+    raw = _DOUBTFUL[shape](_IN_BASE64 + b"\r\n" + _B64)
+    for _ in range(levels):
+        raw = (b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+               + base64.encodebytes(raw))
+    assert _MARKER in parse(raw).body_text
+
+
+def test_encoded_messages_in_a_message_with_several_readings() -> None:
+    inner = with_part(_IN_QP + b"\r\nCh=65ap p=\r\nills")
+    for _ in range(3):
+        inner = with_part(b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64"
+                          b"\r\n\r\n" + base64.encodebytes(inner))
+    assert _MARKER in parse(inner.replace(b"boundary=B", b"boundary=C", 1)).body_text
+
+
+@pytest.mark.parametrize("line", [b"no field", b"no field\r\nX-A: b", b"a"])
+def test_a_line_without_a_colon_in_front_of_base64(line: bytes) -> None:
+    raw = with_part(_IN_BASE64 + line + b"\r\n\r\n" + _B64)
+    assert _MARKER in parse(raw).body_text
+    assert _MARKER in parse(with_part(_IN_BASE64 + _B64)).body_text  # the empty line is missing
+
+
+@pytest.mark.parametrize("line", [b"no field", b"--x"])
+def test_a_line_without_a_colon_in_front_of_a_message(line: bytes) -> None:
+    raw = with_part(b"Content-Type: message/rfc822\r\n" + line + b"\r\n\r\nSubject: in\r\n"
+                    + _IN_BASE64 + b"\r\n" + _B64)
+    assert _MARKER in parse(raw).body_text
+
+
 def test_the_charsets_of_a_message_with_several_readings() -> None:
     text = "Lacné pilulky".encode("windows-1250")
     raw = with_part(b'Content-Type: text/plain; charset="Windows-1250"\r\n\r\n' + text,
@@ -1100,6 +1133,17 @@ def test_a_hostile_subject_is_read_in_bounded_time(subject: bytes) -> None:
     started = time.perf_counter()
     parse(raw)
     assert time.perf_counter() - started < scaled(0.3)
+
+
+# --- any structure -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("seed", range(20))
+def test_no_structure_hides_the_text(seed: int) -> None:
+    rng = random.Random(seed)
+    for _ in range(200):
+        raw = broken_message(rng)
+        message = parse(raw, max_body=65536)
+        assert TEXT.decode() in message.body_text and message.exceeded == "", raw
 
 
 # --- ordinary mail -------------------------------------------------------------------------

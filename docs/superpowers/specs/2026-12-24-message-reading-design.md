@@ -36,8 +36,9 @@ parameters; those get bounded input.
 
 ## 3. The reader (`asspng/checks/mime.py`)
 
-`read_structure(data)` returns a `Structure`: the parts in the order they are written, `doubtful`,
-and `exceeded` (what limit was passed, or "").
+`read_structure(data)` returns a `Structure`: the parts in the order they are written, `unclear` (the
+messages that can be read in another way: this one, or encoded ones in it), and `exceeded` (what
+limit was passed, or "").
 
 **Structure.** As RFC 2045 and 2046 say, and as Python's parser reads ordinary mail:
 
@@ -64,12 +65,12 @@ far below them.
 | parameters of one field | 1000 | only the first 1000 are read |
 | lines that begin with `--`, looked at as delimiters | 100,000 | reading stops |
 
-**Doubt.** `doubtful` is set when a limit was passed, and wherever mail programs may read the
-structure differently: a multipart that has no usable boundary or in which no part begins; a
+**Doubt.** A message is unclear when a limit was passed in it, and wherever mail programs may read
+its structure differently: a multipart that has no usable boundary or in which no part begins; a
 delimiter line with something after it, a repeated one, or one after the end of its multipart; a
-boundary that is not cleanly written; a header that starts with a blank; content fields behind a line
-that is no field; content fields that contradict each other or name no known type or encoding; an
-encoded message that is not clean.
+boundary that is not cleanly written; a header that starts with a blank; a line that is no field in
+front of content fields, of base64 or of an enclosed message; content fields that contradict each
+other or name no known type or encoding; an encoded message that is not clean.
 
 ## 4. The text (`asspng/checks/message.py`)
 
@@ -78,17 +79,17 @@ encoded message that is not clean.
 1. the text parts of the message (`text/*` and `application/xhtml+xml`);
 2. text sent as an attachment, the machine-readable reports, and other readings of base64 that is not
    cleanly written: without regard to padding, and as it is written;
-3. of a doubtful message, also its body read without any structure: every paragraph that decodes from
-   base64 to text, the body decoded from quoted-printable, and the body as it is written. The first
-   two only if the message names that encoding at all; the last only if it is not there already.
-   Each is read in UTF-8 and in the first other charset that the message names.
+3. of each unclear message also its body, read without any structure: every paragraph that decodes
+   from base64 to text (what it holds in turn, too), the body decoded from quoted-printable, and the
+   body as it is written. The first two only if the message names that encoding at all; the last only
+   if it is not there already. Each is read in UTF-8 and in the first other charset that is named.
 
 So nothing of steps 2 and 3 takes room from the text of the message.
 
 Base64 is decoded as far as it goes: characters outside the alphabet are left out, padding in the
 middle ends a group and not the text, and a single character left over is dropped. Text is decoded
 with the first word of its `charset`; `punycode` and `idna` are never used (they are for domain
-names). Of a doubtful message, `charsets` holds every charset that is named anywhere.
+names). Of an unclear message, `charsets` holds every charset that is named anywhere.
 
 Encoded words are decoded in the first 64 KiB of the subject; a language tag (RFC 2231) is allowed.
 
