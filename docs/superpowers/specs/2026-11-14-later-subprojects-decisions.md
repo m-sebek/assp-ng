@@ -10,6 +10,11 @@
 > [v1 checks design](2026-11-18-v1-checks-design.md) (ASSP v1's checks plus SPF, DKIM and
 > DMARC).
 
+> **Note (2026-12-24):** Subproject 3 is built in three parts: 3a
+> [links, attachments and antivirus](2026-12-24-links-and-attachments-design.md), which also reads
+> `winmail.dat` for the checks, 3b Bayes (section 6) and 3c marketing mail (section 8). The
+> conversion of `winmail.dat` in the delivered message (section 7) is still open.
+
 This document records decisions made while designing subproject 1 that belong to later
 subprojects, so they are not lost. Each subproject's own design document will refine them.
 
