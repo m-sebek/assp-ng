@@ -534,7 +534,7 @@ def test_punycode_is_never_decoded(raw: bytes) -> None:
 def test_punycode_is_an_unknown_charset() -> None:
     message = parse(b"Subject: =?PunyCode*en?q?abc-?=\r\n"
                     b"Content-Type: text/plain; charset=PunyCode\r\n\r\nplain-text-")
-    assert message.subject == "=?PunyCode*en?q?abc-?="
+    assert message.subject == "abc-"  # in UTF-8, as the body
     assert message.body_text == "plain-text-" and message.charsets == ("punycode",)
 
 
@@ -741,7 +741,7 @@ def test_unknown_charset_names_are_not_kept() -> None:
                      f"{parts}--B--\r\n").encode())
     parse(f"Subject: =?utf-8?q?a?= {words}\r\n\r\n".encode())
     parse(report(f"text/rfc822-headers; charset={names[1]}", b"Subject: a\r\n"))
-    assert message.subject == words and message.charsets[::2] == tuple(names)
+    assert message.subject == "a" * len(names) and message.charsets[::2] == tuple(names)
     kept = [name for name in encodings._cache if "none" in name]  # type: ignore[attr-defined]
     assert kept == []
 
@@ -767,11 +767,19 @@ def test_every_spelling_of_every_charset_is_decoded_as_python_does() -> None:
     assert wrong == []
 
 
-def python_reads(value: str) -> str:
+def python_reads(charset: str, data: bytes) -> str:
+    """Python's reading of a word; what its charset cannot read is replaced, and without a known
+    charset the word is in UTF-8, as in the body of a message."""
+    charset = charset.strip().replace(" ", "-")
+    codec = email.charset.Charset(charset).input_codec
+    if not charset or codec in (None, "punycode", "idna", "unknown-8bit"):  # None: ASCII
+        codec = "utf-8"
     try:
-        return str(email.header.make_header(email.header.decode_header(value)))
+        return str(email.header.make_header([(data, charset if codec != "utf-8" else codec)]))
+    except UnicodeDecodeError:
+        return data.decode(codec, "replace")
     except (LookupError, ValueError):
-        return value
+        return data.decode("utf-8", "replace")
 
 
 @pytest.mark.filterwarnings("ignore:invalid escape sequence:DeprecationWarning")
@@ -783,8 +791,7 @@ def test_encoded_words_are_decoded_as_python_does() -> None:
     for charset in sorted({charset for name in names for charset in spellings(name)}):
         for data in (b"Hello", b"\xe1\xc8", "日本".encode("iso-2022-jp")):
             value = f"a =?{charset}?b?{base64.b64encode(data).decode()}?= b"
-            never = charset.strip().lower() in ("punycode", "idna")
-            expected = value if never else python_reads(value)
+            expected = f"a {python_reads(charset, data)} b"
             if parse(f"Subject: {value}\r\n\r\n".encode()).subject != expected:
                 wrong.append((charset, data))
     assert wrong == []
@@ -792,10 +799,22 @@ def test_encoded_words_are_decoded_as_python_does() -> None:
 
 @pytest.mark.parametrize("value", [
     "=?x-unk?q?one?= =?utf-8?q?two?=", "=?utf-8?q?one?= =?x-unk?q?two?=",
-    "=?utf-8?q?one?= =?base64?q?two?=", "=?utf-8?q?one?= =?ž?q?two?="])
-def test_an_unknown_charset_keeps_all_words_as_written(value: str) -> None:
+    "=?utf-8?q?one?= =?base64?q?two?=", "=?utf-8?q?one?= =?ž?q?two?=",
+    "=?utf-8?b?A?= =?utf-8?b?b25ldHdv?=", "=?utf-8?b?b25lA?= =?utf-8?b?dHdv?="])
+def test_a_broken_word_does_not_hide_the_others(value: str) -> None:
     raw = value.replace("ž", "z\N{COMBINING CARON}").encode()
-    assert parse(b"Subject: " + raw + b"\r\n\r\n").subject == raw.decode()
+    assert parse(b"Subject: " + raw + b"\r\n\r\n").subject == "onetwo"
+
+
+def test_raw_letters_beside_an_encoded_word() -> None:
+    raw = "Subject: Žltý =?utf-8?q?k=C3=B4=C5=88?= a kôň\r\n\r\n".encode()
+    assert parse(raw).subject == "Žltý kôň a kôň"
+    assert parse(raw.replace("kôň".encode(), b"\xff")).subject == "Žltý kôň a \ufffd"
+
+
+def test_an_address_in_a_word_beside_a_broken_one() -> None:
+    raw = b"From: =?utf-8?b?A?= =?utf-8?q?ceo=40bank.example?=\r\n\r\n"
+    assert parse(raw).from_addresses == ("ceo@bank.example",)
 
 
 @pytest.mark.parametrize("word", ["=?utf-7?q?Hi+2AA-?=", "=?utf-7?q?Hi+3/8-?=",
@@ -1070,18 +1089,18 @@ def test_a_language_tag_in_an_encoded_word(word: str) -> None:
     assert parse(f"Subject: {word}\r\n\r\n".encode()).subject == _MARKER
 
 
-def test_a_word_in_idna_is_not_decoded() -> None:
+def test_idna_is_an_unknown_charset() -> None:
     """A charset for domain names; its decoder is slow."""
-    assert parse(b"Subject: =?idna?q?xn--tda?=\r\n\r\n").subject == "=?idna?q?xn--tda?="
+    assert parse(b"Subject: =?idna?q?xn--tda?=\r\n\r\n").subject == "xn--tda"
     assert parse(b"Content-Type: text/plain; charset=idna\r\n\r\nxn--tda").body_text == "xn--tda"
 
 
 def test_a_very_long_subject_is_decoded_at_its_start() -> None:
     word = b"=?utf-8?q?Cheap_pills?= "
-    subject = parse(b"Subject: " + word + b"and " + word * 10_000 + b"\r\n\r\nx").subject
+    subject = parse(b"Subject: " + word + b"and " + word * 13_000 + b"\r\n\r\nx").subject
     assert subject.startswith(f"{_MARKER} and {_MARKER}{_MARKER}")
     assert subject.endswith("=?utf-8?q?Cheap_pills?=")
-    assert subject.count(_MARKER) > 2000
+    assert subject.count(_MARKER) > 10_000
 
 
 # --- the returned header of a bounce ------------------------------------------------------

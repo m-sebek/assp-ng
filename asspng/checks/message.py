@@ -10,14 +10,12 @@ from __future__ import annotations
 import asyncio
 import binascii
 import codecs
-import email.charset
-import email.header
 import email.utils
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import islice, product
-from typing import TYPE_CHECKING, Any, BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 from asspng.checks.base import Unevaluated, wait_budget
 from asspng.checks.mime import (
@@ -26,8 +24,9 @@ from asspng.checks.mime import (
     MAX_PARTS,
     Part,
     Structure,
+    codec_of,
     decode_base64,
-    has_codec,
+    decode_text,
     header_and_body,
     header_fields,
     read_structure,
@@ -35,7 +34,7 @@ from asspng.checks.mime import (
 )
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net
-from asspng.checks.words import encoded_words
+from asspng.checks.words import decode_words
 from asspng.smtp.address import (
     AddressError,
     has_valid_a_labels,
@@ -68,16 +67,13 @@ _MESSAGE_RETURNS = frozenset({"message/rfc822", "message/global", "message/rfc82
                               "message/global-headers"})
 _NOTIFICATIONS = frozenset({"message/disposition-notification",
                             "message/global-disposition-notification"})
-# So much of a subject is decoded: Python's reader of encoded words is quadratic
-_DECODED_SUBJECT_CHARS = 64 * 1024
-# The charset of an encoded word with a language tag (RFC 2231 5)
-_LANGUAGE = re.compile(r"=\?([^?*]*+)\*[^?]*+\?(?=[bBqQ]\?)")
+# So much of a subject is decoded: as much as the session reads of a header
+_DECODED_SUBJECT_CHARS = 256 * 1024
 # A body read without its structure: empty lines end a paragraph, and dashes at a line's start
 _PARAGRAPH_END = re.compile(rb"\r?\n(?:--|(?:[ \t]*+\r?\n)++)")
 _MIN_BASE64 = 8  # shorter paragraphs are words
 _BASE64_LINES = BASE64 + b"=\r\n"
 _CONTROLS = bytes(set(range(32)) - set(b"\t\n\f\r\x1b"))  # iso-2022 text has escapes
-_FIRST_WORD = re.compile(r"""[\s"']*+([^\s;"'()]++)""")
 _CHARSET = re.compile(rb"charset\*?[ \t]*+=[ \t]*+\"?([!#-&(-:<-~]{1,64})", re.IGNORECASE)
 
 
@@ -104,33 +100,11 @@ def _readable(text: str) -> str:
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-_UNDECODED = "unknown-8bit"  # the email package's own name for bytes of an unknown charset
-
-
-def _known_words(value: str) -> Iterator[tuple[Any, str | None]]:
-    """The RFC 2047 words of ``value``, up to the first one with an unknown charset: there it
-    raises."""
-    for word, charset in encoded_words(value):
-        codec = email.charset.Charset(charset).input_codec if charset else None
-        if codec and codec != _UNDECODED and not has_codec(codec):
-            raise LookupError("unknown charset")
-        yield word, charset
-
-
-def _decode_words(value: str) -> str:
-    """``value`` with its RFC 2047 encoded words decoded; raises for what does not decode."""
-    return str(email.header.make_header(_known_words(_LANGUAGE.sub(r"=?\1?", value))))
-
-
 def _decode_subject(value: str) -> str:
     end = len(value)
     if end > _DECODED_SUBJECT_CHARS:
         end = value.rfind(" ", 0, _DECODED_SUBJECT_CHARS) + 1 or _DECODED_SUBJECT_CHARS
-    try:
-        text = _decode_words(value[:end]) + value[end:]
-    except Exception:  # unknown charset, bad padding, undecodable bytes
-        text = value
-    return _readable(text)
+    return _readable(decode_words(value[:end]) + value[end:])
 
 
 def _listed_addresses(values: Sequence[str]) -> tuple[str, ...]:
@@ -144,25 +118,6 @@ def _listed_addresses(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _codec(charset: str) -> str:
-    """The charset that text is decoded with: ``charset``, or the first word in it (a comment
-    may follow, or a parameter without its semicolon). UTF-8 if that is unknown, or ASCII: text
-    with other bytes in it is in UTF-8 most of the time."""
-    if not has_codec(charset):
-        word = _FIRST_WORD.match(charset)
-        charset = word[1] if word else ""
-    if has_codec(charset) and codecs.lookup(charset).name != "ascii":
-        return charset
-    return "utf-8"
-
-
-def _decode(data: bytes, charset: str) -> str:
-    try:
-        return data.decode(_codec(charset), "replace")
-    except Exception:  # a codec that cannot replace what it does not know
-        return data.decode("utf-8", "replace")
-
-
 class _Text:
     """The text that the rules are searched in: at most ``room`` characters."""
 
@@ -173,7 +128,7 @@ class _Text:
 
     def add(self, data: bytes, charset: str) -> None:
         if not self.is_full:
-            text = _decode(data, charset)[:self._room - self._length]
+            text = decode_text(data, charset)[:self._room - self._length]
             self._texts.append(text)
             self._length += len(text) + 1
 
@@ -200,7 +155,7 @@ def _body_text(structure: Structure, charsets: Sequence[str], room: int) -> str:
         if part.is_report or part.is_text:
             for other in part.other_readings():
                 text.add(other, part.charset)
-    named = next((name for name in map(_codec, charsets)
+    named = next((name for name in map(codec_of, charsets)
                   if codecs.lookup(name).name != "utf-8"), "")
     for message in structure.unclear:
         if text.is_full:
@@ -208,7 +163,7 @@ def _body_text(structure: Structure, charsets: Sequence[str], room: int) -> str:
         body = header_and_body(message)[1]
         readings = [*_without_structure(message.lower(), body), body]
         for found, charset in product(readings, filter(None, ("utf-8", named))):
-            if found is not body or _decode(body, charset).strip() not in str(text):
+            if found is not body or decode_text(body, charset).strip() not in str(text):
                 text.add(found, charset)
     return str(text)
 
@@ -403,21 +358,12 @@ def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
     found = _candidates("\n".join(values))
     if found or not within:
         return found
-    return _candidates("\n".join(_decoded(value) for value in values))
+    return _candidates("\n".join(decode_words(unfold(value)) for value in values))
 
 
 def _candidates(text: str) -> tuple[str, ...]:
     return tuple(f"{(m.group(1) or '')[-_LOCAL_MAX:]}@{m.group(2).lower()}"
                  for m in _CANDIDATE.finditer(text))
-
-
-def _decoded(value: str) -> str:
-    """``value`` with its RFC 2047 encoded words decoded (as it is when it has none or they
-    do not decode)."""
-    try:
-        return _decode_words(unfold(value))
-    except Exception:  # unknown charset, bad padding
-        return value
 
 
 def _from_values(header: bytes) -> list[str]:

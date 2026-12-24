@@ -31,3 +31,8 @@ out: what was decided, why, and what it costs if wrong. The spec
   have let empty words push the readable ones behind it — a property test compares the result with
   Python's; the one difference is that a control character in a word does not end it — if wrong, a
   subject is decoded in another way than before.
+- Ruling M9 (user, 2026-12-24): every encoded word of a field is decoded as far as it goes, with the
+  rules for the text of a message (unknown charset: UTF-8), where one unreadable word used to leave
+  the whole field as written; raw letters beside a word are kept, and no blank is put between a word
+  and text that touches it, as mail programs show it — the checks judge what a recipient reads — if
+  wrong, a regex rule hits in a subject that it did not see before.

@@ -85,7 +85,8 @@ concern 2):
   - SPF coalescing per hanging zone, which would remove most of the SPF-lane cost in spec 10 (a);
   - hierarchical fairness (the /48 for queue order, /64 sub-shares) or letting a network exceed
     its share on a free slot when no other network waits (R35 review N4).
-- A linear RFC 2047 scanner (R35 review N6) would remove the 4 KiB bound: an encoded word that
+- A linear RFC 2047 scanner (R35 review N6; since 2026-12-24 there is one,
+  `asspng/checks/words.py`, not used for this yet) would remove the 4 KiB bound: an encoded word that
 hides the `@` in a `From:` longer than 4 KiB is still "no author" (spec 10 (c)).
 - Verify the relay-layout documentation against real MTAs (fix wave concern 6). The notes on qmail,
 CommuniGate and the Postfix, Exim and Sendmail settings come from the reviews, not from running

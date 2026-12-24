@@ -1,61 +1,60 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """RFC 2047 encoded words of a header field, read in a time that grows with its length only.
 
-Python's ``email.header.decode_header`` gives the same result for ordinary mail. But for every
-word that has no end it searches the rest of the field, in one call that holds the interpreter and
-with it the event loop, and it moves the whole rest of a list for every word it takes from it.
+Python's ``email.header.decode_header`` searches the rest of the field again for every word that
+has no end, in one call that holds the interpreter and with it the event loop. And it gives up on
+the whole field when it cannot read one word: a broken one would hide all the others.
 """
 from __future__ import annotations
 
-import binascii
-import email.base64mime
-import email.quoprimime
 import re
-from email.errors import HeaderParseError
+from collections.abc import Iterator
 from itertools import groupby
 
-_START = re.compile(r"=\?([^?]*+)\?([qQbB])\?")
+from asspng.checks.mime import decode_base64, decode_text
+
+# The charset may have a language tag (RFC 2231 5)
+_START = re.compile(r"=\?([^?*]*+)(?:\*[^?]*+)?\?([qQbB])\?")
 _END = "?="
+_LATIN = re.compile(r"latin[-_ ](?=\d)")  # latin-2 in mail, latin2 for Python's codecs
+_QUOTED = re.compile(rb"=([0-9A-Fa-f]{2})")
 
 
-def encoded_words(value: str) -> list[tuple[str | bytes, str | None]]:
-    """``value``, one unfolded field, as its words and the text between them: each with its
-    charset in lower case, or None for text. Words of one charset in a row are one, because some
-    programs split a character between them; the blanks between two words do not count. A value
-    without words is given back as it is. Raises ``HeaderParseError`` for a word whose base64
-    cannot be decoded.
+def decode_words(value: str) -> str:
+    """The text of ``value``, one unfolded field read as ASCII or UTF-8 with the other bytes as
+    surrogates (they stay in the result), as a mail program shows it. Every word is decoded as
+    far as it goes, as the text of a message is; one without an end is text.
 
-    Unlike Python's reader it takes no control character for the end of a line: a word that has
-    one in it is still a word."""
-    words: list[tuple[bytes, str | None]] = []
+    Words of one charset in a row are decoded as one, because some programs split a character
+    between them, and the blanks between two words do not count."""
+    read: list[str] = []
+    for charset, run in groupby(_pieces(value), key=lambda piece: piece[0]):
+        if charset is None:
+            read += (written for _, _, written in run)
+        else:
+            data = b"".join(_data(encoding, written) for _, encoding, written in run)
+            read.append(decode_text(data, _LATIN.sub("latin", charset)))
+    return "".join(read)
+
+
+def _pieces(value: str) -> Iterator[tuple[str | None, str, str]]:
+    """The words (charset, encoding, encoded text) and the text between them (None, "", text)."""
     text_from = 0
     while start := _START.search(value, text_from):
         end = value.find(_END, start.end())
         if end < 0:  # nor does any later word have an end
             break
         text = value[text_from:start.start()]
-        if not words:
-            text = text.lstrip()
-        if text and not (words and text.isspace()):
-            words.append((_raw(text), None))
-        words.append((_decoded(value[start.end():end], start[2]), start[1].lower()))
+        if text and not (text_from and text.isspace()):
+            yield None, "", text
+        yield start[1].lower(), start[2].lower(), value[start.end():end]
         text_from = end + len(_END)
-    if not words:
-        return [(value, None)]
     if text_from < len(value):
-        words.append((_raw(value[text_from:]), None))
-    return [(b"".join(word for word, _ in run), charset)
-            for charset, run in groupby(words, key=lambda word: word[1])]
+        yield None, "", value[text_from:]
 
 
-def _decoded(word: str, encoding: str) -> bytes:
-    if encoding in "qQ":
-        return _raw(email.quoprimime.header_decode(word))
-    try:
-        return email.base64mime.decode(word + "=" * (-len(word) % 4))
-    except binascii.Error:
-        raise HeaderParseError("Base64 decoding error") from None
-
-
-def _raw(text: str) -> bytes:
-    return text.encode("raw-unicode-escape")
+def _data(encoding: str, written: str) -> bytes:
+    raw = written.encode("utf-8", "surrogateescape")
+    if encoding == "b":
+        return decode_base64(raw)
+    return _QUOTED.sub(lambda match: bytes.fromhex(match[1].decode()), raw.replace(b"_", b" "))

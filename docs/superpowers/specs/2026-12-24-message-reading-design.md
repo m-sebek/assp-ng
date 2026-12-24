@@ -31,9 +31,8 @@ only. Message content never reaches a log line, a reason or an exception text.
 | 2 | Limits checked in front of Python's parser | Python compares each line with every open boundary, so the time is lines × depth: 1 MB of empty lines takes 1.0 s at depth 20. The limit would have to be lower than some real mail needs, and each repair of a broken message would have to rewrite it. |
 | 3 | Python's parser for tidy messages, ours for the rest | Two readers that can disagree, and more code than 1. |
 
-Python's `email` package still decodes the single encoded words and splits address lists and RFC 2231
-parameters; those get bounded input. A field is divided into its encoded words by a reader of our own
-(`asspng/checks/words.py`, ruling M8).
+Python's `email` package still splits address lists and RFC 2231 parameters; those get bounded input.
+Encoded words have a reader of our own (`asspng/checks/words.py`, rulings M8 and M9).
 
 ## 3. The reader (`asspng/checks/mime.py`)
 
@@ -92,7 +91,9 @@ middle ends a group and not the text, and a single character left over is droppe
 with the first word of its `charset`, and in UTF-8 when that is unknown or ASCII; `punycode` and
 `idna` are never used (they are for domain names). Of an unclear message, `charsets` holds every charset that is named anywhere.
 
-Encoded words are decoded in the first 64 KiB of the subject; a language tag (RFC 2231) is allowed.
+Encoded words are decoded in the first 256 KiB of the subject, as much as the session reads of a
+header; a language tag (RFC 2231) is allowed. Every word is decoded with the rules for text above, so
+a broken one never hides the others; one without an end is text.
 
 The returned header of a bounce (lists design 8.3) is the header of the enclosed message as the
 reader found it.

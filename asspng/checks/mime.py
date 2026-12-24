@@ -94,6 +94,28 @@ def has_codec(charset: str) -> bool:
     return codec._is_text_encoding and codec.name not in _NOT_FOR_MAIL
 
 
+_FIRST_WORD = re.compile(r"""[\s"']*+([^\s;"'()]++)""")
+
+
+def codec_of(charset: str) -> str:
+    """The charset that text is decoded with: ``charset``, or the first word in it (a comment
+    may follow, or a parameter without its semicolon). UTF-8 if that is unknown, or ASCII: text
+    with other bytes in it is in UTF-8 most of the time."""
+    if not has_codec(charset):
+        word = _FIRST_WORD.match(charset)
+        charset = word[1] if word else ""
+    if has_codec(charset) and codecs.lookup(charset).name != "ascii":
+        return charset
+    return "utf-8"
+
+
+def decode_text(data: bytes, charset: str) -> str:
+    try:
+        return data.decode(codec_of(charset), "replace")
+    except Exception:  # a codec that cannot replace what it does not know
+        return data.decode("utf-8", "replace")
+
+
 # One parameter of a field after the ";" before it, up to the next ";" outside quotes: what
 # Python takes for one, which counts the quotes in front of every ";" again
 _PARAMETER = re.compile(r';((?:[^;"\\]++|\\"?|"(?:[^"\\]++|\\"?)*+"?)*+)')
