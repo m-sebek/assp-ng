@@ -416,6 +416,10 @@ HOSTILE = {
     "odd lines": fill(b"", b"a b\n"),
     "headers without an end": fill(b"Content-Type: multipart/mixed; boundary=B\n\n",
                                    b"--B\na:\n"),
+    "an empty line at the end": fill(b"Content-Type: multipart/mixed; boundary=B\n\n" + b"".join(
+        b"--B\na:\n" for _ in range(900)), b"a:\n") + b"\n\n",
+    "a content field at the end": fill(b"Content-Type: multipart/mixed; boundary=B\n\n" + b"".join(
+        b"--B\na b\n" for _ in range(900)), b"a:\n") + b"content-type: a/b\n\n",
     "messages": fill(b"", b"Content-Type: message/rfc822\n\n"),
     "encoded messages": encoded(5)[:200] + b"QUFB" * (MB // 4),
     "encoded messages and dashes": encoded_levels(b"--x\n"),
