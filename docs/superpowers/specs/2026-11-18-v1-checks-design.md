@@ -137,6 +137,7 @@ in the user's production none was disabled (marked †).
 | `tls_bonus` | tlsValencePB | HEADER | score | −10 / 0 |
 | `same_subject` | DoSameSubject | HEADER | score | 150 / 150 |
 | `mail_loop` | detectMailLoop | HEADER | block | 0 / 0 |
+| `mime_limits` | (new, 2026-12-24) | BODY | block | 40 / 20; the structure passes a limit of the reader ([message reading design](2026-12-24-message-reading-design.md)) |
 | `regex_black` | DoBlackRe | BODY | block | 40 / 40 per weight unit |
 | `regex_bomb` | DoBombRe | BODY | score | 20 / 20 per weight unit |
 | `regex_header` | DoBombHeaderRe | HEADER | score | 20 / 20 per weight unit |
@@ -507,7 +508,9 @@ network lists, reloaded with the configuration):
   v1 `maxBombHits`). In `block` mode the check blocks when the summed weight reaches 1;
   below that it scores.
 - **Body text** means the decoded `text/*` parts (quoted-printable and base64, HTML as is) up to
-  `regex.max_body_bytes` (64 KiB) in total.
+  `regex.max_body_bytes` (64 KiB) in total; since 2026-12-24 also attached text, the reports in
+  bounces, and every reading of a message that is not written correctly
+  ([message reading design](2026-12-24-message-reading-design.md)).
 - **Matching uses `python3-regex` with a timeout** (`regex.search_timeout_ms`, 250 ms per
   file and message), in the regex worker processes (5.2, ruling R39), never in the proxy's
   threads: there each rule gave up the GIL for its search and waited for the interpreter's
@@ -603,7 +606,8 @@ known, at end of DATA.
 
 ### 5.2 Check thread pool, SPF lane, DKIM and regex worker processes
 
-The message parse is synchronous. It runs in one dedicated `ThreadPoolExecutor` with
+The message parse is synchronous; its time depends on the size of the message only (at most 1 MB is
+read), not on its structure (message reading design). It runs in one dedicated `ThreadPoolExecutor` with
 `pool.threads` threads; at most `pool.queue` jobs wait. pyspf is
 synchronous too and waits for DNS in its thread, so it runs in a pool of its own, the **SPF
 lane** (ruling R34, review B2: hanging SPF of four networks filled the shared pool and starved

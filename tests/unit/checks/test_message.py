@@ -34,7 +34,7 @@ from asspng.checks.pool import CheckPool
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
 from tests.support.python_mail import ordinary_message, python_reading, without_empty_lines
 from tests.support.timing import scaled
-from tests.unit.checks.test_mime import HOSTILE, PIECES
+from tests.unit.checks.test_mime import HOSTILE, PIECES, fill
 
 
 def parse(raw: bytes, max_body: int = 10_000, raw_limit: int = 1 << 20) -> ParsedMessage:
@@ -876,6 +876,7 @@ _DOUBTFUL: dict[str, Any] = {
     "text behind the delimiter": lambda part: with_part(part, delimiter=b"--B x"),
     "behind the last delimiter": lambda part: with_part(part, delimiter=b"--B--\r\n--B"),
     "a line without a colon": lambda part: with_part(b"no field\r\n" + part),
+    "a blank at the start": lambda part: with_part(b" " + part),
     "two types": lambda part: with_part(b"Content-Type: image/png\r\n" + part),
     "a line in the main header": lambda part: b"Subject: hi\r\nno field\r\n" + part,
     "an unknown main type": lambda part: with_part(part, b"multi part/mixed; boundary=B"),
@@ -1065,9 +1066,25 @@ def test_a_returned_header_block_is_read_wherever_the_read_limit_cuts_it() -> No
 
 # --- time ----------------------------------------------------------------------------------
 
-@pytest.mark.parametrize("shape", HOSTILE)
+# Messages without a boundary that name every encoding: they are read without their structure
+_LOOSE = (b"Subject: base64 quoted-printable\nContent-Type: multipart/mixed; "
+          b"charset=windows-1250\n\n")
+_SLOW = {**HOSTILE, **{f"without structure: {unit!r}": fill(_LOOSE, unit) for unit in (
+    b"AA==AA==\n\n", b"AAAAAAAA\n\n", b"abcdefgh\n\n", b"=41", b"\n", b"\n--", b"charset=x\n")},
+    **{charset: fill(f"Content-Type: text/plain; charset={charset}\n\n".encode(), unit)
+       for charset, unit in (("utf-7", b"+"), ("hz", b"~{"), ("iso-2022-kr", b"\x1b$)C\x0e"),
+                             ("unicode-escape", b"\\N{x}"))},
+    "receipts": fill(b"Content-Type: message/disposition-notification\n\n",
+                     b"Original-Message-ID: <1@x>\n"),
+    "returned messages": fill(b"Content-Type: multipart/mixed; boundary=B\n\n",
+                              b"--B\nContent-Type: message/rfc822\n\n" + b"a: b\n" * 200 + b"\n"),
+}
+
+
+@pytest.mark.filterwarnings("ignore:invalid escape sequence:DeprecationWarning")
+@pytest.mark.parametrize("shape", _SLOW)
 def test_a_hostile_message_is_read_in_bounded_time(shape: str) -> None:
-    raw = HOSTILE[shape]
+    raw = _SLOW[shape]
     started = time.perf_counter()
     parse(raw, max_body=65536)
     assert time.perf_counter() - started < scaled(0.5)

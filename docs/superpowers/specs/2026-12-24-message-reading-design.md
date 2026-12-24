@@ -67,8 +67,9 @@ far below them.
 **Doubt.** `doubtful` is set when a limit was passed, and wherever mail programs may read the
 structure differently: a multipart that has no usable boundary or in which no part begins; a
 delimiter line with something after it, a repeated one, or one after the end of its multipart; a
-boundary that is not cleanly written; content fields behind a line that is no field; content fields
-that contradict each other or name no known type or encoding; an encoded message that is not clean.
+boundary that is not cleanly written; a header that starts with a blank; content fields behind a line
+that is no field; content fields that contradict each other or name no known type or encoding; an
+encoded message that is not clean.
 
 ## 4. The text (`asspng/checks/message.py`)
 

@@ -370,6 +370,34 @@ assp-ng config check
 systemctl reload assp-ng-proxy
 ```
 
+### How messages are read
+
+The rules see a message as its reader does: every text part, decoded, wherever it is in the
+message. After the text of the message itself they also see text that is attached (`.txt`, `.csv`,
+`.html`) and the technical part of a bounce, so a rule can match in an attached text file, too. In
+all, they look at the first 1 MB of a message and at no more than `regex.max_body_bytes` characters
+of its text (default 64 KiB).
+
+Mail programs repair a message that is not written correctly, and not all of them in the same way.
+When a message can be read in several ways, the rules see each of them, and at the end the body as it
+is written.
+
+The structure of a message has fixed limits, far above ordinary mail: 100 levels of parts within
+parts (as in Postfix), 1000 parts, 1000 parameters in one header field, 5 encoded messages within
+each other, and 100,000 lines that begin with `--`. A message above a limit cannot be read to its
+end, so the check `mime_limits` refuses it for good: the sender gets
+`554 5.6.0 Message structure is too complex` and does not try again. This holds for senders on the
+whitelist, too, but not for trusted networks and authenticated users. The limits themselves cannot
+be changed. To deliver such messages, let the check only add its 40 points
+(`checks.mime_limits.msg_score`), for all or for one domain or mailbox:
+
+```
+assp-ng config set checks.mime_limits.mode score
+```
+
+The points alone mark the message with `X-ASSP-NG-Warning`; the rules then judge the part of it that
+could be read, and its body as it is written.
+
 ### DMARC action
 
 `dmarc.action` decides what a DMARC failure leads to. The default `score` adds the outcome
@@ -828,7 +856,7 @@ it. Trust changes what the checks count:
 | Words: `regex_black`, `regex_bomb`, `regex_header` | count | **points only** | **taken back** | **taken back** |
 | A badly set up server: `ptr`, `helo_format`, `sender_domain`, `early_talker`, `droplist` | count | count | **taken back** | **taken back** |
 | A forged sender: `spf`, `dkim`, `dmarc`, `local_spoof` | count | count | count | **taken back** |
-| **Never covered:** `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, `backscatter`, connection and message limits, the penalty box | count | count | count | count |
+| **Never covered:** `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, `backscatter`, `mime_limits`, connection and message limits, the penalty box | count | count | count | count |
 | Points taken off at the end | 30 | 30 | 30 | 30 |
 
 - "Taken back" means that the check adds no points and cannot refuse the message. "Points only"

@@ -295,6 +295,7 @@ def test_no_doubt_about_ordinary_mail() -> None:
     multipart(b"no field\r\nContent-Type: image/png\r\n\r\nx"),
     multipart(TEXT + b"no field\r\nContent-Transfer-Encoding: base64\r\n\r\naGk="),
     b"Subject: x\r\nno field\r\nContent-Type: text/html\r\n\r\nx",
+    multipart(b" Content-Transfer-Encoding: base64\r\n\r\naGk="),
     multipart(TEXT + b"Content-Type: image/png\r\n\r\nx"),
     multipart(b"Content-Transfer-Encoding: 7bit\r\nContent-Transfer-Encoding: base64\r\n\r\nx"),
     multipart(b"Content-Type: text /plain\r\n\r\nx"),
@@ -304,8 +305,8 @@ def test_no_doubt_about_ordinary_mail() -> None:
     multipart(b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\na-b"),
 ], ids=["no-boundary", "wrong-boundary", "delimiter-tail", "repeated-delimiter", "after-end",
         "open-quote", "last-quote", "comment", "two-boundaries", "no-semicolon", "odd-line-first",
-        "odd-line", "odd-line-main", "two-types", "two-encodings", "blank-in-type", "odd-type",
-        "encoding-list", "unknown-encoding", "message-not-in-base64"])
+        "odd-line", "odd-line-main", "blank-first", "two-types", "two-encodings", "blank-in-type",
+        "odd-type", "encoding-list", "unknown-encoding", "message-not-in-base64"])
 def test_doubt(raw: bytes) -> None:
     assert read_structure(raw).doubtful
 

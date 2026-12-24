@@ -345,6 +345,8 @@ class _Reader:
         delimiter that ends the part within its header, if any."""
         end, body = text.header_end(start)
         odd = _NO_FIELD.search(text.data, start - 1, end)
+        if text.data[start:start + 1] in (b" ", b"\t"):
+            self.doubtful = True  # a field, or the rest of one that is not there
         first = end if odd is None else odd.start() + 1
         delimiter = text.delimiter(start, first)  # one that looks like a field
         if delimiter is not None:

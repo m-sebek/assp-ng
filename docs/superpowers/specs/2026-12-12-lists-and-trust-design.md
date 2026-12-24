@@ -290,7 +290,7 @@ have got without the lists.
 | `regex_black`, `regex_bomb`, `regex_header` | counts | **only scores** | **taken back** | **taken back** |
 | `ptr`, `helo_format`, `sender_domain`, `early_talker`, `droplist` | counts | counts | **taken back** | **taken back** |
 | `spf`, `dkim`, `dmarc`, `local_spoof` | counts | counts | counts | **taken back** |
-| `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, `backscatter`, limits, penalty box (later antivirus, attachments, URLs, phishing) | counts | counts | counts | counts |
+| `helo_forged`, `spamtrap`, `mail_loop`, `blacklist`, `blacklistip`, `backscatter`, `mime_limits`, limits, penalty box (later antivirus, attachments, URLs, phishing) | counts | counts | counts | counts |
 | Bonus | −30 | −30 | −30 | −30 |
 
 - **Taken back** means the points, the noted rejection, the warning mark and the IP score. **Only
