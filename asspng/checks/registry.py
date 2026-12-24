@@ -11,7 +11,7 @@ from asspng.checks.backscatter import BackscatterCheck
 from asspng.checks.base import Check
 from asspng.checks.blacklist import BlacklistCheck, BlacklistIpCheck
 from asspng.checks.connection import EarlyTalkerCheck, TlsBonusCheck
-from asspng.checks.content import MailLoopCheck, SameSubjectCheck
+from asspng.checks.content import MailLoopCheck, MimeLimitsCheck, SameSubjectCheck
 from asspng.checks.dnsbl import DnsblCheck, RwlCheck
 from asspng.checks.droplist import DroplistCheck
 from asspng.checks.greylist import GreylistCheck
@@ -44,4 +44,4 @@ def default_checks(box: PenaltyBox, services: CheckServices) -> list[Check]:
             TlsBonusCheck(), RegexHeaderCheck(),
             PtrCheck(), SenderDomainCheck(), SpfCheck(), DkimCheck(), DmarcCheck(),
             LocalSpoofCheck(), DnsblCheck(), RwlCheck(), SameSubjectCheck(),
-            RegexBlackCheck(), RegexBombCheck(), BackscatterCheck()]
+            MimeLimitsCheck(), RegexBlackCheck(), RegexBombCheck(), BackscatterCheck()]

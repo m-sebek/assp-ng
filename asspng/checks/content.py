@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Content-based header checks (spec 4.10): SameSubject and mail loop detection.
+"""Checks of a message's form (spec 4.10): SameSubject, mail loop detection, and the limits of
+its MIME structure.
 
-Neither check puts message content into a reason; the subject is only hashed.
+None of them puts message content into a reason; the subject is only hashed.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ _log = logging.getLogger(__name__)
 STORE_FLOOR_S = 0.1
 
 R_LOOP = Reply.of(554, "5.4.6 Routing loop detected")
+R_TOO_COMPLEX = Reply.of(554, "5.6.0 Message structure is too complex")
 _MAX_TOTAL = 100  # RFC 5321 6.3: more Received fields than this is a loop
 
 
@@ -152,3 +154,20 @@ class MailLoopCheck:
         if total > _MAX_TOTAL:
             return CheckResult(True, reply=R_LOOP, reason=f"mail loop: {total} Received fields")
         return NEUTRAL
+
+
+class MimeLimitsCheck:
+    """A message whose structure passes a limit (message reading design, 3): the other checks
+    could not read it to its end. The reply is permanent, because the same message would pass
+    the limit again."""
+
+    name = "mime_limits"
+    phases = frozenset({Phase.BODY})
+    exempt = frozenset({"trusted", "authenticated"})
+    maillog_field = "content"
+
+    async def run(self, ctx: CheckContext, phase: Phase) -> CheckResult:
+        message = await parsed(ctx, check_budget(ctx, self.name))
+        if not message.exceeded:
+            return NEUTRAL
+        return CheckResult(True, reason=message.exceeded, reply=R_TOO_COMPLEX)

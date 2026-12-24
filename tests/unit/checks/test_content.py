@@ -13,7 +13,7 @@ from typing import Any, cast
 import pytest
 
 from asspng.checks.base import NEUTRAL, Phase, Unevaluated, check_budget
-from asspng.checks.content import MailLoopCheck, SameSubjectCheck
+from asspng.checks.content import MailLoopCheck, MimeLimitsCheck, SameSubjectCheck
 from asspng.checks.message import ParsedMessage, normalize_subject
 from asspng.checks.penalty_box import PenaltyBox
 from asspng.checks.regexfile import RegexFile, RegexLibrary
@@ -225,6 +225,31 @@ async def test_loop_max_own_setting(etc_dir: Path, fake_clock: FakeClock) -> Non
     assert (await run_loop(e, (LOOP, LOOP))).hit
 
 
+async def test_mime_limits(etc_dir: Path, fake_clock: FakeClock) -> None:
+    e = env(etc_dir, fake_clock)
+    check = MimeLimitsCheck()
+    assert check.name == "mime_limits" and check.phases == {Phase.BODY}
+    assert check.exempt == {"trusted", "authenticated"}
+    message(e)
+    assert await check.run(e.ctx, Phase.BODY) == NEUTRAL
+    assert e.txn.parsed is not None
+    e.txn.parsed = dataclasses.replace(e.txn.parsed, exceeded="more than 100 levels")
+    result = await check.run(e.ctx, Phase.BODY)
+    assert result.hit and result.reason == "more than 100 levels"
+    assert result.reply == Reply.of(554, "5.6.0 Message structure is too complex")
+
+
+async def test_mime_limits_needs_the_parse(
+        etc_dir: Path, fake_clock: FakeClock, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without it nobody can say whether the message passes a limit: not evaluated."""
+    async def no_parse(ctx: object, budget_s: float) -> ParsedMessage:
+        raise Unevaluated("the check pool is full", "content")
+
+    monkeypatch.setattr("asspng.checks.content.parsed", no_parse)
+    with pytest.raises(Unevaluated):
+        await MimeLimitsCheck().run(env(etc_dir, fake_clock).ctx, Phase.BODY)
+
+
 def test_registry_order(etc_dir: Path, fake_clock: FakeClock) -> None:
     e = env(etc_dir, fake_clock)
     box = PenaltyBox(e.store, threshold=50, score_cap=100, score_ttl_s=3600,
@@ -232,7 +257,8 @@ def test_registry_order(etc_dir: Path, fake_clock: FakeClock) -> None:
     assert e.ctx.services is not None
     names = [c.name for c in default_checks(box, e.ctx.services)]
     assert names.index("mail_loop") < names.index("helo_format")
-    assert names[-4:] == ["same_subject", "regex_black", "regex_bomb", "backscatter"]
+    assert names[-5:] == ["same_subject", "mime_limits", "regex_black", "regex_bomb",
+                          "backscatter"]
     assert names.index("rwl") < names.index("same_subject")
 
 

@@ -278,6 +278,8 @@ _bonus("tls_bonus", "tls", -10, "the client delivers over TLS")
 _check("same_subject", 150, "same subject (many messages with one subject)", R,
        mode="score", msg_score=150)
 _check("mail_loop", 0, "mail loop (too many of our own Received headers)", R)
+_check("mime_limits", 20, "MIME limits (a message with more parts, levels of nesting or "
+       "parameters than can be read)", R, msg_score=40)
 _check("regex_black", 40, "regular-expression blacklist", R, msg_score=40)
 _check("regex_bomb", 20, "regular-expression bomb words in the body", R,
        mode="score", msg_score=20)
