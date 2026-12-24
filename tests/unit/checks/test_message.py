@@ -1132,8 +1132,10 @@ def test_a_hostile_message_is_read_in_bounded_time(shape: str) -> None:
 @pytest.mark.parametrize("subject", [
     b"=?utf-8?q?a?= " * 18_000, b"=?utf-8?q?a?= b " * 16_000, b"=?" * 125_000,
     b"=?a*" * 62_000, b"=?utf-8?q?" * 25_000, b"=?idna?b?" + base64.b64encode(b"xn--a." * 9000)
-    + b"?=", b"=?utf-8?b?QQ?= =?utf-7?q?+?= " * 8_000,
-], ids=["words", "words and text", "starts", "tags", "open", "idna", "charsets"])
+    + b"?=", b"=?utf-8?b?QQ?= =?utf-7?q?+?= " * 8_000, b"=?a?q? " * 36_000,
+    b"=?utf-8?q?? =" * 19_000,
+], ids=["words", "words and text", "starts", "tags", "open", "idna", "charsets", "without an end",
+        "almost an end"])
 def test_a_hostile_subject_is_read_in_bounded_time(subject: bytes) -> None:
     raw = b"Subject: " + subject + b"\r\nFrom: " + subject + b"\r\n\r\nx"
     started = time.perf_counter()

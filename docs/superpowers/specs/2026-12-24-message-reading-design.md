@@ -31,8 +31,9 @@ only. Message content never reaches a log line, a reason or an exception text.
 | 2 | Limits checked in front of Python's parser | Python compares each line with every open boundary, so the time is lines × depth: 1 MB of empty lines takes 1.0 s at depth 20. The limit would have to be lower than some real mail needs, and each repair of a broken message would have to rewrite it. |
 | 3 | Python's parser for tidy messages, ours for the rest | Two readers that can disagree, and more code than 1. |
 
-Python's `email` package still decodes encoded words and splits address lists and RFC 2231
-parameters; those get bounded input.
+Python's `email` package still decodes the single encoded words and splits address lists and RFC 2231
+parameters; those get bounded input. A field is divided into its encoded words by a reader of our own
+(`asspng/checks/words.py`, ruling M8).
 
 ## 3. The reader (`asspng/checks/mime.py`)
 

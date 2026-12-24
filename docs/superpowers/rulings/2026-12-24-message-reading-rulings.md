@@ -25,3 +25,9 @@ out: what was decided, why, and what it costs if wrong. The spec
   outside ASCII in a third charset of an unclear message are not found.
 - Ruling M7 (Task 3): `mime_limits` adds an IP score (20) also for a server that sends genuine mail —
   no ordinary message passes a limit, so it is not the case of ruling F17 — if wrong, one setting.
+- Ruling M8 (after the first CI run): a field is divided into its encoded words by a reader of our
+  own, not by Python's `decode_header` — its time grew with the square of the number of words, and a
+  subject of 64 KiB whose words have no end held the interpreter for seconds; a lower limit would
+  have let empty words push the readable ones behind it — a property test compares the result with
+  Python's; the one difference is that a control character in a word does not end it — if wrong, a
+  subject is decoded in another way than before.

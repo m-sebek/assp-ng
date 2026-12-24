@@ -35,6 +35,7 @@ from asspng.checks.mime import (
 )
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net
+from asspng.checks.words import encoded_words
 from asspng.smtp.address import (
     AddressError,
     has_valid_a_labels,
@@ -109,7 +110,7 @@ _UNDECODED = "unknown-8bit"  # the email package's own name for bytes of an unkn
 def _known_words(value: str) -> Iterator[tuple[Any, str | None]]:
     """The RFC 2047 words of ``value``, up to the first one with an unknown charset: there it
     raises."""
-    for word, charset in email.header.decode_header(value):
+    for word, charset in encoded_words(value):
         codec = email.charset.Charset(charset).input_codec if charset else None
         if codec and codec != _UNDECODED and not has_codec(codec):
             raise LookupError("unknown charset")
