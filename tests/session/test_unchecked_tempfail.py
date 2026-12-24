@@ -43,7 +43,7 @@ from tests.support.fake_dns import FakeDns
 
 UNCHECKED = Reply.of(451, "4.3.0 Message could not be checked now, try again later")
 REJECTED_BY_SCORE = 554
-CONTENT = ("same_subject", "regex_header", "regex_black", "regex_bomb")
+CONTENT = ("same_subject", "regex_header", "mime_limits", "regex_black", "regex_bomb")
 SLOWSPF = "slowspf.attacker.example"
 
 

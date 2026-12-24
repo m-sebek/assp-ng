@@ -433,7 +433,7 @@ accepts the message as if it were checked nor rejects it: it answers `451 4.3.0 
 checked now, try again later`, and the sending server retries later (as Postfix does with
 `milter_default_action = tempfail`). This happens only when a check that needs the missing
 result is in `block` or `score` mode for the recipient (by default SPF, DKIM, DMARC,
-`local_spoof` and the content checks are); `monitor`, `test`, `off`, `testmode`, trusted
+`local_spoof` and the content checks are, `mime_limits` among them); `monitor`, `test`, `off`, `testmode`, trusted
 networks and authenticated users never get it, and a tempfailed message adds no penalty-box
 score. The maillog shows `spf=unevaluated`, `dkim=unevaluated` or `content=unevaluated`, the
 log has one INFO line per check with the client network and the reason, and the health
