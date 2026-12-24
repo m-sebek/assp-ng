@@ -61,6 +61,7 @@ far below them.
 | parts | 1000 | reading stops |
 | encoded messages within each other | 5 | that message is not read |
 | parameters of one field | 1000 | only the first 1000 are read |
+| lines that begin with `--`, looked at as delimiters | 100,000 | reading stops |
 
 **Doubt.** `doubtful` is set when a limit was passed, and wherever mail programs may read the
 message differently: a multipart that has no usable boundary or in which no part begins; a delimiter
