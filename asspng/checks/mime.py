@@ -45,14 +45,15 @@ _NO_FIELD = re.compile(rb"[\r\n](?=[^\r\n \t])(?!From |[!-9;-~]*+[ \t]*+:)")
 _UNFOLD = re.compile(r"\r?\n[ \t]+")
 
 _TOKEN = r"!#$%&'*+.0-9a-z^_`{|}~-"  # of RFC 2045, in lower case
-_TYPE = re.compile(rf"(?<![{_TOKEN}])([{_TOKEN}]++)[ \t]*+/[ \t]*+([{_TOKEN}]++)")
+_TYPE = re.compile(rf"(?<![{_TOKEN}])([{_TOKEN}]++)[ \t]*+/[ \t]*+([{_TOKEN}]*+)")
 _BOUNDARY = re.compile(r'[\s;(]boundary\s*+=\s*+(?:"([^"]*+)|([^\s;"(]*+))', re.IGNORECASE)
 
 _ENCODINGS = {"base64": "base64", "quoted-printable": "quoted-printable",
               **dict.fromkeys(("x-uuencode", "uuencode", "uue", "x-uue"), "uuencode")}
 _NOT_ENCODED = frozenset({"", "7bit", "8bit", "binary"})
-_BASE64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-_NOT_BASE64 = bytes(set(range(256)) - set(_BASE64 + b"="))
+BASE64 = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+_BASE64_RUN = re.compile(rb"([^=]++)(=*+)")  # of data without foreign characters
+_NOT_BASE64 = bytes(set(range(256)) - set(BASE64 + b"="))
 
 # message/* parts that hold fields for programs, and no message
 _REPORTS = frozenset({
@@ -189,6 +190,18 @@ class Part:
             return content if isinstance(content, bytes) else self.body
         return self.body
 
+    def other_readings(self) -> Iterator[bytes]:
+        """What some programs show instead of ``content()`` when base64 is not written cleanly:
+        those that pay no attention to padding, and those that then do not decode at all."""
+        if self.encoding != "base64":
+            return
+        letters = self.body.translate(None, _NOT_BASE64 + b"=")
+        unpadded = _decode_group(letters, len(letters))
+        if unpadded != self.content():
+            yield unpadded
+        if _has_foreign(self.body):
+            yield self.body
+
 
 @dataclass(frozen=True)
 class Structure:
@@ -203,13 +216,44 @@ def header_fields(header: bytes) -> Iterator[tuple[bytes, bytes]]:
     return ((match[1], match[2]) for match in _FIELD.finditer(b"\n" + header))
 
 
+def header_and_body(message: bytes) -> tuple[bytes, bytes]:
+    """The header block of ``message``, up to its first empty line or line that is no field, and
+    what follows."""
+    data = b"\n" + message
+    empty = _EMPTY_LINE.search(data)
+    end, body = (empty.end(1), empty.end()) if empty else (len(data), len(data))
+    odd = _NO_FIELD.search(data, 0, end)
+    if odd is not None:
+        end = body = odd.start() + 1
+    return data[1:end], data[body:]
+
+
 def decode_base64(data: bytes) -> bytes:
     """``data`` decoded as far as it goes, as mail programs do it: without the characters that
-    are not base64 and without a single one left over. Padding ends a group, not the text."""
-    groups = data.translate(None, _NOT_BASE64).split(b"=")
-    return b"".join(binascii.a2b_base64(group + b"=" * (-len(group) % 4))
-                    for group in (group[:-1] if len(group) % 4 == 1 else group
-                                  for group in groups if group))
+    are not base64 and without a single one left over. Padding ends a group, not the text; where
+    it cannot end one it does not count."""
+    decoded: list[bytes] = []
+    group: list[bytes] = []
+    length = 0  # of the group
+    for match in _BASE64_RUN.finditer(data.translate(None, _NOT_BASE64)):
+        group.append(match[1])
+        length += len(match[1])
+        if length % 4 + len(match[2]) >= 4 and length % 4 >= 2:
+            decoded.append(_decode_group(b"".join(group), length))
+            group, length = [], 0
+    decoded.append(_decode_group(b"".join(group), length))
+    return b"".join(decoded)
+
+
+def _has_foreign(data: bytes) -> bool:
+    """Whether ``data`` holds more than base64 and blanks."""
+    return bool(data.translate(None, BASE64 + b"= \t\r\n"))
+
+
+def _decode_group(group: bytes, length: int) -> bytes:
+    if length % 4 == 1:
+        return binascii.a2b_base64(group[:-1])
+    return binascii.a2b_base64(group + b"=" * (-length % 4))
 
 
 def read_structure(data: bytes) -> Structure:
@@ -262,11 +306,12 @@ class _Reader:
         start: int | None = 1
         while start is not None:
             self._count_part()
-            header_end, body, delimiter = self._header(text, start)
-            if delimiter is not None and delimiter.start == start and holder is None:
-                self.doubtful = True  # two delimiters without a part between them
+            delimiter = text.delimiter(start, start + 1) if holder is None else None
+            if delimiter is not None:  # directly after another one: no part between them
+                self.doubtful = True
                 start = text.next_part(delimiter)
                 continue
+            header_end, body, delimiter = self._header(text, start)
             in_multipart = text.in_multipart
             part, frame = self._part(text, start, header_end, body)
             self.parts.append(part)
@@ -299,16 +344,17 @@ class _Reader:
         """The end of the header that starts at ``start``, where the body starts, and the
         delimiter that ends the part within its header, if any."""
         end, body = text.header_end(start)
-        delimiter = text.delimiter(start, end)
-        if delimiter is not None:
-            end = body = delimiter.start
         odd = _NO_FIELD.search(text.data, start - 1, end)
-        if odd is not None:
-            if _CONTENT_FIELD.search(text.data, odd.start(), end):
-                self.doubtful = True  # the header goes on behind the line, or it does not
-            else:
-                end = body = odd.start() + 1  # only the empty line is missing
-        return end, body, delimiter
+        first = end if odd is None else odd.start() + 1
+        delimiter = text.delimiter(start, first)  # one that looks like a field
+        if delimiter is not None:
+            return delimiter.start, delimiter.start, delimiter
+        if odd is None:
+            return end, body, None
+        # The header ends here, as Python, Postfix and Dovecot read it; others read on
+        if not text.has_delimiter_at(first) and text.has_content_field(first, end):
+            self.doubtful = True
+        return first, first, None
 
     def _part(self, text: _Text, start: int, end: int, body: int) -> tuple[Part, _Frame | None]:
         """The part whose header is ``text.data[start:end]``, and what it opens: a multipart
@@ -374,15 +420,15 @@ class _Reader:
         return part.encoding in ("base64", "quoted-printable")
 
     def _content(self, part: Part, level: int, encoded: int) -> None:
-        """Look at the body of a part that opened nothing; read the message in it."""
-        if part.encoding == "base64" and (part.is_text or part.is_report or part.holds_message):
-            if part.body.translate(None, _BASE64 + b"= \t\r\n"):
-                self.doubtful = True  # not everything in it is base64
-        if part.holds_message:
-            if encoded < MAX_ENCODED_LEVELS:
-                self.read(part.content(), level + 1, encoded + 1, part)
-            else:
-                self.exceed(f"more than {MAX_ENCODED_LEVELS} encoded messages within each other")
+        """Read the message in the body of ``part``, if it holds an encoded one."""
+        if not part.holds_message:
+            return
+        if part.encoding == "base64" and _has_foreign(part.body):
+            self.doubtful = True
+        if encoded < MAX_ENCODED_LEVELS:
+            self.read(part.content(), level + 1, encoded + 1, part)
+        else:
+            self.exceed(f"more than {MAX_ENCODED_LEVELS} encoded messages within each other")
 
     def _count_part(self) -> None:
         self._count += 1
@@ -402,8 +448,8 @@ class _Reader:
 
 
 class _Text:
-    """The bytes of a message, the frames that are open in it, and two searches that only move
-    forward: for the next empty line and for the next delimiter."""
+    """The bytes of a message, the frames that are open in it, and searches that only move
+    forward: for the next empty line, content field and delimiter."""
 
     def __init__(self, reader: _Reader, message: bytes) -> None:
         self.data = b"\n" + message
@@ -415,6 +461,7 @@ class _Text:
         self._dashes = _DASHES.finditer(self.data)
         self._line = next(self._dashes, None)
         self._empty = _EMPTY_LINE.search(self.data)
+        self._field = _CONTENT_FIELD.search(self.data)
 
     @property
     def in_multipart(self) -> bool:
@@ -432,6 +479,16 @@ class _Text:
             return len(self.data), len(self.data)
         return self._empty.end(1), self._empty.end()
 
+    def has_content_field(self, start: int, stop: int) -> bool:
+        if self._field is not None and self._field.start() < start - 1:
+            self._field = _CONTENT_FIELD.search(self.data, start - 1)
+        return self._field is not None and self._field.start() < stop
+
+    def has_delimiter_at(self, start: int) -> bool:
+        """Whether the line at ``start`` is a delimiter; those before it have been looked at."""
+        return (self._line is not None and self._line.start() + 1 == start
+                and self._belongs(self._line) is not None)
+
     def delimiter(self, start: int, stop: int) -> _Delimiter | None:
         """The first delimiter line of an open multipart from ``start`` on, before ``stop``."""
         if not self._open and not self._ended:
@@ -442,20 +499,29 @@ class _Text:
             if line.start() + 1 < start:
                 continue
             self._reader.count_dashed_line()
-            mark = line[0][3:].rstrip(b" \t")
-            part = self._open.get(mark, (-1,))[-1]
-            last = self._open.get(mark[:-2], (-1,))[-1] if mark.endswith(b"--") else -1
-            if part >= 0 or last >= 0:
-                return _Delimiter(line.start() + 1, line.end(), max(part, last), last > part)
-            if not self._reader.doubtful and (mark in self._ended or self._begins_open(mark)):
+            delimiter = self._belongs(line)
+            if delimiter is not None:
+                return delimiter
+            if not self._reader.doubtful and self._may_belong(line):
                 self._reader.doubtful = True
         return None
 
-    def _begins_open(self, mark: bytes) -> bool:
-        """Whether something follows an open boundary in ``mark``: some programs take such a
-        line for a delimiter (RFC 2046 5.1.1). Only as many lengths as the line has bytes."""
-        return any(mark[:length] in self._open
-                   for length in self._lengths[:bisect_right(self._lengths, len(mark))])
+    def _belongs(self, line: re.Match[bytes]) -> _Delimiter | None:
+        mark = line[0][3:].rstrip(b" \t")
+        part = self._open.get(mark, (-1,))[-1]
+        last = self._open.get(mark[:-2], (-1,))[-1] if mark.endswith(b"--") else -1
+        if part < 0 and last < 0:
+            return None
+        return _Delimiter(line.start() + 1, line.end(), max(part, last), last > part)
+
+    def _may_belong(self, line: re.Match[bytes]) -> bool:
+        """Whether some programs take the line for a delimiter: something follows an open
+        boundary in it (RFC 2046 5.1.1), or its multipart has ended. Only as many lengths are
+        tried as the line has bytes."""
+        mark = line[0][3:].rstrip(b" \t")
+        return mark in self._ended or any(
+            mark[:length] in self._open
+            for length in self._lengths[:bisect_right(self._lengths, len(mark))])
 
     def next_part(self, delimiter: _Delimiter | None) -> int | None:
         """Where the next part starts, None at the end: what follows the last delimiter of a

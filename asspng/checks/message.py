@@ -7,27 +7,31 @@ log or an exception message.
 """
 from __future__ import annotations
 
-import base64
+import asyncio
 import binascii
 import codecs
 import email.charset
 import email.header
-import email.parser
-import email.policy
-import asyncio
 import email.utils
-import encodings
-import encodings.aliases
-import pkgutil
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from email.message import Message
+from itertools import islice, product
 from typing import TYPE_CHECKING, Any, BinaryIO
 
-
-from asspng.checks.automatic import bare_value
 from asspng.checks.base import Unevaluated, wait_budget
+from asspng.checks.mime import (
+    BASE64,
+    MAX_PARTS,
+    Part,
+    Structure,
+    decode_base64,
+    has_codec,
+    header_and_body,
+    header_fields,
+    read_structure,
+    unfold,
+)
 from asspng.checks.pool import PoolBusy
 from asspng.checks.relay import admission_net
 from asspng.smtp.address import (
@@ -42,7 +46,6 @@ if TYPE_CHECKING:
     from asspng.checks.base import CheckContext, TransactionInfo
 
 PARSE_TIMEOUT_S = 1.0
-_UNFOLD = re.compile(r"\r?\n[ \t]+")
 # Every reply and forward prefix at the start, in one pass. The optional counter carries its
 # own trailing blanks, so no two blank runs meet and a failed match backtracks linearly.
 _PREFIXES = re.compile(r"(?:\s*(?:re|fwd|fw|aw|wg|sv|odp)\s*(?:\[\d*\]\s*)?:\s*)+",
@@ -52,20 +55,28 @@ _DIGITS = re.compile(r"\d+")
 _SPACE = re.compile(r"\s+")
 _NO_BYTE = re.compile("[\ud800-\udc7f\udd00-\udfff]")  # surrogateescape uses the others
 _HEADER_END = re.compile(rb"\r?\n\r?\n")
+_FOLD = re.compile(rb"\r?\n[ \t]+")
 # What a bounce or a read receipt brings back (spec 8.3): collected within these limits
 RETURNED_BLOCKS = 5
 RETURNED_BLOCK_BYTES = 64 * 1024
 ORIGINAL_IDS = 5
 _ORIGINAL_ID_CHARS = 998  # RFC 5322 line length: no Message-ID is longer
-# So much of an encoded message/* part is decoded: quoted-printable takes up to three bytes
-# and some line breaks for one, base64 less
-_ENCODED_BYTES = 4 * RETURNED_BLOCK_BYTES
 # message/* parts that hold the header of a returned message
 _MESSAGE_RETURNS = frozenset({"message/rfc822", "message/global", "message/rfc822-headers",
                               "message/global-headers"})
 _NOTIFICATIONS = frozenset({"message/disposition-notification",
                             "message/global-disposition-notification"})
-_ENCODINGS = frozenset({"base64", "quoted-printable"})
+# So much of a subject is decoded: Python's reader of encoded words is quadratic
+_DECODED_SUBJECT_CHARS = 64 * 1024
+# The charset of an encoded word with a language tag (RFC 2231 5)
+_LANGUAGE = re.compile(r"=\?([^?*]*+)\*[^?]*+\?(?=[bBqQ]\?)")
+# A body read without its structure: what an empty line or a line with dashes ends
+_PARAGRAPH_END = re.compile(rb"\r?\n(?=--|[ \t]*\r?\n)")
+_MIN_BASE64 = 8  # shorter paragraphs are words
+_BASE64_LINES = BASE64 + b"=\r\n"
+_CONTROLS = bytes(set(range(32)) - set(b"\t\n\f\r\x1b"))  # iso-2022 text has escapes
+_FIRST_WORD = re.compile(r"""[\s"']*+([^\s;"'()]++)""")
+_CHARSET = re.compile(rb"charset\*?[ \t]*+=[ \t]*+\"?([!#-&(-:<-~]{1,64})", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -81,10 +92,7 @@ class ParsedMessage:
     # the header blocks of returned messages, as unfolded "name: value" lines
     returned: tuple[str, ...] = ()
     original_ids: tuple[str, ...] = ()  # Original-Message-ID of disposition notifications
-
-
-def _unfold(value: str) -> str:
-    return _UNFOLD.sub(" ", value).strip()
+    exceeded: str = ""  # the limit that the structure of the message passes (check mime_limits)
 
 
 def _readable(text: str) -> str:
@@ -94,30 +102,7 @@ def _readable(text: str) -> str:
     return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
 
 
-# The names Python looks its codecs up with. Some of them have no text codec.
-_CODEC_NAMES = frozenset({*encodings.aliases.aliases, *encodings.aliases.aliases.values(),
-                          *(module.name for module in pkgutil.iter_modules(encodings.__path__))})
-_NAME_GAPS = re.compile(r"[^A-Za-z0-9.]+")
 _UNDECODED = "unknown-8bit"  # the email package's own name for bytes of an unknown charset
-
-
-def _has_codec(charset: str) -> bool:
-    """Whether mail is decoded with ``charset``: whether it names a text codec of Python, in
-    any spelling. Not punycode (ruling F11: it is quadratic, the sender chooses it and no mail
-    uses it).
-
-    Python is never asked for a name it does not know: it would keep the name for good
-    (``encodings._cache``), and a message can hold thousands."""
-    if not charset.isascii() or "\0" in charset:
-        return False
-    name = _NAME_GAPS.sub("_", charset).strip("_").lower()  # as Python normalises it
-    if name not in _CODEC_NAMES and name.replace(".", "_") not in encodings.aliases.aliases:
-        return False
-    try:
-        codec = codecs.lookup(charset)
-    except LookupError:  # a codec for Windows only, or another module of the package
-        return False
-    return codec._is_text_encoding and codec.name != "punycode"
 
 
 def _known_words(value: str) -> Iterator[tuple[Any, str | None]]:
@@ -125,70 +110,22 @@ def _known_words(value: str) -> Iterator[tuple[Any, str | None]]:
     raises."""
     for word, charset in email.header.decode_header(value):
         codec = email.charset.Charset(charset).input_codec if charset else None
-        if codec and codec != _UNDECODED and not _has_codec(codec):
+        if codec and codec != _UNDECODED and not has_codec(codec):
             raise LookupError("unknown charset")
         yield word, charset
 
 
 def _decode_words(value: str) -> str:
     """``value`` with its RFC 2047 encoded words decoded; raises for what does not decode."""
-    return str(email.header.make_header(_known_words(value)))
-
-
-# One parameter of a field after the ";" before it, up to the next ";" outside quotes: what
-# Python takes for one, which counts the quotes in front of every ";" again
-_PARAMETER = re.compile(r';((?:[^;"\\]++|\\"?|"(?:[^"\\]++|\\"?)*+"?)*+)')
-_SHORT_NAME = 640  # int() takes a number of so many digits, whatever limit Python was given
-
-
-class _Mail(Message):
-    """The message class the parser uses. No parameter that a sender writes makes it raise:
-    the parse would end there, and hide the body from the checks. Python itself decodes with
-    the charset of an RFC 2231 parameter (the boundary and the charset of a part), so only a
-    charset that can decode the value is given out with it."""
-
-    def _get_params_preserve(self, failobj: Any, header: str) -> Any:
-        """Python's own method, private but the one place where its ``Message`` reads the
-        parameters of a field (a test pins that): in linear time, and without the parameters
-        whose section number (RFC 2231) has more digits than ``int()`` takes."""
-        field = self.get(header)
-        if field is None:
-            return failobj
-        params: list[tuple[str, str]] = []
-        for part in _PARAMETER.findall(f";{field}"):
-            name, equals, value = part.partition("=")
-            name = name.strip().lower() if equals else name.strip()
-            if params and len(name) > _SHORT_NAME and not _is_readable(name):
-                continue
-            params.append((name, value.strip()))
-        return email.utils.decode_params(params)
-
-    def get_param(self, param: str, failobj: Any = None, header: str = "content-type",
-                  unquote: bool = True) -> Any:
-        value = super().get_param(param, failobj, header, unquote)
-        if not isinstance(value, tuple) or value[0] is None:
-            return value
-        if _has_codec(value[0]):
-            try:
-                email.utils.collapse_rfc2231_value(value)  # as Python will do it
-                return value
-            except Exception:  # a codec that cannot replace what it does not know (idna)
-                pass
-        return value[2]  # what Python makes of an unknown charset
-
-
-def _is_readable(name: str) -> bool:
-    """Whether Python can read a parameter with this name (its section number)."""
-    try:
-        email.utils.decode_params([("", ""), (name, "")])
-    except ValueError:
-        return False
-    return True
+    return str(email.header.make_header(_known_words(_LANGUAGE.sub(r"=?\1?", value))))
 
 
 def _decode_subject(value: str) -> str:
+    end = len(value)
+    if end > _DECODED_SUBJECT_CHARS:
+        end = value.rfind(" ", 0, _DECODED_SUBJECT_CHARS) + 1 or _DECODED_SUBJECT_CHARS
     try:
-        text = _decode_words(value)
+        text = _decode_words(value[:end]) + value[end:]
     except Exception:  # unknown charset, bad padding, undecodable bytes
         text = value
     return _readable(text)
@@ -205,244 +142,170 @@ def _listed_addresses(values: Sequence[str]) -> tuple[str, ...]:
     return tuple(found)
 
 
-def _decode_part(part: Message) -> str:
-    payload = part.get_payload(decode=True)
-    if not isinstance(payload, bytes):
-        return ""
+def _codec(charset: str) -> str:
+    """The charset that text is decoded with: ``charset``, or the first word in it (a comment
+    may follow, or a parameter without its semicolon), or UTF-8."""
+    if not has_codec(charset):
+        word = _FIRST_WORD.match(charset)
+        charset = word[1] if word else ""
+    return charset if has_codec(charset) else "utf-8"
+
+
+def _decode(data: bytes, charset: str) -> str:
     try:
-        charset = part.get_content_charset() or "utf-8"
-    except (LookupError, ValueError):
-        charset = "utf-8"
-    try:
-        return payload.decode(charset if _has_codec(charset) else "utf-8", "replace")
-    except (LookupError, ValueError):
-        return payload.decode("utf-8", "replace")
+        return data.decode(_codec(charset), "replace")
+    except Exception:  # a codec that cannot replace what it does not know
+        return data.decode("utf-8", "replace")
 
 
-def _encoding(part: Message) -> str:
-    """The Content-Transfer-Encoding of ``part`` if Python's parser must not read through it,
-    else ""."""
-    value = bare_value(_unfold(str(part.get("Content-Transfer-Encoding", ""))))
-    return value if value in _ENCODINGS else ""
+class _Text:
+    """The text that the rules are searched in: at most ``room`` characters."""
+
+    def __init__(self, room: int) -> None:
+        self._room = room
+        self._texts: list[str] = []
+        self._length = 0
+
+    def add(self, data: bytes, charset: str) -> None:
+        if not self.is_full:
+            text = _decode(data, charset)[:self._room - self._length]
+            self._texts.append(text)
+            self._length += len(text) + 1
+
+    @property
+    def is_full(self) -> bool:
+        return self._length >= self._room
+
+    def __str__(self) -> str:
+        return "\n".join(self._texts)[:self._room]
 
 
-class _Sealed(_Mail):
-    """A message whose encoded ``message/*`` parts the parser keeps as they are written:
-    it reads a ``message/*`` part as a message without decoding it first. Such a part calls
-    itself ``application/octet-stream``; ``Message.get_content_type`` still tells its type."""
-
-    def get_content_type(self) -> str:
-        content_type = super().get_content_type()
-        if content_type.startswith("message/") and _encoding(self):
-            return "application/octet-stream"
-        return content_type
-
-
-def _header_message(data: bytes) -> Message:
-    """The header of a decoded returned message: at most ``RETURNED_BLOCK_BYTES`` of ``data``,
-    read as UTF-8 whatever charset the sender names (some codecs are quadratic)."""
-    text = data[:RETURNED_BLOCK_BYTES].decode("utf-8", "surrogateescape")
-    parser = email.parser.Parser(_class=_Mail, policy=email.policy.compat32)
-    return parser.parsestr(text, headersonly=True)
-
-
-def _decoded_message(part: Message, encoding: str, cut: bool) -> Message | None:
-    """The header of an encoded ``message/*`` part (of a ``_Sealed`` tree); None when it does
-    not decode. ``cut``: the message was not read to its end, so the part may lack its own."""
-    written = part.__dict__.get("_payload")  # get_payload() would decode with its charset
-    if not isinstance(written, str):
-        return None
-    data = written[:_ENCODED_BYTES].encode("ascii", "surrogateescape")
-    if encoding == "quoted-printable":
-        return _header_message(binascii.a2b_qp(data))
-    data = b"".join(data.split())
-    if cut or len(written) > _ENCODED_BYTES:
-        data = data[:len(data) // 4 * 4]  # whole groups of what was cut
-    try:
-        return _header_message(base64.b64decode(data, validate=True))
-    except binascii.Error:
-        return None
+def _body_text(structure: Structure, raw: bytes, charsets: Sequence[str], room: int) -> str:
+    """The text that a reader of the message ``raw`` sees (message reading design, 4): first
+    what is shown as the message, then what is attached to it as text, and of a doubtful
+    message also what else can be read in its body."""
+    text = _Text(room)
+    leaves = [part for part in structure.parts if not part.container]
+    for part in leaves:
+        if part.is_text and not part.attachment:
+            text.add(part.content(), part.charset)
+    for part in leaves:
+        if part.is_report or part.is_text and part.attachment:
+            text.add(part.content(), part.charset)
+        if part.is_report or part.is_text:
+            for other in part.other_readings():
+                text.add(other, part.charset)
+    if structure.doubtful and not text.is_full:
+        body = header_and_body(raw)[1]
+        readings = [*_without_structure(raw.lower(), body), body]
+        named = next((name for name in map(_codec, charsets)
+                      if codecs.lookup(name).name not in ("ascii", "utf-8")), "")
+        for found, charset in product(readings, filter(None, ("utf-8", named))):
+            if found is not body or _decode(body, charset).strip() not in str(text):
+                text.add(found, charset)
+    return str(text)
 
 
-def _message_of(part: Message, cut: bool) -> Message | None:
-    """The message inside a ``message/*`` part, decoded if the part is encoded."""
-    encoding = _encoding(part)
-    if encoding:
-        return _decoded_message(part, encoding, cut)
-    if part.is_multipart():  # as Python parsed it
-        payload = part.get_payload()
-        if isinstance(payload, list) and payload and isinstance(payload[0], Message):
-            return payload[0]
-    return None
+def _without_structure(names: bytes, body: bytes) -> Iterator[bytes]:
+    """What the encodings named in ``names`` make of ``body``, wherever its parts are: every
+    paragraph that is text in base64, then all of it as quoted-printable."""
+    if b"base64" in names:
+        for paragraph in map(bytes.strip, _PARAGRAPH_END.split(body)):
+            if len(paragraph) >= _MIN_BASE64:
+                found = decode_base64(paragraph)
+                if _is_text(paragraph, found):
+                    yield found
+    if b"quoted-printable" in names:
+        yield binascii.a2b_qp(body)
 
 
-def _header_lines(message: Message) -> str:
-    """One unfolded ``name: value`` line per field, at most ``RETURNED_BLOCK_BYTES``."""
-    lines: list[str] = []
-    room = RETURNED_BLOCK_BYTES  # in characters, each at least one byte
-    for name, value in message.raw_items():
-        # unfolded as asspng.smtp.headers.field_values does it
-        value = _UNFOLD.sub(" ", str(value)[:room]).strip(" \t\r\n")
-        line = f"{name[:room]}: {value}"[:room]
-        lines.append(line)
-        room -= len(line) + 1
+def _is_text(written: bytes, found: bytes) -> bool:
+    """Whether ``written`` was text in base64 and ``found`` is that text. Other bytes give one
+    control character in nine; a few of them prove little, so there ``written`` must be clean."""
+    if (len(found) - len(found.translate(None, _CONTROLS))) * 50 > len(found):
+        return False
+    return len(found) >= 64 or len(written.translate(None, _BASE64_LINES)) * 20 <= len(written)
+
+
+def _charsets(structure: Structure, raw: bytes) -> tuple[str, ...]:
+    found = [part.charset for part in structure.parts if part.charset]
+    if structure.doubtful:
+        named = (match[1].decode("ascii").lower() for match in _CHARSET.finditer(raw))
+        found += dict.fromkeys(name for name in islice(named, MAX_PARTS) if name not in found)
+    return tuple(found)
+
+
+def _returns(parts: Sequence[Part]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What a message brings back (spec 8.3): the header blocks of returned messages and the
+    ``Original-Message-ID`` values of disposition notifications. A returned message comes
+    before what is nested in it, so the limits keep the outer ones. Text from a stranger: it
+    may have surrogates."""
+    blocks: list[str] = []
+    original_ids: list[str] = []
+    for part in parts:
+        if part.content_type in _NOTIFICATIONS:
+            if len(original_ids) < ORIGINAL_IDS:
+                original_ids += _original_ids(part.content())
+        elif len(blocks) < RETURNED_BLOCKS:
+            header = part.enclosed if part.content_type in _MESSAGE_RETURNS else None
+            if part.content_type == "text/rfc822-headers":
+                header = header_and_body(part.content())[0]
+            if header and (block := _header_lines(header)):
+                blocks.append(block)
+    return tuple(blocks), tuple(original_ids[:ORIGINAL_IDS])
+
+
+def _header_lines(header: bytes) -> str:
+    """One unfolded ``name: value`` line per field, at most ``RETURNED_BLOCK_BYTES``, read as
+    UTF-8 whatever charset the sender names (some codecs are quadratic)."""
+    lines: list[bytes] = []
+    room = RETURNED_BLOCK_BYTES
+    for name, value in header_fields(header):
+        lines.append(b"%b: %b" % (name[:room], _FOLD.sub(b" ", value[:room]).strip(b" \t\r\n")))
+        room -= len(lines[-1]) + 1
         if room <= 0:
             break
-    block = "\n".join(lines).encode("utf-8", "surrogateescape")[:RETURNED_BLOCK_BYTES]
-    return block.decode("utf-8", "surrogateescape")
+    return b"\n".join(lines)[:RETURNED_BLOCK_BYTES].decode("utf-8", "surrogateescape")
 
 
-class _Returns:
-    """What the parts of a message bring back (spec 8.3): the header blocks of returned
-    messages and the ``Original-Message-ID`` values of disposition notifications. Text from a
-    stranger: it may have surrogates."""
-
-    def __init__(self, cut: bool) -> None:
-        self._cut = cut  # the end of the message was not read
-        self.blocks: list[str] = []
-        self.original_ids: list[str] = []
-
-    def add(self, part: Message) -> None:
-        content_type = Message.get_content_type(part)  # the declared one, also when sealed
-        if content_type in _NOTIFICATIONS and len(self.original_ids) < ORIGINAL_IDS:
-            self._add_original_ids(_message_of(part, self._cut))
-        elif len(self.blocks) < RETURNED_BLOCKS:
-            if content_type in _MESSAGE_RETURNS:
-                inner = _message_of(part, self._cut)
-            elif content_type == "text/rfc822-headers":
-                data = part.get_payload(decode=True)
-                inner = _header_message(data) if isinstance(data, bytes) else None
-            else:
-                return
-            if inner is not None and (block := _header_lines(inner)):
-                self.blocks.append(block)
-
-    def _add_original_ids(self, message: Message | None) -> None:
-        for name, value in message.raw_items() if message is not None else ():
-            if len(self.original_ids) >= ORIGINAL_IDS:
-                break
-            if name.lower() == "original-message-id":
-                value = _unfold(str(value)[:_ORIGINAL_ID_CHARS])
-                if value:
-                    self.original_ids.append(value)
-
-
-def _returns(msg: Message, sealed: Callable[[], Message], cut: bool) -> _Returns:
-    """Collect from every part of ``msg``. The walk is depth-first: a returned message comes
-    before what is nested in it, so the limits keep the outer ones. ``sealed`` parses the
-    message again as a ``_Sealed`` tree, which an encoded ``message/*`` part needs."""
-    found = _Returns(cut)
-    try:
-        if any(part.get_content_maintype() == "message" and _encoding(part)
-               for part in msg.walk()):
-            msg = sealed()
-        for part in msg.walk():
-            try:
-                found.add(part)
-            except Exception:  # an unreadable part brings nothing back
-                pass
-    except Exception:  # absurdly nested or hostile MIME: keep what was collected
-        pass
-    return found
-
-
-def _walk(msg: Message, max_body_bytes: int) -> tuple[str, tuple[str, ...]]:
-    texts: list[str] = []
-    total = 0
-    charsets: list[str] = []
-    try:
-        for part in msg.walk():
-            try:
-                charset = part.get_content_charset()
-            except (LookupError, ValueError):
-                charset = None
-            if charset:
-                charsets.append(charset.lower())
-            if (part.is_multipart() or part.get_content_maintype() != "text"
-                    or total >= max_body_bytes):
-                continue
-            disposition = part.get("Content-Disposition")
-            if isinstance(disposition, str) and disposition.strip().lower().startswith(
-                    "attachment"):
-                continue
-            try:
-                text = _decode_part(part)[:max_body_bytes - total]
-            except Exception:  # undecodable part: skip it
-                continue
-            texts.append(text)
-            total += len(text) + 1
-    except Exception:  # absurdly nested or hostile MIME: keep what was collected
-        pass
-    return "\n".join(texts)[:max_body_bytes], tuple(charsets)
-
-
-# RFC 5322 4.5.3 obsolete field names: blanks between a field's name and its colon. Postfix
-# (is_header) and MUAs read such a line as a field; Python's parser ends the header there, and
-# the rest of the header (the subject, the MIME structure) becomes body text (review I1). The
-# copy it parses has the blanks removed; possessive runs keep it linear.
-_OBS_FIELD_NAME = re.compile(rb"(?m)^([!-9;-~]++)[ \t]++:")
-
-
-def parser_copy(header: bytes) -> bytes:
-    """The header block as Python's parser is given it: ``name WSP* :`` at the start of a
-    line becomes ``name:``. Only that copy: the forwarded message, the header rules' text
-    and the author reader keep the fields as written."""
-    return _OBS_FIELD_NAME.sub(rb"\1:", header)
-
-
-def _without_open_boundary(data: bytes) -> bytes:
-    """``data``, which was cut anywhere, without a last line that may be the start of a
-    boundary line: it would count as a line of the part before it."""
-    last = data.rfind(b"\n") + 1
-    return data[:last] if data.startswith(b"-", last) else data
+def _original_ids(report: bytes) -> list[str]:
+    values = (unfold(value.decode("utf-8", "surrogateescape").lstrip(" \t")[:_ORIGINAL_ID_CHARS])
+              for name, value in header_fields(report) if name.lower() == b"original-message-id")
+    return list(islice(filter(None, values), ORIGINAL_IDS))
 
 
 def parse_message(reader: BinaryIO, max_body_bytes: int,
                   raw_limit: int = 1 << 20) -> ParsedMessage:
-    """Parse the first ``raw_limit`` bytes read from ``reader`` (header and body start). The
-    text of a body whose MIME structure does not parse is the body as it is written."""
+    """Parse the first ``raw_limit`` bytes read from ``reader`` (header and body start), in a
+    time that depends on their number only."""
     raw = reader.read(raw_limit)
-    cut = len(raw) >= raw_limit
     end = _HEADER_END.search(raw)
-    header_bytes = raw[:end.start()] if end else raw
-    header_text = _unfold(header_bytes.decode("ascii", "surrogateescape"))
-    copy = parser_copy(header_bytes)
-    parser = email.parser.BytesParser(_class=_Mail, policy=email.policy.compat32)
-    data = copy + raw[len(header_bytes):] if copy != header_bytes else raw
-    max_body_bytes = max(0, max_body_bytes)
-    written: str | None = None  # the body as it is written, if it does not parse
+    header = raw[:end.start()] if end else raw
     try:
-        msg = parser.parsebytes(data)
-    except Exception:  # e.g. RecursionError on absurd nesting: the checks still see the text
-        body = raw[end.end():] if end else b""
-        written = body[:max_body_bytes].decode("utf-8", "replace")
-        try:
-            msg = parser.parsebytes(copy, headersonly=True)
-        except Exception:
-            return ParsedMessage((), "", (), 0, (), written, (), header_text)
-    fields = tuple((name, _unfold(str(value))) for name, value in msg.raw_items())
+        structure = read_structure(raw)
+    except Exception:  # a defect of the reader must not hide the text
+        structure = Structure((), True, "")
+    fields = tuple((name.decode("ascii"), unfold(value.decode("ascii", "surrogateescape")))
+                   for name, value in header_fields(header))
     values: dict[str, list[str]] = {}
     for name, value in fields:
         values.setdefault(name.lower(), []).append(value)
-    subject = _decode_subject(values["subject"][0]) if "subject" in values else ""
-    body_text, charsets = _walk(msg, max_body_bytes)
-    found = _returns(msg, lambda: email.parser.BytesParser(
-        _class=_Sealed, policy=email.policy.compat32).parsebytes(
-            _without_open_boundary(data) if cut else data), cut)
-    # the From: fields as the author reader finds them (obs-from and UTF-8 included: Python's
-    # parser drops "From :" lines), not as the email package does
-    authors_values = _from_values(header_bytes)
+    charsets = _charsets(structure, raw)
+    returned, original_ids = _returns(structure.parts)
+    # the From: fields as the author reader finds them (obs-from and UTF-8 included)
+    authors_values = _from_values(header)
     return ParsedMessage(
         fields=fields,
-        subject=subject,
+        subject=_decode_subject(values["subject"][0]) if "subject" in values else "",
         from_addresses=from_addresses(authors_values),
         from_fields=len(authors_values),
         received=tuple(values.get("received", [])),
-        body_text=body_text if written is None else written,
+        body_text=_body_text(structure, raw, charsets, max(0, max_body_bytes)),
         charsets=charsets,
-        header_text=header_text,
-        returned=tuple(found.blocks),
-        original_ids=tuple(found.original_ids),
+        header_text=unfold(header.decode("ascii", "surrogateescape")),
+        returned=returned,
+        original_ids=original_ids,
+        exceeded=structure.exceeded,
     )
 
 
@@ -510,7 +373,7 @@ def from_addresses(values: Sequence[str]) -> tuple[str, ...]:
               and sum(map(len, values)) <= FALLBACK_FROM_BYTES)
     if within:
         try:
-            listed = _listed_addresses([_unfold(value) for value in values])
+            listed = _listed_addresses([unfold(value) for value in values])
         except Exception:  # malformed address list
             listed = ()
         if any("@" in address for address in listed):  # an "address" without one is none
@@ -532,7 +395,7 @@ def _decoded(value: str) -> str:
     """``value`` with its RFC 2047 encoded words decoded (as it is when it has none or they
     do not decode)."""
     try:
-        return _decode_words(_unfold(value))
+        return _decode_words(unfold(value))
     except Exception:  # unknown charset, bad padding
         return value
 

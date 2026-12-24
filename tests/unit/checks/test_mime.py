@@ -7,9 +7,18 @@ import quopri
 import time
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from asspng.checks import mime
-from asspng.checks.mime import Part, Structure, decode_base64, header_fields, read_structure
+from asspng.checks.mime import (
+    Part,
+    Structure,
+    decode_base64,
+    header_and_body,
+    header_fields,
+    read_structure,
+)
 from tests.support.timing import scaled
 
 TEXT = b"Content-Type: text/plain\r\n"
@@ -89,6 +98,15 @@ def test_a_part_that_starts_with_text() -> None:
     assert (part.content_type, part.content()) == ("text/plain", body)
     part = clean(multipart(b"Content-Type: text/html\r\n" + body)).parts[1]
     assert (part.content_type, part.content()) == ("text/html", body)
+
+
+def test_a_line_that_is_no_field_ends_the_header() -> None:
+    """As Python, Postfix and Dovecot read it. Others read on to the empty line."""
+    rest = b"no field\r\nContent-Type: image/png\r\n\r\nx"
+    found = read_structure(multipart(b"Content-Type: text/html\r\n" + rest))
+    assert found.doubtful and found.parts[1].body == rest
+    inner = b"Content-Type: multipart/mixed; boundary=C\r\n--C\r\n" + TEXT + b"\r\ntwo"
+    assert leaves(multipart(inner)) == [("text/plain", b"two")]
 
 
 def test_a_digest_holds_messages() -> None:
@@ -199,6 +217,11 @@ def test_a_boundary_is_found_without_the_semicolon() -> None:
     assert leaves(raw.replace(b'"B"', b'""')) == []
 
 
+def test_a_type_without_a_subtype() -> None:
+    raw = multipart(b"Content-Type: text/; charset=utf-8\r\n\r\nx", kind="")
+    assert leaves(raw) == [("text/", b"x")]
+
+
 def test_a_delimiter_at_the_very_end_opens_an_empty_part() -> None:
     raw = b"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nx\r\n--B"
     assert leaves(raw) == leaves(raw + b"\r\n") == [("text/plain", b"x"), ("text/plain", b"")]
@@ -223,10 +246,24 @@ def test_uuencode() -> None:
     (b"U3ViamVjdA==\r\nU3ViamVjdA==\r\n", b"SubjectSubject"),
     (b"U3ViamVjX", b"Subjec"),  # one character left over
     (b"U3!Vi am-Vj*dA==", b"Subject"),  # foreign characters
+    (b"U3=ViamVjdA==", b"Subject"),  # it does not end a group
+    (b"U3ViamVj=dA=\r\n=U3Vi", b"SubjectSub"),
     (b"", b""), (b"=", b""), (b"!", b""), (b"A", b""),
 ])
 def test_base64_is_decoded_as_far_as_it_goes(written: bytes, decoded: bytes) -> None:
     assert decode_base64(written) == decoded
+
+
+@pytest.mark.parametrize("written,others", [
+    (b"Q2hlYXAgcGlsbHM=", []), (b"Q2hl\r\nYXAgcGls bHM\r\n", []), (b"", []),
+    (b"Q2h=lYXAgcGlsbHM=", [b"Cheap pills"]),  # programs that pay no attention to padding
+    (b"Q2hlYXAg=cGlsbHM=", []),
+    (b"Q2hl-YXAgcGlsbHM=", [b"Q2hl-YXAgcGlsbHM="]),  # not all of it is base64
+])
+def test_other_readings_of_base64(written: bytes, others: list[bytes]) -> None:
+    part = Part("text/plain", "", "base64", body=written)
+    assert list(part.other_readings()) == others
+    assert list(Part("text/plain", "", "", body=written).other_readings()) == []
 
 
 # --- doubt ---------------------------------------------------------------------------------
@@ -264,11 +301,11 @@ def test_no_doubt_about_ordinary_mail() -> None:
     multipart(b"Content-Type: image/png(/)/x\r\n\r\nx"),
     multipart(b"Content-Transfer-Encoding: base64, 7bit\r\n\r\naGk="),
     multipart(b"Content-Transfer-Encoding: x-base64\r\n\r\naGk="),
-    multipart(b"Content-Transfer-Encoding: base64\r\n\r\nCheap pills!"),
+    multipart(b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\na-b"),
 ], ids=["no-boundary", "wrong-boundary", "delimiter-tail", "repeated-delimiter", "after-end",
         "open-quote", "last-quote", "comment", "two-boundaries", "no-semicolon", "odd-line-first",
         "odd-line", "odd-line-main", "two-types", "two-encodings", "blank-in-type", "odd-type",
-        "encoding-list", "unknown-encoding", "foreign-characters"])
+        "encoding-list", "unknown-encoding", "message-not-in-base64"])
 def test_doubt(raw: bytes) -> None:
     assert read_structure(raw).doubtful
 
@@ -380,4 +417,31 @@ def test_reading_is_linear(shape: str) -> None:
     started = time.perf_counter()
     for part in read_structure(raw).parts:
         part.content()
+        list(part.other_readings())
     assert time.perf_counter() - started < scaled(0.4)
+
+
+# --- anything ------------------------------------------------------------------------------
+
+PIECES = [
+    b"--B", b"--B--", b"--C", b"--", b"\r\n", b"\r\n", b"\r\n\r\n", b"\n", b"\r", b" ", b"\t",
+    b":", b";", b"=", b'"', b"(", b")", b"\\", b"/", b"\0", b"\xff", b"x", b"aGk=", b"=41",
+    b"boundary=B", b"boundary=C", b"boundary*0*=utf-8''B", b"charset=utf-8", b"charset*=x''",
+    b"Content-Type: ", b"Content-Type: multipart/mixed; boundary=B\r\n",
+    b"Content-Type: multipart/digest; boundary=C\r\n", b"Content-Type: message/rfc822\r\n",
+    b"Content-Type: message/delivery-status\r\n", b"Content-Type: text/html\r\n",
+    b"Content-Transfer-Encoding: base64\r\n", b"Content-Transfer-Encoding: uuencode\r\n",
+    b"Content-Transfer-Encoding: quoted-printable\r\n", b"begin 644 x\r\n", b"end\r\n",
+    base64.b64encode(b"Content-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\nx")]
+
+
+@given(st.lists(st.sampled_from(PIECES) | st.binary(max_size=4), max_size=60).map(b"".join))
+def test_nothing_makes_the_reader_fail(data: bytes) -> None:
+    found = read_structure(data)
+    assert found.parts and not found.exceeded
+    for part in found.parts:
+        part.content()
+        list(part.other_readings())
+    header, body = header_and_body(data)
+    assert data.startswith(header) and data.endswith(body)
+    list(header_fields(header))

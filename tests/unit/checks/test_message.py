@@ -11,6 +11,7 @@ import encodings.aliases
 import ipaddress
 import pkgutil
 import quopri
+import random
 import threading
 import time
 import base64
@@ -28,9 +29,12 @@ from asspng.checks import message as message_mod
 from asspng.checks.base import Unevaluated
 from asspng.checks.lookups import Lookups
 from asspng.checks.message import ParsedMessage, normalize_subject, parse_message, parsed
+from asspng.checks.mime import ParameterMessage
 from asspng.checks.pool import CheckPool
 from asspng.proxy.buffer import BufferBudget, MessageBuffer
+from tests.support.python_mail import ordinary_message, python_reading, without_empty_lines
 from tests.support.timing import scaled
+from tests.unit.checks.test_mime import HOSTILE, PIECES
 
 
 def parse(raw: bytes, max_body: int = 10_000, raw_limit: int = 1 << 20) -> ParsedMessage:
@@ -91,7 +95,7 @@ def test_body_text_decodes_qp_and_base64_and_respects_the_limit() -> None:
     p = parse(raw)
     assert "café soft" in p.body_text
     assert "Ahoj svet" in p.body_text
-    assert "SECRET" not in p.body_text
+    assert p.body_text.endswith("\nSECRET")
     assert len(parse(raw, max_body=6).body_text) == 6
     assert parse(raw, max_body=0).body_text == ""
     assert len(parse(raw, raw_limit=200).body_text) < len(p.body_text)
@@ -310,9 +314,7 @@ _MIME = (b"From: a@b.example\r\nSubject: Hello\r\nMIME-Version: 1.0\r\n"
 
 
 def test_an_obsolete_field_name_first_does_not_hide_the_header() -> None:
-    """Python's parser ended the header at ``X-Foo : bar`` (probe ``parse_diff.txt``): no
-    fields, no subject, no MIME structure, the base64 body undecoded. The copy it parses
-    has the blanks before the colon removed, as Postfix and MUAs read the field."""
+    """Python's parser ends the header at ``X-Foo : bar``; Postfix and MUAs read the field."""
     full = parse(b"X-Foo : bar\r\n" + _MIME)
     assert [name for name, _ in full.fields][:3] == ["X-Foo", "From", "Subject"]
     assert full.fields[0] == ("X-Foo", "bar")
@@ -331,7 +333,7 @@ def test_obsolete_field_names_keep_the_subject_and_the_fields(head: bytes) -> No
     assert full.subject == "Cheap pills" and full.body_text.startswith("hello")
 
 
-def test_only_the_parsed_copy_of_field_names_changes() -> None:
+def test_only_the_names_of_the_fields_lose_their_blanks() -> None:
     """The header text (the header rules' input) keeps the field as written; continuation
     lines, an mbox ``From `` line and the body are never touched."""
     raw = (b"From nobody Thu Jan  1 00:00:00 2026\r\nX-A : one\r\n two : three\r\n"
@@ -340,16 +342,6 @@ def test_only_the_parsed_copy_of_field_names_changes() -> None:
     assert "X-A : one" in full.header_text
     assert ("X-A", "one two : three") in full.fields
     assert full.body_text.startswith("body : text")
-
-
-def test_the_field_name_rewrite_is_linear() -> None:
-    """A 255 KiB header of name characters without a colon, and one of names followed by
-    blanks without a colon: the rewrite stays well under the parse's own cost."""
-    from asspng.checks.message import parser_copy
-    for head in (b"x" * (255 * 1024), (b"a" * 60 + b" " * 60 + b"\r\n") * 2100):
-        started = time.perf_counter()
-        assert parser_copy(head) == head
-        assert time.perf_counter() - started < scaled(0.05)
 
 
 # --- returned headers and read receipts (spec 8.3) ----------------------------------------
@@ -456,9 +448,14 @@ def test_a_returned_multipart_message_in_quoted_printable() -> None:
     assert "Message-ID: <1@x>" in message.returned[0].split("\n")
 
 
-@pytest.mark.parametrize("content", [b"!!! not base64 !!!", b"U3ViamVjdDogeA", b""])
+@pytest.mark.parametrize("content", [b"!!! not base64 !!!", b""])
 def test_an_undecodable_returned_message_gives_nothing(content: bytes) -> None:
     assert parse(report("message/global", content, "base64")).returned == ()
+
+
+def test_a_returned_message_in_base64_without_its_end() -> None:
+    raw = report("message/global", base64.b64encode(b"Subject: x").rstrip(b"="), "base64")
+    assert parse(raw).returned == ("Subject: x",)
 
 
 @pytest.mark.parametrize("encoding", list(_ENCODERS))
@@ -476,9 +473,6 @@ def test_a_returned_message_is_read_wherever_the_read_limit_cuts_it(encoding: st
 def test_a_broken_part_of_a_cut_message_gives_nothing() -> None:
     broken = report("message/global", b"!!! not base64 !!!" * 9, "base64")
     assert parse(broken, raw_limit=len(broken) - 30).returned == ()
-    # a line that only looks like the start of a boundary line: the part goes on after it
-    broken = report("message/global", base64.b64encode(_HEADERS) + b"\r\n-xyz", "base64")
-    assert parse(broken, raw_limit=len(broken) - 2).returned == ()
 
 
 @pytest.mark.parametrize("encoding", list(_ENCODERS))
@@ -623,7 +617,7 @@ def test_a_huge_section_number_does_not_change_a_quoted_boundary() -> None:
 
 def test_a_huge_section_number_does_not_change_an_open_quote() -> None:
     raw = hidden(f'x*{_HUGE}=1; boundary="B').replace(b"--B", b'--"B')
-    assert parse(raw).body_text == _MARKER
+    assert parse(raw).body_text.startswith(_MARKER + "\n")
 
 
 def test_no_byte_next_to_a_huge_section_number_hides_the_body() -> None:
@@ -669,7 +663,7 @@ def test_the_parameters_of_a_field_are_split_in_linear_time(parameters: str) -> 
     started = time.perf_counter()
     message = parse(raw)
     assert time.perf_counter() - started < scaled(0.5)
-    assert message.body_text == _MARKER
+    assert message.body_text.split("\n")[0] == _MARKER
 
 
 def test_python_reads_every_parameter_with_our_splitter(
@@ -678,8 +672,8 @@ def test_python_reads_every_parameter_with_our_splitter(
     another Python calls it by another name, and the slow splitter would be back."""
     params = [("text/plain", ""), ("boundary", '"our boundary"'), ("charset", '"our charset"'),
               ("filename", '"our filename"')]
-    monkeypatch.setattr(message_mod._Mail, "_get_params_preserve", lambda *args: params)
-    part = message_mod._Mail()
+    monkeypatch.setattr(ParameterMessage, "_get_params_preserve", lambda *args: params)
+    part = ParameterMessage()
     part["Content-Type"] = part["Content-Disposition"] = "text/plain; boundary=theirs"
     assert hasattr(Message, "_get_params_preserve")
     assert part.get_param("boundary") == part.get_boundary() == "our boundary"
@@ -695,7 +689,7 @@ _ACCESSORS = ("get_params", "get_boundary", "get_content_charset", "get_filename
 @example("; ;a;;boundary=B;")
 @example('boundary*0="a;b"; boundary*1*=%42; name="\\";c"; charset*=utf-8\'\'x')
 def test_parameters_are_read_as_python_reads_them(field: str) -> None:
-    ours, theirs = message_mod._Mail(), Message()
+    ours, theirs = ParameterMessage(), Message()
     for part in (ours, theirs):
         part["Content-Type"] = part["Content-Disposition"] = field
     try:
@@ -713,28 +707,17 @@ def test_parameters_are_read_as_python_reads_them(field: str) -> None:
     "Content-Type: message/rfc822\r\n\r\n",
     "Content-Type: multipart/mixed; boundary=b{0}\r\n\r\n--b{0}\r\n",
 ], ids=["message", "multipart"])
-def test_a_body_that_does_not_parse_is_kept_as_written(level: str) -> None:
-    """Python's parser gives up on absurd nesting (RecursionError)."""
+def test_absurd_nesting_leaves_the_text(level: str) -> None:
     text = "Lacné pilulky".encode()
     raw = (b"Subject: hi\r\nContent-Type: multipart/mixed; boundary=B\r\n\r\n--B\r\n\r\n"
            + text + b" \xff\r\n--B\r\n"
            + "".join(map(level.format, range(2000))).encode() + b"\r\nx")
     message = parse(raw)
     assert message.subject == "hi"
-    assert message.body_text.startswith("--B\r\n\r\nLacné pilulky \ufffd\r\n--B\r\n")
+    assert message.body_text.startswith(
+        "Lacné pilulky \ufffd\n--B\r\n\r\nLacné pilulky \ufffd\r\n--B\r\n")
     assert 9_990 < len(message.body_text) <= 10_000
     assert parse(raw, max_body=0).body_text == ""
-
-
-def test_the_text_is_kept_when_not_even_the_header_parses(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    def fail(*args: object, **kwargs: object) -> None:
-        raise RecursionError
-
-    monkeypatch.setattr(email.parser.BytesParser, "parsebytes", fail)
-    message = parse(b"Subject: hi\r\n\r\n" + _MARKER.encode())
-    assert message.body_text == _MARKER and message.header_text == "Subject: hi"
-    assert parse(b"Subject: hi").body_text == ""
 
 
 # --- Python keeps every unknown charset name for good (encodings._cache) ------------------
@@ -799,7 +782,8 @@ def test_encoded_words_are_decoded_as_python_does() -> None:
     for charset in sorted({charset for name in names for charset in spellings(name)}):
         for data in (b"Hello", b"\xe1\xc8", "日本".encode("iso-2022-jp")):
             value = f"a =?{charset}?b?{base64.b64encode(data).decode()}?= b"
-            expected = value if charset.strip().lower() == "punycode" else python_reads(value)
+            never = charset.strip().lower() in ("punycode", "idna")
+            expected = value if never else python_reads(value)
             if parse(f"Subject: {value}\r\n\r\n".encode()).subject != expected:
                 wrong.append((charset, data))
     assert wrong == []
@@ -831,3 +815,297 @@ def test_no_encoded_word_ends_the_parse(charset: str, data: bytes) -> None:
     message = parse(f"Subject: {word}\r\nFrom: {word}\r\n\r\n{_MARKER}".encode())
     assert message.body_text == _MARKER
     message.subject.encode()  # text without surrogates
+
+
+# --- the text of a message (message reading design, 4) ------------------------------------
+
+_B64 = base64.b64encode(_MARKER.encode())
+_IN_BASE64 = b"Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\n"
+_IN_QP = b"Content-Type: text/plain\r\nContent-Transfer-Encoding: quoted-printable\r\n"
+_LEAF = b"Content-Type: text/plain\r\n"
+
+
+def with_part(part: bytes, ctype: bytes = b"multipart/mixed; boundary=B",
+              delimiter: bytes = b"--B", end: bytes = b"--B--") -> bytes:
+    """A message with one part (its header, an empty line, its body)."""
+    return (b"Subject: hi\r\nContent-Type: " + ctype + b"\r\n\r\n" + delimiter + b"\r\n" + part
+            + b"\r\n" + end + b"\r\n")
+
+
+@pytest.mark.parametrize("fields", [
+    b"Content-Type: application/xhtml+xml\r\n",
+    b"Content-Type: text /plain\r\n",
+    b"Content-Type: (c) text/plain\r\n",
+    b"Content-Type : text/plain\r\n",
+    b"Content-Type: text/plain\r\nContent-Disposition: attachment; filename=a.txt\r\n",
+    b"Content-Type: message/delivery-status\r\n",
+])
+def test_text_under_any_name(fields: bytes) -> None:
+    message = parse(with_part(fields + b"\r\nX: " + _MARKER.encode()))
+    assert message.body_text.split("\n")[0] == f"X: {_MARKER}"
+
+
+@pytest.mark.parametrize("encoding", [b"base64 (c)", b"base64;", b" Base64\t", b"(c) base64"])
+def test_an_encoding_with_more_than_its_name(encoding: bytes) -> None:
+    raw = with_part(_LEAF + b"Content-Transfer-Encoding: " + encoding + b"\r\n\r\n" + _B64)
+    assert parse(raw).body_text == _MARKER
+
+
+@pytest.mark.parametrize("body", [
+    _B64.rstrip(b"=") + b"AA", _B64.rstrip(b"="), b"SGVsbG8=" + _B64, b"SGVsbG8=\r\n" + _B64,
+    b"\r\n".join(_B64[i:i + 1] for i in range(len(_B64))), b" " + _B64])
+def test_base64_that_is_not_clean(body: bytes) -> None:
+    message = parse(with_part(_IN_BASE64 + b"\r\n" + body))
+    assert _MARKER in message.body_text and message.exceeded == ""
+
+
+def test_base64_with_two_readings_gives_both() -> None:
+    for body in (b"SGVsbG8=" + _B64, b"SGVs=bG8g" + _B64, _B64[:7] + b"=" + _B64[7:]):
+        assert _MARKER in parse(with_part(_IN_BASE64 + b"\r\n" + body)).body_text
+
+
+# Ways to write a message so that programs disagree where its parts are, or what they are
+_DOUBTFUL: dict[str, Any] = {
+    "open quote": lambda part: with_part(part, b'multipart/mixed; boundary="B'),
+    "last quote": lambda part: with_part(part, b'multipart/mixed; boundary=B"'),
+    "comment": lambda part: with_part(part, b"multipart/mixed; boundary=B (c)"),
+    "no boundary": lambda part: with_part(part, b"multipart/mixed"),
+    "other boundary": lambda part: with_part(part, b"multipart/mixed; boundary=C"),
+    "no semicolon": lambda part: with_part(part, b"multipart/mixed boundary=B"),
+    "two boundaries": lambda part: with_part(part, b"multipart/mixed; boundary=C; boundary=B"),
+    "text behind the delimiter": lambda part: with_part(part, delimiter=b"--B x"),
+    "behind the last delimiter": lambda part: with_part(part, delimiter=b"--B--\r\n--B"),
+    "a line without a colon": lambda part: with_part(b"no field\r\n" + part),
+    "two types": lambda part: with_part(b"Content-Type: image/png\r\n" + part),
+    "a line in the main header": lambda part: b"Subject: hi\r\nno field\r\n" + part,
+    "an unknown main type": lambda part: with_part(part, b"multi part/mixed; boundary=B"),
+    "a multipart in base64": lambda part: with_part(
+        b"Content-Type: multipart/mixed; boundary=C\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        + base64.encodebytes(b"--C\r\n" + _LEAF + b"\r\n" + _MARKER.encode() + b"\r\n--C--")),
+}
+
+
+@pytest.mark.parametrize("part", [
+    _LEAF + b"\r\n" + _MARKER.encode(),
+    _IN_BASE64 + b"\r\n" + _B64,
+    _IN_QP + b"\r\nCh=65ap p=\r\nills",
+], ids=["plain", "base64", "quoted-printable"])
+@pytest.mark.parametrize("shape", _DOUBTFUL)
+def test_a_message_with_several_readings_gives_all_of_them(shape: str, part: bytes) -> None:
+    message = parse(_DOUBTFUL[shape](part))
+    assert _MARKER in message.body_text and message.exceeded == ""
+
+
+@pytest.mark.parametrize("written", [
+    "windows-1251 (Cyrillic)", '"windows-1251"x', "'windows-1251'", "windows-1251 format=flowed"])
+def test_a_charset_with_more_than_its_name(written: str) -> None:
+    message = parse(f"Content-Type: text/plain; charset={written}\r\n\r\n".encode()
+                    + "Привет".encode("windows-1251"))
+    assert message.body_text == "Привет"
+    assert len(message.charsets) == 1 and "windows-1251" in message.charsets[0]
+
+
+def test_the_charsets_of_a_message_with_several_readings() -> None:
+    text = "Lacné pilulky".encode("windows-1250")
+    raw = with_part(b'Content-Type: text/plain; charset="Windows-1250"\r\n\r\n' + text,
+                    b"multipart/mixed")
+    message = parse(raw)
+    assert message.charsets == ("windows-1250",) and "Lacné pilulky" in message.body_text
+
+
+@pytest.mark.parametrize("charset", ["windows-1251", "utf-8", "iso-2022-jp"])
+def test_a_message_with_several_readings_and_charsets(charset: str) -> None:
+    """It is read in UTF-8 and in the first charset that is named besides."""
+    text = "日本語" if charset == "iso-2022-jp" else "Привет"
+    raw = with_part(b"Content-Type: text/plain; charset=us-ascii\r\n\r\nfirst\r\n--B\r\n"
+                    b"Content-Type: text/plain; charset=" + charset.encode() + b"\r\n\r\n"
+                    + text.encode(charset) + b"\r\n--B\r\n"
+                    b"Content-Type: text/plain; charset=koi8-r\r\n\r\nlast", b"multipart/mixed")
+    assert text in parse(raw).body_text
+
+
+def test_the_text_begins_where_the_main_header_ends() -> None:
+    raw = (b"Subject: hi\r\n" + "Lacné pilulky".encode("windows-1250") + b"\r\n"
+           b"Content-Type: text/plain; charset=windows-1250\r\n\r\nHello\r\n")
+    assert "Lacné pilulky" in parse(raw).body_text and "Hello" in parse(raw).body_text
+
+
+def test_plain_paragraphs_are_no_base64() -> None:
+    """In a message with several readings, too: what they decode to is noise."""
+    text = b"This is a paragraph.\r\n\r\nX-Field: a/b; c=d\r\n\r\nword\r\n\r\n" * 50
+    raw = with_part(_LEAF + b"\r\n" + text + _IN_BASE64 + b"\r\n" + _B64, b"multipart/mixed")
+    assert parse(raw).body_text.startswith(f"{_MARKER}\n--B\r\n")
+
+
+def test_a_second_reading_of_base64_uses_the_charset_of_the_part() -> None:
+    text = "Привет, Боб"
+    raw = (b"Content-Type: text/plain; charset=windows-1251\r\nContent-Transfer-Encoding: base64"
+           b"\r\n\r\n")
+    body = base64.b64encode(text.encode("windows-1251"))
+    for written in (body[:7] + b"=" + body[7:], text.encode("windows-1251")):
+        assert text in parse(raw + written).body_text
+
+
+def test_text_is_not_repeated() -> None:
+    raw = (b"Subject: hi\r\nContent-Type: text/plain\r\nContent-Transfer-Encoding: 8-bit\r\n\r\n"
+           b"Hello Bob\r\n")
+    assert parse(raw).body_text == "Hello Bob\r\n"
+
+
+def test_reports_and_attachments_take_no_room_from_the_text() -> None:
+    raw = (b"Content-Type: multipart/report; boundary=B\r\n\r\n"
+           b"--B\r\nContent-Type: message/delivery-status\r\n\r\nStatus: 5.1.1\r\n"
+           + b"X-Long: aaaaaaaaaa\r\n" * 200
+           + b"--B\r\nContent-Type: text/csv\r\nContent-Disposition: attachment\r\n\r\n"
+           + b"1;2;3\r\n" * 200
+           + b"--B\r\nContent-Type: text/plain\r\n\r\nnot delivered\r\n"
+           b"--B\r\nContent-Type: message/rfc822\r\n\r\n" + _HEADERS + b"\r\nhello\r\n--B--\r\n")
+    message = parse(raw, max_body=1000)
+    assert message.body_text.startswith("not delivered\nhello\nStatus: 5.1.1\r\nX-Long")
+    assert len(message.body_text) == 1000 and len(message.returned) == 1
+    assert parse(raw, max_body=15).body_text == "not delivered\nh"
+    everything = parse(raw).body_text
+    assert "X-Long" in everything and "1;2;3" in everything
+
+
+def test_a_footer_behind_base64_is_read() -> None:
+    """Mailing lists append one."""
+    footer = b"_______\r\nTo unsubscribe: http://lists.example.org/\r\n"
+    message = parse(b"Subject: hi\r\n" + _IN_BASE64 + b"\r\n" + _B64 + b"\r\n" + footer)
+    assert message.body_text.startswith(_MARKER)
+    assert "To unsubscribe: http://lists.example.org/" in message.body_text
+
+
+@pytest.mark.parametrize("encode,fields", [(base64.encodebytes, _IN_BASE64),
+                                           (quopri.encodestring, _IN_QP)])
+def test_a_message_cut_anywhere_is_read(encode: Any, fields: bytes) -> None:
+    raw = with_part(fields + b"\r\n" + encode((_MARKER + " and more ").encode() * 9))
+    start = raw.index(b"\r\n\r\n", raw.index(b"--B")) + 4 + 20
+    for limit in range(start, len(raw) + 1):
+        message = parse(raw, raw_limit=limit)
+        assert message.body_text.startswith(_MARKER) and message.exceeded == "", limit
+
+
+def test_a_message_in_base64_is_read() -> None:
+    inner = with_part(_IN_BASE64 + b"\r\n" + _B64)
+    message = parse(with_part(b"Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64"
+                              b"\r\n\r\n" + base64.encodebytes(inner)))
+    assert message.body_text == _MARKER
+    assert message.returned[0].startswith("Subject: hi\nContent-Type: multipart/mixed")
+
+
+def test_what_passes_a_limit_is_named_and_read_as_it_is_written() -> None:
+    raw = (b"Subject: hi\r\n" + b"".join(
+        b"Content-Type: multipart/mixed; boundary=b%d\r\n\r\n--b%d\r\n" % (i, i)
+        for i in range(101)) + _IN_BASE64 + b"\r\n" + _B64)
+    message = parse(raw)
+    assert message.exceeded == "more than 100 levels" and message.subject == "hi"
+    text = message.body_text
+    assert _MARKER in text and text.index(_MARKER) < text.index("--b100")
+
+
+def test_a_defect_of_the_reader_leaves_the_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(data: bytes) -> None:
+        raise RuntimeError
+
+    monkeypatch.setattr(message_mod, "read_structure", fail)
+    message = parse(b"Subject: hi\r\n" + _IN_BASE64 + b"\r\n" + _B64)
+    assert message.subject == "hi" and message.body_text.startswith(_MARKER)
+    assert parse(b"Subject: hi").body_text == ""
+
+
+@given(st.lists(st.sampled_from([*PIECES, b"Subject: =?utf-8?b?", b"=?=", b"\r\nFrom: a@b"])
+                | st.binary(max_size=4), max_size=60).map(b"".join))
+def test_nothing_makes_the_parse_fail(data: bytes) -> None:
+    message = parse(data)
+    assert message.exceeded == "" and len(message.body_text) <= 10_000
+
+
+# --- the subject ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("word", ["=?utf-8*en?q?Cheap_pills?=", "=?UTF-8*en-GB?B?{}?=",
+                                  "=?utf-8*?q?Cheap_pills?="])
+def test_a_language_tag_in_an_encoded_word(word: str) -> None:
+    word = word.format(_B64.decode())
+    assert parse(f"Subject: {word}\r\n\r\n".encode()).subject == _MARKER
+
+
+def test_a_word_in_idna_is_not_decoded() -> None:
+    """A charset for domain names; its decoder is slow."""
+    assert parse(b"Subject: =?idna?q?xn--tda?=\r\n\r\n").subject == "=?idna?q?xn--tda?="
+    assert parse(b"Content-Type: text/plain; charset=idna\r\n\r\nxn--tda").body_text == "xn--tda"
+
+
+def test_a_very_long_subject_is_decoded_at_its_start() -> None:
+    word = b"=?utf-8?q?Cheap_pills?= "
+    subject = parse(b"Subject: " + word + b"and " + word * 10_000 + b"\r\n\r\nx").subject
+    assert subject.startswith(f"{_MARKER} and {_MARKER}{_MARKER}")
+    assert subject.endswith("=?utf-8?q?Cheap_pills?=")
+    assert subject.count(_MARKER) > 2000
+
+
+# --- the returned header of a bounce ------------------------------------------------------
+
+@pytest.mark.parametrize("encoding", ["", "base64"])
+@pytest.mark.parametrize("ctype", _RETURNED_TYPES)
+def test_foreign_bytes_behind_the_type_of_a_returned_message(ctype: str, encoding: str) -> None:
+    content = base64.encodebytes(_HEADERS) if encoding else _HEADERS
+    raw = report(ctype, content, encoding).replace(ctype.encode(), ctype.encode() + b"\xc3\xa9\xff")
+    assert "Message-ID: <1@x>" in parse(raw).returned[0].split("\n")
+
+
+def test_a_returned_header_block_is_read_wherever_the_read_limit_cuts_it() -> None:
+    content = base64.encodebytes(_HEADERS + b"X-Long: " + b"a" * 300 + b"\r\n")
+    raw = report("text/rfc822-headers", content, "base64")
+    end = raw.index(b"\r\n--B--")
+    for limit in range(end - 40, len(raw) + 1):
+        block, = parse(raw, raw_limit=limit).returned
+        assert "Message-ID: <1@x>" in block.split("\n"), limit
+
+
+# --- time ----------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("shape", HOSTILE)
+def test_a_hostile_message_is_read_in_bounded_time(shape: str) -> None:
+    raw = HOSTILE[shape]
+    started = time.perf_counter()
+    parse(raw, max_body=65536)
+    assert time.perf_counter() - started < scaled(0.5)
+
+
+@pytest.mark.parametrize("subject", [
+    b"=?utf-8?q?a?= " * 18_000, b"=?utf-8?q?a?= b " * 16_000, b"=?" * 125_000,
+    b"=?a*" * 62_000, b"=?utf-8?q?" * 25_000, b"=?idna?b?" + base64.b64encode(b"xn--a." * 9000)
+    + b"?=", b"=?utf-8?b?QQ?= =?utf-7?q?+?= " * 8_000,
+], ids=["words", "words and text", "starts", "tags", "open", "idna", "charsets"])
+def test_a_hostile_subject_is_read_in_bounded_time(subject: bytes) -> None:
+    raw = b"Subject: " + subject + b"\r\nFrom: " + subject + b"\r\n\r\nx"
+    started = time.perf_counter()
+    parse(raw)
+    assert time.perf_counter() - started < scaled(0.3)
+
+
+# --- ordinary mail -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("seed", range(10))
+def test_ordinary_mail_reads_as_python_reads_it(seed: int) -> None:
+    rng = random.Random(seed)
+    for _ in range(100):
+        raw = ordinary_message(rng, text_attachments=False)
+        text, charsets, fields, enclosed = python_reading(raw)
+        ours = parse(raw, max_body=1 << 20)
+        assert without_empty_lines(ours.body_text) == text, raw
+        assert ours.charsets == charsets and len(ours.returned) == min(5, enclosed), raw
+        assert tuple((name, " ".join(value.split())) for name, value in ours.fields) == fields
+        assert ours.exceeded == ""
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_text_attachments_and_reports_only_add_to_the_end(seed: int) -> None:
+    rng = random.Random(seed)
+    for _ in range(100):
+        raw = ordinary_message(rng)
+        text, charsets, _, _ = python_reading(raw)
+        ours = parse(raw, max_body=1 << 20)
+        assert without_empty_lines(ours.body_text).startswith(text), raw
+        assert ours.charsets == charsets and ours.exceeded == ""
