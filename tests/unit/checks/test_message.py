@@ -939,6 +939,12 @@ def test_a_line_without_a_colon_in_front_of_a_message(line: bytes) -> None:
     assert _MARKER in parse(raw).body_text
 
 
+@pytest.mark.parametrize("charset", ["us-ascii", "ascii", "us-ascii (c)", "x-unknown", ""])
+def test_other_bytes_in_ascii_are_read_as_utf_8(charset: str) -> None:
+    raw = f"Content-Type: text/plain; charset={charset}\r\n\r\nПривет".encode()
+    assert parse(raw).body_text == "Привет"
+
+
 def test_the_charsets_of_a_message_with_several_readings() -> None:
     text = "Lacné pilulky".encode("windows-1250")
     raw = with_part(b'Content-Type: text/plain; charset="Windows-1250"\r\n\r\n' + text,

@@ -71,8 +71,8 @@ _NOTIFICATIONS = frozenset({"message/disposition-notification",
 _DECODED_SUBJECT_CHARS = 64 * 1024
 # The charset of an encoded word with a language tag (RFC 2231 5)
 _LANGUAGE = re.compile(r"=\?([^?*]*+)\*[^?]*+\?(?=[bBqQ]\?)")
-# A body read without its structure: what an empty line or a line with dashes ends
-_PARAGRAPH_END = re.compile(rb"\r?\n(?=--|[ \t]*\r?\n)")
+# A body read without its structure: empty lines end a paragraph, and dashes at a line's start
+_PARAGRAPH_END = re.compile(rb"\r?\n(?:--|(?:[ \t]*+\r?\n)++)")
 _MIN_BASE64 = 8  # shorter paragraphs are words
 _BASE64_LINES = BASE64 + b"=\r\n"
 _CONTROLS = bytes(set(range(32)) - set(b"\t\n\f\r\x1b"))  # iso-2022 text has escapes
@@ -145,11 +145,14 @@ def _listed_addresses(values: Sequence[str]) -> tuple[str, ...]:
 
 def _codec(charset: str) -> str:
     """The charset that text is decoded with: ``charset``, or the first word in it (a comment
-    may follow, or a parameter without its semicolon), or UTF-8."""
+    may follow, or a parameter without its semicolon). UTF-8 if that is unknown, or ASCII: text
+    with other bytes in it is in UTF-8 most of the time."""
     if not has_codec(charset):
         word = _FIRST_WORD.match(charset)
         charset = word[1] if word else ""
-    return charset if has_codec(charset) else "utf-8"
+    if has_codec(charset) and codecs.lookup(charset).name != "ascii":
+        return charset
+    return "utf-8"
 
 
 def _decode(data: bytes, charset: str) -> str:
@@ -197,7 +200,7 @@ def _body_text(structure: Structure, charsets: Sequence[str], room: int) -> str:
             for other in part.other_readings():
                 text.add(other, part.charset)
     named = next((name for name in map(_codec, charsets)
-                  if codecs.lookup(name).name not in ("ascii", "utf-8")), "")
+                  if codecs.lookup(name).name != "utf-8"), "")
     for message in structure.unclear:
         if text.is_full:
             break
@@ -215,14 +218,24 @@ def _without_structure(names: bytes, body: bytes, levels: int = MAX_ENCODED_LEVE
     paragraph that is text in base64 (it may hold encoded text again), then all of it as
     quoted-printable."""
     if b"base64" in names and levels:
-        for paragraph in map(bytes.strip, _PARAGRAPH_END.split(body)):
-            if len(paragraph) >= _MIN_BASE64:
-                found = decode_base64(paragraph)
-                if _is_text(paragraph, found):
-                    yield found
-                    yield from _without_structure(found.lower(), found, levels - 1)
+        for paragraph in _paragraphs(body):
+            found = decode_base64(paragraph)
+            if _is_text(paragraph, found):
+                yield found
+                yield from _without_structure(found.lower(), found, levels - 1)
     if b"quoted-printable" in names:
         yield binascii.a2b_qp(body)
+
+
+def _paragraphs(body: bytes) -> Iterator[bytes]:
+    """Those that are long enough. One by one: a single call for all of them would hold the
+    interpreter, and with it the event loop, for a tenth of a second."""
+    start = 0
+    for end in _PARAGRAPH_END.finditer(body):
+        if end.start() - start >= _MIN_BASE64:
+            yield body[start:end.start()].strip()
+        start = end.end()
+    yield body[start:].strip()
 
 
 def _is_text(written: bytes, found: bytes) -> bool:

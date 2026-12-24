@@ -88,8 +88,8 @@ So nothing of steps 2 and 3 takes room from the text of the message.
 
 Base64 is decoded as far as it goes: characters outside the alphabet are left out, padding in the
 middle ends a group and not the text, and a single character left over is dropped. Text is decoded
-with the first word of its `charset`; `punycode` and `idna` are never used (they are for domain
-names). Of an unclear message, `charsets` holds every charset that is named anywhere.
+with the first word of its `charset`, and in UTF-8 when that is unknown or ASCII; `punycode` and
+`idna` are never used (they are for domain names). Of an unclear message, `charsets` holds every charset that is named anywhere.
 
 Encoded words are decoded in the first 64 KiB of the subject; a language tag (RFC 2231) is allowed.
 
