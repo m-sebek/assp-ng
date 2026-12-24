@@ -360,7 +360,8 @@ disabled).
 Recipient-level settings (scores, check modes, test mode, subject tags; see 7.2) can differ per
 domain and per mailbox. After `DATA`, SMTP gives **one** final reply for all recipients of a
 transaction, so a message cannot be accepted for one recipient and rejected for another.
-ASSP-NG therefore keeps every transaction **policy-homogeneous**:
+ASSP-NG therefore keeps every transaction **policy-homogeneous**, as far as its settings can change
+the verdict or the content of the message:
 
 1. For each accepted recipient, resolve its **effective policy** (mailbox → domain → default →
    built-in) and compute a fingerprint from the recipient-level settings that affect the
@@ -370,9 +371,17 @@ ASSP-NG therefore keeps every transaction **policy-homogeneous**:
    and is **not** forwarded. RFC 5321 requires the client to deliver the remaining recipients in a
    further transaction, which mail servers do right away, and that transaction carries its own
    policy.
-4. Recipients that share a policy stay together (for example a whole domain without overrides),
+4. A mail program does not send a second transaction: it shows its user an error. So for an
+   **authenticated client or a trusted network** a different fingerprint splits the transaction
+   only when the policies differ in a setting that can matter for the client's mail (added
+   2026-12-24, ruling F24 of replies and bounces). The settings of the checks that the client is
+   exempt from cannot, nor `dmarc.action`, `trust.enabled` and `trust.bonus`. That leaves
+   `testmode`, `scoring.*` and `checks.mail_loop.*`. The exemptions are read from the checks
+   themselves (`CheckEngine.concerns`), and a setting that belongs to no known check splits. Relay
+   networks deliver other people's mail, so for them every setting counts, as for any other client.
+5. Recipients that share a policy stay together (for example a whole domain without overrides),
    so ordinary mail is not split.
-5. Recipients rejected at `RCPT` (relay denied, unknown user, blacklisted) do not count.
+6. Recipients rejected at `RCPT` (relay denied, unknown user, blacklisted) do not count.
 
 The transaction's effective policy is exposed to checks through `CheckContext`.
 

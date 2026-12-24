@@ -151,13 +151,19 @@ A file in `domain.d/` or `user.d/` holds only what differs from `default.toml`. 
 whole message, so ASSP-NG takes only recipients with the same settings together. When one message
 goes to recipients whose settings differ, the later ones get
 `452 4.5.3 Too many recipients, try again`, and the client has to send them the message again. A
-mail server does that by itself. A mail program shows its user an error instead. Your own users can
-meet it, too: somebody writes to a colleague in the domain with its own setting and, in the same
-message, to somebody outside. Outside addresses have the settings of `default.toml`.
+mail server does that by itself. A mail program shows its user an error instead.
 
 These settings may differ without this effect: greylisting (`checks.greylist.*`), spam traps
 (`checks.spamtrap.*`), the automatic whitelist (`whitelist.auto*`) and the limits of your own users
 (`checks.user_rate.*`, `limits.user.*`).
+
+For users who log in and for the networks in `trusted-networks.txt`, only a few settings have this
+effect, because most checks do not run for their mail: `testmode`, `scoring.limit`, `scoring.warn`,
+`scoring.add_header`, `scoring.warn_subject_tag` and `checks.mail_loop.*`. When one domain has its
+own value of one of these, your users can still see the error: somebody writes to a colleague in
+that domain and, in the same message, to somebody outside. Outside addresses have the settings of
+`default.toml`. Any other setting, such as `checks.backscatter.mode`, you can set for one domain
+without this effect on your users.
 
 ### A local resolver, and `assp-ng dnsbl test`
 

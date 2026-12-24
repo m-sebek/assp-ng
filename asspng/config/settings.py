@@ -20,8 +20,10 @@ def _add(key: str, kind: str, default: object, desc: str, level: Level = S, *,
          maximum: float | None = None, non_empty: bool = False,
          fingerprint: bool = True, default_text: str | None = None) -> None:
     """Register a setting. A recipient-level setting takes part in the policy fingerprint
-    (recipients with different fingerprints cannot share a transaction) unless
-    ``fingerprint`` is False: the reply to it is per recipient, so no split is needed."""
+    unless ``fingerprint`` is False: the reply to it is per recipient, so no split is needed.
+    Recipients with different fingerprints cannot share a transaction, except one of a login or a
+    trusted network when they differ only in what does not apply to it
+    (``CheckEngine.concerns``)."""
     REGISTRY.register(Setting(
         key, kind, default, level, desc, choices=choices, minimum=minimum, maximum=maximum,
         fingerprint=level is Level.RECIPIENT and fingerprint, non_empty=non_empty,

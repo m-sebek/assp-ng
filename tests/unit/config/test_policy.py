@@ -133,3 +133,13 @@ def test_default_policy_and_immutability(etc_dir: Path) -> None:
     assert p.sources["scoring.limit"] == "default"
     with pytest.raises(TypeError):
         p.values["scoring.limit"] = 1  # type: ignore[index]
+
+
+def test_differences_name_the_settings_that_split(etc_dir: Path) -> None:
+    write(etc_dir, "user.d", "jano@example.com",
+          'checks.dnsbl.mode = "off"\nscoring.limit = 80\nscoring.warn = 35\n'
+          'checks.greylist.mode = "off"\n')  # warn: the default value; greylist: never splits
+    r = resolver(etc_dir)
+    jano, ann = r.for_recipient(rcpt("jano@example.com")), r.for_recipient(rcpt("ann@example.com"))
+    assert r.differences(jano, ann) == {"checks.dnsbl.mode", "scoring.limit"}
+    assert r.differences(ann, r.for_recipient(rcpt("eva@example.com"))) == set()

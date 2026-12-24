@@ -71,6 +71,7 @@ from asspng.checks.base import (
     CheckSettings,
     Mode,
     Phase,
+    SessionInfo,
     TrustGate,
     TrustOutcome,
     Unevaluated,
@@ -87,6 +88,10 @@ R_REJECT = Reply.of(554, "5.7.1 Rejected by policy")
 R_TEMPFAIL = Reply.of(451, "4.7.1 Try again later")
 # Ruling R34: a message that could not be checked now (milter_default_action = tempfail).
 R_UNCHECKED = Reply.of(451, "4.3.0 Message could not be checked now, try again later")
+# Recipient-level settings outside ``checks.<name>.*`` that only one check reads, and those of
+# the trust gate, which never trusts the mail of a login or a trusted network (``concerns``).
+_READ_BY = {"dmarc.action": "dmarc"}
+_TRUST_SETTINGS = frozenset({"trust.enabled", "trust.bonus"})
 # The phases at the end of DATA; BODY comes last and decides on a message not checked.
 _END_OF_DATA = (Phase.HEADER, Phase.BODY)
 
@@ -156,7 +161,7 @@ class CheckEngine:
             if settings is None or settings.mode is Mode.OFF:
                 _not_run(ctx, check)
                 continue
-            if self._exempt(check, ctx):
+            if self._exempt(check, ctx.session):
                 _not_run(ctx, check)
                 _tap(ctx, phase, check.name, "exempt")
                 continue
@@ -307,7 +312,8 @@ class CheckEngine:
             if start is None:
                 continue
             settings = self._settings(check, ctx)
-            if settings is None or settings.mode is Mode.OFF or self._exempt(check, ctx):
+            if (settings is None or settings.mode is Mode.OFF
+                    or self._exempt(check, ctx.session)):
                 continue
             try:
                 start(ctx, trigger)
@@ -335,11 +341,25 @@ class CheckEngine:
             self._on_error(check.name, exc)
             return None
 
+    def concerns(self, key: str, session: SessionInfo) -> bool:
+        """Whether the recipient-level setting ``key`` can matter for the session's mail (core
+        spec 4.11). For a login or a trusted network the settings of the checks that it is
+        exempt from cannot, nor those of the trust gate. Any other setting can, also one that
+        belongs to no known check."""
+        if not (session.trusted or session.auth_user):
+            return True
+        if key in _TRUST_SETTINGS:
+            return False
+        group, _, rest = key.partition(".")
+        name = _READ_BY.get(key) or (rest.partition(".")[0] if group == "checks" else "")
+        exempt = [self._exempt(check, session) for check in self._checks if check.name == name]
+        return not exempt or not all(exempt)
+
     @staticmethod
-    def _exempt(check: Check, ctx: CheckContext) -> bool:
-        return ("trusted" in check.exempt and ctx.session.trusted) or (
-            "authenticated" in check.exempt and bool(ctx.session.auth_user)) or (
-            "relay" in check.exempt and ctx.session.relay)
+    def _exempt(check: Check, session: SessionInfo) -> bool:
+        return ("trusted" in check.exempt and session.trusted) or (
+            "authenticated" in check.exempt and bool(session.auth_user)) or (
+            "relay" in check.exempt and session.relay)
 
     async def _run_check(self, check: Check, ctx: CheckContext, phase: Phase,
                          timeout_s: float) -> CheckResult | None:

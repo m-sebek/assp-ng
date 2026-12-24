@@ -58,6 +58,11 @@ class PolicyResolver:
                 domain_layer = self._snapshot.domain_layers.get(domain, _EMPTY)
         return self._build(Level.SENDER, user_layer, domain_layer)
 
+    def differences(self, a: Policy, b: Policy) -> set[str]:
+        """The settings that make the fingerprints of two recipients' policies differ."""
+        return {key for key, value in a.values.items()
+                if value != b.values[key] and self._registry.get(key).fingerprint}
+
     def default_policy(self) -> Policy:
         return self._build(Level.RECIPIENT, _EMPTY, _EMPTY)
 

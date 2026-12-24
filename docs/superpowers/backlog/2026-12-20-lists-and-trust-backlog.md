@@ -124,9 +124,11 @@ in section 1 may be its cause (T8).
 - `find` in `asspng/replies/sent.py` loads whole hashes, up to 1000 marks for each of the ids. The
   callers know which mailboxes and domains they will ask for, so an `HMGET` of these marks would do
   (final review).
-- A message of a logged-in user is split (`452 4.5.3`) when its recipients differ in the settings of
-  checks that do not apply to him, such as `checks.backscatter.mode`. A mail program shows that as an
-  error. The fingerprint of the policy (core design 4.11) could leave out the checks that the session
-  is exempt from. The guide warns until then (final review, ruling F24).
+- Done on 2026-12-24 (final review, ruling F24; core design 4.11): a message of a logged-in user or a
+  trusted network is no longer split (`452 4.5.3`) when its recipients differ only in settings that
+  do not apply to it, such as `checks.backscatter.mode`. It is still split for `testmode`,
+  `scoring.*` and `checks.mail_loop.*`, and a mail program shows that as an error. The `scoring.*`
+  settings matter only when the message has points (or a limit is 0), which is rare for such a client,
+  so they could be left out as well when it cannot get any. The guide names the settings that remain.
 - No test measures the whole delay of a reply or a bounce while every operation of the state store
   hangs, with `same_subject` on. It should be about two seconds (final review, ruling F25).

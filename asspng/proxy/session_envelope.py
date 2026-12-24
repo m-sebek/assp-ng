@@ -403,11 +403,21 @@ async def on_rcpt(session: Session, command: Command) -> None:
         await session._reply(R_TOO_MANY_RCPT)
         return
     policy = session._deps.policies.for_recipient(rcpt.path)
-    if txn.policy is not None and txn.policy.fingerprint != policy.fingerprint:
+    if txn.policy is not None and _must_split(session, txn.policy, policy):
         # RFC 5321: the client sends this recipient again in a new transaction.
         await session._reply(R_POLICY_SPLIT)
         return
     await _check_and_forward(session, txn, rcpt.path, policy, params)
+
+
+def _must_split(session: Session, first: Policy, policy: Policy) -> bool:
+    """Whether a recipient with ``policy`` needs a transaction of its own (spec 4.11): it differs
+    from the first recipient's in a setting that can matter for this client's mail."""
+    if first.fingerprint == policy.fingerprint:
+        return False
+    deps = session._deps
+    return any(deps.engine.concerns(key, session._info)
+               for key in deps.policies.differences(first, policy))
 
 
 def _routing_syntax(rcpt: Address) -> bool:
