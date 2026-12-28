@@ -9,8 +9,9 @@ job, never on a development machine.
 `tests/load/run_load.sh` runs three programs on one host, all on random loopback ports:
 
 1. `smtp-sink` (Postfix) as the backend mail server.
-2. ASSP-NG with a temporary configuration (no connection limits in the way, the local domain
-   `example.com` in a temporary SQLite database, its own `redis-server`).
+2. ASSP-NG with a temporary configuration (no connection limits in the way, a check
+   queue as long as the number of sessions, the local domain `example.com` in a temporary SQLite
+   database, its own `redis-server`).
 3. `smtp-source` sending `LOAD_MESSAGES` messages (default 10000) of `LOAD_SIZE` bytes (default
    2000) through `LOAD_SESSIONS` concurrent sessions (default 500) to a local domain, in
    `LOAD_ROUNDS` rounds (default 2). After each round the proxy idles for `LOAD_IDLE_WAIT`

@@ -112,6 +112,8 @@ wait_for_port() {
 wait_for_port smtp-sink "$sink" "$sink_port" "$work/sink.out"
 
 # A temporary configuration: no limits in the way, the local domain in a SQLite database.
+# Every message is parsed in the check pool, and all sessions can hand one over at the same
+# time: with a shorter queue some get a 451, and smtp-source ends at the first one.
 cat >"$work/etc/assp-ng.toml" <<TOML
 instance = "load"
 hostname = "proxy.load.test"
@@ -128,6 +130,7 @@ hostname = "proxy.load.test"
 "limits.instance.concurrent" = $((sessions * 2))
 "limits.session.messages" = $messages
 "checks.conn_limits.mode" = "off"
+"pool.queue" = $sessions
 "timeouts.ptr" = 1
 
 [[listener]]
