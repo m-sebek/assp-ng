@@ -445,10 +445,11 @@ As v1 (`ValidateRBL`, `RBLServiceProvider`, `RBLmaxhits`, `RBLmaxweight`):
 
 - `dnsbl.zones` (system): a list of `zone=>weight` entries. A zone's contribution is
   `weight × dnsbl.max_weight` (50). Default, v1's list without SORBS:
-  `zen.spamhaus.org=>1`, `bl.spamcop.net=>1`, `dnsbl-1.uceprotect.net=>2`,
-  `bl.spameatingmonkey.net=>1.2`, `b.barracudacentral.org=>1`, `v4.fullbogons.cymru.com=>1`. The
-  builder checks that each zone still exists before shipping the default and documents
-  Barracuda's free registration.
+  `zen.spamhaus.org=>1`, `bl.spamcop.net=>1`, `dnsbl-1.uceprotect.net=>0.5`,
+  `bl.spameatingmonkey.net=>0.8`, `b.barracudacentral.org=>1`, `v4.fullbogons.cymru.com=>1`. In
+  v1 a weight below 6 is a divisor of the limit, so its `=>2` and `=>1.2` are 0.5 and 0.8 here
+  (corrected on 2026-12-30): one of these two strict lists only scores. The builder checks that
+  each zone still exists before shipping the default and documents Barracuda's free registration.
 - **Outcome:** `listed` when the summed contribution reaches `dnsbl.max_weight` or the number of
   listing zones reaches `dnsbl.max_hits` (2); `partial` when some zone lists the address below
   both limits. `listed` blocks in `block` mode; `partial` always only scores.

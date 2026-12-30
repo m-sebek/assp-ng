@@ -308,14 +308,15 @@ _add("checks.backscatter.score_unknown", "int", 10,
 
 # --- DNS blocklists and allowlists -------------------------------------------------
 _add("dnsbl.zones", "list[str]",
-     ["zen.spamhaus.org=>1=>v6", "bl.spamcop.net=>1", "dnsbl-1.uceprotect.net=>2=>v6",
-      "bl.spameatingmonkey.net=>1.2", "b.barracudacentral.org=>1",
+     ["zen.spamhaus.org=>1=>v6", "bl.spamcop.net=>1", "dnsbl-1.uceprotect.net=>0.5=>v6",
+      "bl.spameatingmonkey.net=>0.8", "b.barracudacentral.org=>1",
       "v4.fullbogons.cymru.com=>1"],
      "DNS blocklist zones, each written zone=>weight, or zone=>weight=>v6 when the zone also "
      "lists IPv6 addresses. Each zone that lists the client IP adds its weight times "
      "dnsbl.max_weight to a sum. The client counts as listed when that sum reaches "
      "dnsbl.max_weight or when dnsbl.max_hits zones list it, and as partial when some zone "
-     "lists it but both limits are below.")
+     "lists it but both limits are below. So a zone with weight 1 is enough alone. ASSP v1 "
+     "wrote small weights as divisors: its 2 is 0.5 here.")
 _add("dnsbl.max_weight", "int", 50,
      "Multiplier applied to every zone weight, and the sum of the zone contributions at "
      "which the client IP counts as listed.",

@@ -248,8 +248,8 @@ PINNED: list[tuple[str, object, Level]] = [
     ("pool.threads", 8, S),
     ("pool.queue", 64, S),
     ("dnsbl.zones", [
-        "zen.spamhaus.org=>1=>v6", "bl.spamcop.net=>1", "dnsbl-1.uceprotect.net=>2=>v6",
-        "bl.spameatingmonkey.net=>1.2", "b.barracudacentral.org=>1",
+        "zen.spamhaus.org=>1=>v6", "bl.spamcop.net=>1", "dnsbl-1.uceprotect.net=>0.5=>v6",
+        "bl.spameatingmonkey.net=>0.8", "b.barracudacentral.org=>1",
         "v4.fullbogons.cymru.com=>1"], S),
     ("dnsbl.max_weight", 50, S),
     ("dnsbl.max_hits", 2, S),

@@ -153,6 +153,25 @@ async def test_partial_scores_only(etc_dir: Path, fake_clock: FakeClock) -> None
     assert res.reason == "partially listed in z.example"
 
 
+@pytest.mark.parametrize("zone", ["dnsbl-1.uceprotect.net", "bl.spameatingmonkey.net"])
+async def test_a_strict_list_of_the_default_does_not_block_alone(
+        etc_dir: Path, fake_clock: FakeClock, zone: str) -> None:
+    """v1 wrote these weights as divisors (2 and 1.2 of the limit), so one listing only scored."""
+    env = make(etc_dir, fake_clock, {(f"{REV}.{zone}", "A"): ["127.0.0.2"]})
+    res = await run_dnsbl(env)
+    assert res.hit and res.score_only
+    assert res.reason == f"partially listed in {zone}"
+
+
+async def test_the_strict_lists_of_the_default_block_together(
+        etc_dir: Path, fake_clock: FakeClock) -> None:
+    env = make(etc_dir, fake_clock, {
+        (f"{REV}.dnsbl-1.uceprotect.net", "A"): ["127.0.0.2"],
+        (f"{REV}.bl.spameatingmonkey.net", "A"): ["127.0.0.2"]})
+    res = await run_dnsbl(env)
+    assert res.hit and not res.score_only
+
+
 async def test_two_hits_reach_max_hits(etc_dir: Path, fake_clock: FakeClock) -> None:
     env = make(etc_dir, fake_clock,
                {(f"{REV}.a.example", "A"): ["127.0.0.2"],
